@@ -554,6 +554,7 @@ def prepare_tc_gemv_rope(
         config.tile_n or 16,
         head_dim=head_dim,
         rope_dim=rope_dim,
+        use_dsmem=config.tc_gemv_dsmem,
     )
     load_programs(runner)
     return TcGemvRopeRunner(

@@ -51,8 +51,11 @@ class WoProjectionConfig:
     backend: str = "mxfp8"
     decode_tile_n: int = 0
     wo_a_split_k: int = 1
+    wo_b_split_k: int = 1
     wo_a_warps: int = 4
     wo_b_warps: int = 4
+    wo_a_dsmem: bool | None = None
+    wo_b_dsmem: bool | None = None
     wo_a_mma_tiler_mn: tuple[int, int] | None = None
     wo_b_mma_tiler_mn: tuple[int, int] | None = None
     wo_a_tile_k: int | None = None
@@ -447,10 +450,27 @@ def _validate(query, config, device):
             or type(config.wo_a_split_k) is not int
             or config.wo_a_split_k not in (1, 2, 4)
             or (query.group_width // 64) % config.wo_a_split_k != 0
+            or type(config.wo_b_split_k) is not int
+            or config.wo_b_split_k not in (1, 2)
+            or ((query.groups * query.rank) // 64) % config.wo_b_split_k != 0
             or type(config.wo_a_warps) is not int
             or config.wo_a_warps not in (4, 8)
             or type(config.wo_b_warps) is not int
             or config.wo_b_warps not in (4, 8)
+            or (
+                config.wo_a_dsmem is not None
+                and (
+                    type(config.wo_a_dsmem) is not bool
+                    or config.wo_a_split_k not in (2, 4)
+                )
+            )
+            or (
+                config.wo_b_dsmem is not None
+                and (
+                    type(config.wo_b_dsmem) is not bool
+                    or config.wo_b_split_k not in (2, 4)
+                )
+            )
             or config.wo_a_mma_tiler_mn is not None
             or config.wo_b_mma_tiler_mn is not None
             or config.wo_a_tile_k is not None
@@ -469,7 +489,14 @@ def _validate(query, config, device):
         ):
             raise ValueError("invalid WO A16 TC-GEMV configuration")
         return
-    if config.wo_a_split_k != 1 or config.wo_a_warps != 4 or config.wo_b_warps != 4:
+    if (
+        config.wo_a_split_k != 1
+        or config.wo_b_split_k != 1
+        or config.wo_a_warps != 4
+        or config.wo_b_warps != 4
+        or config.wo_a_dsmem is not None
+        or config.wo_b_dsmem is not None
+    ):
         raise ValueError("WO A16 TC-GEMV knobs require backend='a16_tc_gemv'")
     if type(config.decode_tile_n) is not int or config.decode_tile_n not in (
         0,
@@ -879,6 +906,13 @@ def _parameters(query, device):
             if (query.group_width // 64) % sk == 0:
                 a16_splits.append(sk)
     a16_splits = tuple(a16_splits)
+    k_b = query.groups * query.rank
+    a16_b_splits = (
+        (1, 2)
+        if (a16_ok and _is_sm121(device) and k_b >= 2048 and (k_b // 64) % 2 == 0)
+        else (1,)
+    )
+    sm121_a16_dsmem_race = a16_ok and _is_sm121(device)
     backends = ("mxfp8", "a16_tc_gemv") if a16_ok else ("mxfp8",)
     all_tiles = tuple(dict.fromkeys((*mxfp8_tiles, *(a16_tiles if a16_ok else ()))))
 
@@ -914,8 +948,11 @@ def _parameters(query, device):
             base_ok = (
                 choice["decode_tile_n"] in mxfp8_tiles
                 and choice["wo_a_split_k"] == 1
+                and choice["wo_b_split_k"] == 1
                 and choice["wo_a_warps"] == 4
                 and choice["wo_b_warps"] == 4
+                and choice["wo_a_dsmem"] is None
+                and choice["wo_b_dsmem"] is None
             )
             if not base_ok:
                 return False
@@ -1005,10 +1042,11 @@ def _parameters(query, device):
             ):
                 return False
             return True
-        return (
+        if not (
             a16_ok
             and choice["decode_tile_n"] in a16_tiles
             and choice["wo_a_split_k"] in a16_splits
+            and choice["wo_b_split_k"] in a16_b_splits
             and choice["wo_a_warps"] in (4, 8)
             and choice["wo_b_warps"] in (4, 8)
             and choice["wo_a_mma_tiler_mn"] is None
@@ -1026,7 +1064,36 @@ def _parameters(query, device):
             and choice["wo_a_prefill_variant"] is None
             and choice["wo_b_prefill_variant"] is None
             and not choice["programmatic_serialization"]
-        )
+        ):
+            return False
+        if choice["wo_b_split_k"] > 1 and choice["decode_tile_n"] != 16:
+            return False
+        if sm121_a16_dsmem_race:
+            if (
+                choice["wo_a_split_k"] > 1
+                and choice["wo_a_warps"] == 8
+                and ((query.group_width // 64) // choice["wo_a_split_k"]) % 16 != 0
+            ):
+                return False
+            if (
+                choice["wo_b_split_k"] > 1
+                and choice["wo_b_warps"] == 8
+                and ((k_b // 64) // choice["wo_b_split_k"]) % 16 != 0
+            ):
+                return False
+            if choice["wo_a_split_k"] == 1:
+                if choice["wo_a_dsmem"] is not None:
+                    return False
+            elif choice["wo_a_dsmem"] not in (None, False, True):
+                return False
+            if choice["wo_b_split_k"] == 1:
+                if choice["wo_b_dsmem"] is not None:
+                    return False
+            elif choice["wo_b_dsmem"] not in (None, False, True):
+                return False
+        elif choice["wo_a_dsmem"] is not None or choice["wo_b_dsmem"] is not None:
+            return False
+        return True
 
     def prefer_a16(choice):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
@@ -1042,6 +1109,19 @@ def _parameters(query, device):
             or query.dynamic_tokens
             or choice["backend"] == "a16_tc_gemv"
         )
+
+    def compact_a16_dsmem(choice):
+        if choice["backend"] != "a16_tc_gemv":
+            return True
+        # Under default effort on SM121, race auto-DSMEM (None) against explicit
+        # high-occupancy non-DSMEM (False) for WO-A split-K, and race WO-B sk=1
+        # against sk=2 auto-DSMEM (None); explicit True and WO-B non-DSMEM sk=2
+        # remain reachable under audit effort.
+        if choice["wo_a_dsmem"] is True:
+            return False
+        if choice["wo_b_dsmem"] is not None:
+            return False
+        return True
 
     def compact_dense_search(choice):
         if dense_geo is None or choice["backend"] != "mxfp8":
@@ -1155,8 +1235,19 @@ def _parameters(query, device):
         "backend": backends,
         "decode_tile_n": all_tiles,
         "wo_a_split_k": a16_splits if a16_ok else (1,),
+        "wo_b_split_k": a16_b_splits if a16_ok else (1,),
         "wo_a_warps": (4, 8) if a16_ok else (4,),
         "wo_b_warps": (4, 8) if a16_ok else (4,),
+        "wo_a_dsmem": (
+            (None, False, True)
+            if (sm121_a16_dsmem_race and len(a16_splits) > 1)
+            else (None,)
+        ),
+        "wo_b_dsmem": (
+            (None, False, True)
+            if (sm121_a16_dsmem_race and len(a16_b_splits) > 1)
+            else (None,)
+        ),
         "wo_a_mma_tiler_mn": (
             dense_geo["a_tiles"] if dense_geo is not None else (None,)
         ),
@@ -1197,7 +1288,7 @@ def _parameters(query, device):
     }
     from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
 
-    eff_preds: list = [prefer_a16, compact_dense_search]
+    eff_preds: list = [prefer_a16, compact_a16_dsmem, compact_dense_search]
     high_sm = _is_high_sm_sm120_device(device)
     if high_sm and dense_geo is not None and query.max_tokens >= 512:
         compact_a_tiles = tuple(
@@ -1245,7 +1336,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
     query_schema_version=23,
-    config_schema_version=26,
+    config_schema_version=27,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),
     encode_query=lambda query: {
@@ -1264,8 +1355,19 @@ TUNING = TuningContract(
         ),
         Knob(name="decode_tile_n", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="wo_a_split_k", values=(1, 2, 4), binding=ParameterBinding.COMPILE),
+        Knob(name="wo_b_split_k", values=(1, 2), binding=ParameterBinding.COMPILE),
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="wo_a_dsmem",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="wo_b_dsmem",
+            values=(None, False, True),
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(
             name="wo_a_mma_tiler_mn",
             values=None,
@@ -1342,7 +1444,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=17,
+    candidate_contract_version=18,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )

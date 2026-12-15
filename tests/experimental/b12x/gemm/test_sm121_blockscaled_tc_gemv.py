@@ -798,3 +798,120 @@ def test_mxfp8_tc_gemv_alignment_validation_and_decode_parity() -> None:
         rot[..., 1::2] = r_od * c_v + r_ev * s_v
         ref_rope = torch.cat([nope, rot], dim=-1).view(m, n_rope)
         assert_close(out, ref_rope)
+
+
+def test_sm121_mxfp8_tc_gemv_exposes_non_dsmem_and_dsmem_splitk_candidates() -> None:
+    """SM121 MXFP8 TC-GEMV exposes both non-DSMEM and DSMEM split-K candidates."""
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    for n in (1152, 1792):
+        q = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=8,
+            in_features=5120,
+            padded_in_features=5120,
+            out_features=n,
+            source_contiguous=True,
+        )
+        default_cfg = TUNING.default_config(q, sm121)
+        def_set = {c for _, c in TUNING.choices(q, sm121)}
+        aud_set = {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), sm121)
+        }
+        assert default_cfg in def_set
+        assert def_set <= aud_set
+        for sk in (2, 4):
+            assert any(
+                c.a16_backend == "tc_gemv"
+                and c.tile_n == 16
+                and c.split_k == sk
+                and c.tc_gemv_dsmem is False
+                for c in def_set
+            )
+            assert any(
+                c.a16_backend == "tc_gemv"
+                and c.tile_n == 16
+                and c.split_k == sk
+                and c.tc_gemv_dsmem is None
+                for c in def_set
+            )
+            assert any(
+                c.a16_backend == "tc_gemv"
+                and c.tile_n == 16
+                and c.split_k == sk
+                and c.tc_gemv_dsmem is True
+                for c in aud_set
+            )
+        assert all(
+            c.tc_gemv_dsmem is None
+            for c in def_set
+            if c.a16_backend == "tc_gemv" and c.split_k == 1
+        )
+        # SM120 does not expand tc_gemv_dsmem candidates.
+        sm120_set = {c for _, c in TUNING.choices(q, sm120)}
+        assert all(c.tc_gemv_dsmem is None for c in sm120_set)
+
+        # Reject invalid tc_gemv_dsmem combinations.
+        for bad in (
+            BlockscaledConfig(
+                mode="a16",
+                tile_m=16,
+                tile_n=16,
+                tile_k=64,
+                split_k=1,
+                mma_warps=8,
+                a16_backend="tc_gemv",
+                tc_gemv_dsmem=False,
+            ),
+            BlockscaledConfig(mode="quantized", tc_gemv_dsmem=False),
+        ):
+            with pytest.raises(ValueError):
+                TUNING.validate_config(q, bad, sm121)
+
+
+def test_sm121_mxfp8_tc_gemv_non_dsmem_splitk_override_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Materializing tc_gemv_dsmem=False compiles and runs non-DSMEM split-K on GPU."""
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import mxfp8_tc_gemv_workspace_bytes
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig
+
+    device = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    torch.manual_seed(9600)
+    m, n, k = 8, 1152, 5120
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    src = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    ws = torch.empty(
+        mxfp8_tc_gemv_workspace_bytes(m, n, 2, 16), device=device, dtype=torch.uint8
+    )
+    override = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=16,
+        tile_k=64,
+        split_k=2,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+        tc_gemv_dsmem=False,
+    )
+    with prepared_execution(
+        src, weight, activation_mode="a16", out=out, workspace=ws, config=override
+    ) as (_, plan):
+        state = plan.prepared.state
+        assert getattr(state.programs["gemm"], "use_dsmem", True) is False
+        blockscaled.mm(src, weight, out=out, workspace=ws, plan=plan)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        assert_close(out, src.float() @ decoded.T)

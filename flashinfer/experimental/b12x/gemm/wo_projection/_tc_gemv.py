@@ -414,12 +414,20 @@ class GroupedWoaTCGemvKernel:
             for e in cutlass.range_constexpr(4):
                 acc[mt, e] = Float32(0.0)
 
+        if cutlass.const_expr(
+            self.k % 4096 == 0
+            and self.warps > 1
+            and (self.warps & (self.warps - 1)) == 0
+        ):
+            eff_warp = warp ^ (Int32(gn_tile) & Int32(self.warps - 1))
+        else:
+            eff_warp = warp
         split_chunk_base = Int32(k_split) * self.chunks_per_split
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         pair_steps = self.pair_steps
         if cutlass.const_expr(pair_steps > 0):
-            chunk0 = split_chunk_base + warp * self.chunks_per_warp
+            chunk0 = split_chunk_base + eff_warp * self.chunks_per_warp
             k_col0 = chunk0 * Int32(64) + quad * Int32(32)
             sf_g0 = chunk0 * Int32(2) + quad
             wa_base = w_base + Int64(row_a) * Int64(self.k) + Int64(k_col0)
@@ -593,7 +601,7 @@ class GroupedWoaTCGemvKernel:
                     cur_sa_u8 = next_sa_u8
                     cur_sb_u8 = next_sb_u8
         for step in cutlass.range_constexpr(pair_steps * 2, self.chunks_per_warp):
-            chunk = split_chunk_base + warp * self.chunks_per_warp + step
+            chunk = split_chunk_base + eff_warp * self.chunks_per_warp + step
             k_col = chunk * Int32(64) + quad * Int32(16)
             sf_g = chunk * Int32(2) + (quad >> Int32(1))
             w_off = Int64(k_col)
@@ -991,7 +999,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 13, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 14, key
             ),
         )
         _configure_prefer_l1_carveout(

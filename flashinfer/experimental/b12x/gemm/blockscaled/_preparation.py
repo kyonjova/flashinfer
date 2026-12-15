@@ -288,6 +288,7 @@ def compile_packed(
                         config.split_k,
                         config.mma_warps or 8,
                         config.tile_n or 16,
+                        use_dsmem=config.tc_gemv_dsmem,
                     )
                 return {
                     "gemm": gemm,
@@ -1063,6 +1064,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 warps=config.mma_warps or 4,
                 padded_k=query.padded_in_features,
             )
+        if query.recipe == "mxfp8" and config.tc_gemv_dsmem is not None:
+            return bool(config.tc_gemv_dsmem)
         from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
 
         return _mxfp8_tc_gemv_auto_dsmem(
