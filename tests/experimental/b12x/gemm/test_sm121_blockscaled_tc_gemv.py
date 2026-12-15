@@ -661,3 +661,140 @@ def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
     assert "has_side_effects=False" in v4_ro_src
     assert "ld_global_cs_v4_u32" not in inspect.getsource(_mxfp8_tc_gemv)
     assert "ld_global_cs_v4_u32" not in inspect.getsource(wo_tc_gemv)
+
+
+def test_mxfp8_tc_gemv_alignment_validation_and_decode_parity() -> None:
+    """Validate weight/output alignment guards and pipelined/vectorized epilogue parity."""
+    from b12x.gemm.blockscaled._a16 import scale_storage
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        compile_mxfp8_tc_gemv,
+        compile_mxfp8_tc_gemv_rope,
+        mxfp8_tc_gemv_flags_bytes,
+        mxfp8_tc_gemv_partials_bytes,
+    )
+
+    device = require_b12x()
+    ordinal = int(device.index or 0)
+
+    # Alignment validation at the launch boundary for paired 256-bit weights and 128-bit outputs.
+    n_al, k_al = 64, 512
+    fn_al = compile_mxfp8_tc_gemv(
+        ordinal, n_al, k_al, k_al, 8, 1, 2, 16, use_pdl=False, use_dsmem=False
+    )
+    weight_al, decoded_al, _ = make_weight("mxfp8", n_al, k_al)
+    scales_al = scale_storage(weight_al.weight.scale_mma, n_al, k_al, 32)
+    x_al = torch.randn(4, k_al, device=device, dtype=torch.bfloat16) * 0.25
+    out_al = torch.empty((4, n_al), device=device, dtype=torch.bfloat16)
+
+    w_backing = torch.empty(n_al * k_al + 16, device=device, dtype=torch.uint8)
+    w_misaligned = w_backing[16:].view(n_al, k_al).view(torch.float8_e4m3fn)
+    assert w_misaligned.data_ptr() % 32 == 16
+    with pytest.raises(ValueError, match="32-byte-aligned weight storage"):
+        fn_al(x_al, w_misaligned, scales_al, out_al, None, None, None)
+
+    o_backing = torch.empty(4 * n_al + 1, device=device, dtype=torch.bfloat16)
+    o_misaligned = o_backing[1:].view(4, n_al)
+    assert o_misaligned.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte-aligned output storage"):
+        fn_al(x_al, weight_al.weight.values, scales_al, o_misaligned, None, None, None)
+
+    # Scalar output fallback when n % 8 != 0 handles non-16B-aligned row strides.
+    n_odd = 20
+    fn_odd = compile_mxfp8_tc_gemv(
+        ordinal, n_odd, k_al, k_al, 8, 1, 2, 16, use_pdl=False, use_dsmem=False
+    )
+    weight_odd, decoded_odd, _ = make_weight("mxfp8", n_odd, k_al)
+    scales_odd = scale_storage(weight_odd.weight.scale_mma, n_odd, k_al, 32)
+    o_odd = torch.empty((4, n_odd), device=device, dtype=torch.bfloat16)
+    fn_odd(x_al, weight_odd.weight.values, scales_odd, o_odd, None, None, None)
+    torch.cuda.synchronize()
+    assert_close(o_odd, x_al.float() @ decoded_odd.T)
+
+    # Parity across representative decode shapes covering pipelined psteps, half-SMEM reduction,
+    # vectorized STG.128, tail loops (K=576/640), DSMEM and non-DSMEM split-K, and M=1,4,7,8,16.
+    cases = [
+        (1792, 5120, 5120, 2, 4, False),
+        (1792, 5120, 5120, 1, 8, False),
+        (8192, 1280, 1280, 1, 2, False),
+        (8192, 1280, 1280, 1, 4, False),
+        (5120, 2048, 2048, 1, 8, False),
+        (5120, 2048, 2048, 2, 8, True),
+        (1152, 5120, 5120, 2, 4, True),
+        (5120, 576, 640, 1, 4, False),
+    ]
+    for idx, (n, in_f, pad_k, sk, warps, use_dsmem) in enumerate(cases):
+        torch.manual_seed(9100 + idx * 31)
+        weight, decoded, _ = make_weight("mxfp8", n, pad_k)
+        scales = scale_storage(weight.weight.scale_mma, n, pad_k, 32)
+        for m in (1, 4, 7, 8, 16):
+            if m == 16 and (use_dsmem or n > 5120):
+                continue
+            fn = compile_mxfp8_tc_gemv(
+                ordinal,
+                n,
+                in_f,
+                pad_k,
+                m,
+                sk,
+                warps,
+                16,
+                use_pdl=False,
+                use_dsmem=use_dsmem,
+            )
+            src = torch.randn(m, in_f, device=device, dtype=torch.bfloat16) * 0.25
+            out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            sc = fl = None
+            if sk > 1 and not use_dsmem:
+                sc = torch.empty(
+                    mxfp8_tc_gemv_partials_bytes(m, n, sk, 16) // 4,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                fl = torch.zeros(
+                    mxfp8_tc_gemv_flags_bytes(n, sk, 16) // 4,
+                    device=device,
+                    dtype=torch.uint32,
+                )
+            fn(src, weight.weight.values, scales, out, sc, fl, None)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all()
+            ref = src.float() @ decoded[:, :in_f].T
+            assert_close(out, ref)
+
+    # Fused Q-RoPE epilogue parity with vectorized STG.128 output store.
+    n_rope, k_rope = 1024, 1280
+    torch.manual_seed(9300)
+    w_rope, d_rope, _ = make_weight("mxfp8", n_rope, k_rope)
+    s_rope = scale_storage(w_rope.weight.scale_mma, n_rope, k_rope, 32)
+    for m in (1, 7, 8):
+        src = torch.randn(m, k_rope, device=device, dtype=torch.bfloat16) * 0.25
+        angles = torch.randn(m, 32, device=device, dtype=torch.float32) * 0.5
+        cs = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).contiguous()
+        out = torch.empty((m, n_rope), device=device, dtype=torch.bfloat16)
+        fn_rope = compile_mxfp8_tc_gemv_rope(
+            ordinal,
+            n_rope,
+            k_rope,
+            k_rope,
+            m,
+            1,
+            2,
+            16,
+            head_dim=128,
+            rope_dim=64,
+            use_pdl=False,
+            use_dsmem=False,
+        )
+        fn_rope(src, w_rope.weight.values, s_rope, out, cs, None, None, None)
+        torch.cuda.synchronize()
+        raw_ref = (src.float() @ d_rope.T).view(m, n_rope // 128, 128)
+        nope = raw_ref[..., :64]
+        r_ev = raw_ref[..., 64::2]
+        r_od = raw_ref[..., 65::2]
+        c_v = cs[:, None, :32]
+        s_v = cs[:, None, 32:]
+        rot = torch.empty_like(raw_ref[..., 64:])
+        rot[..., 0::2] = r_ev * c_v - r_od * s_v
+        rot[..., 1::2] = r_od * c_v + r_ev * s_v
+        ref_rope = torch.cat([nope, rot], dim=-1).view(m, n_rope)
+        assert_close(out, ref_rope)

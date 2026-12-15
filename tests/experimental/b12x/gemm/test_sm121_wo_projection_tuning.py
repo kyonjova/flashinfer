@@ -1034,3 +1034,236 @@ def test_sm121_wob_unaligned_hidden_5121_prepares_and_runs():
             out.float().flatten(), ref.flatten(), dim=0
         ).item()
         assert cos > 0.995
+
+
+def test_grouped_woa_pstep_rope_info_compile_time_gating():
+    """Compile-time pstep RoPE gating skips non-RoPE K pairs for aligned head_dim."""
+    from b12x.gemm.wo_projection._tc_gemv import GroupedWoaTCGemvKernel
+
+    # K=4096, sk=1, warps=8 -> 4 pair_steps of 128 elements within head_dim=512.
+    # Only pstep=3 (head offsets 384..511) overlaps nope_dim=448..511.
+    k_sk1 = GroupedWoaTCGemvKernel(
+        groups=2,
+        rank=1024,
+        group_width=4096,
+        max_m_tiles=1,
+        split_k=1,
+        warps=8,
+        fuse_inv_rope=True,
+        head_dim=512,
+        nope_dim=448,
+        rope_dim=64,
+    )
+    assert k_sk1.pair_steps == 4
+    assert [k_sk1._pstep_rope_info(p) for p in range(4)] == [
+        (False, 0),
+        (False, 128),
+        (False, 256),
+        (True, 384),
+    ]
+
+    # sk=2, warps=8 -> 2 pair_steps per warp, stride_gcd=256: pstep=0 is always nope,
+    # pstep=1 hits rope on half the warps (single_head_base=None -> runtime bitmask).
+    k_sk2 = GroupedWoaTCGemvKernel(
+        groups=2,
+        rank=1024,
+        group_width=4096,
+        max_m_tiles=1,
+        split_k=2,
+        warps=8,
+        fuse_inv_rope=True,
+        head_dim=512,
+        nope_dim=448,
+        rope_dim=64,
+    )
+    assert k_sk2.pair_steps == 2
+    assert [k_sk2._pstep_rope_info(p) for p in range(2)] == [
+        (False, None),
+        (True, None),
+    ]
+
+    # Plain mode never emits inverse-RoPE work.
+    k_plain = GroupedWoaTCGemvKernel(
+        groups=2,
+        rank=1024,
+        group_width=4096,
+        max_m_tiles=1,
+        split_k=1,
+        warps=8,
+        fuse_inv_rope=False,
+    )
+    assert all(k_plain._pstep_rope_info(p) == (False, None) for p in range(4))
+
+
+def test_grouped_woa_alignment_validation_and_inv_rope_parity():
+    """Validate WO-A alignment guards and pipelined/lifted inverse-RoPE GPU parity."""
+    import torch
+
+    from b12x.gemm._shared.wo_mxfp8 import (
+        materialize_mxfp8_scale_rows,
+        quantize_wo_projection_weights_mxfp8_torch,
+    )
+    from b12x.gemm.wo_projection._tc_gemv import (
+        compile_grouped_woa_tc_gemv,
+        wo_a16_tc_gemv_flags_bytes,
+        wo_a16_tc_gemv_splitk_bytes,
+    )
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    ordinal = int(device.index or 0)
+
+    # Alignment guards for paired 256-bit weight loads and vectorized 128-bit tmp stores.
+    groups_al, rank_al, k_al = 2, 64, 512
+    fn_al = compile_grouped_woa_tc_gemv(
+        ordinal, groups_al, rank_al, k_al, 8, 1, 2, use_pdl=False, use_dsmem=False
+    )
+    w_a_raw = (torch.randn((groups_al, rank_al, k_al), device=device) * 0.05).bfloat16()
+    w_b_raw = (torch.randn((64, groups_al * rank_al), device=device) * 0.05).bfloat16()
+    weights_al = quantize_wo_projection_weights_mxfp8_torch(w_a_raw, w_b_raw)
+    src_al = (
+        torch.randn((4, groups_al, k_al), device=device, dtype=torch.bfloat16) * 0.2
+    )
+    tmp_al = torch.empty((4, groups_al * rank_al), device=device, dtype=torch.bfloat16)
+
+    w_backing = torch.empty(
+        groups_al * rank_al * k_al + 16, device=device, dtype=torch.uint8
+    )
+    w_mis = w_backing[16:].view(groups_al, rank_al, k_al).view(torch.float8_e4m3fn)
+    assert w_mis.data_ptr() % 32 == 16
+    with pytest.raises(ValueError, match="32-byte-aligned weight storage"):
+        fn_al(
+            src_al,
+            None,
+            None,
+            w_mis,
+            weights_al.wo_a.scale_mma,
+            tmp_al,
+            None,
+            None,
+            None,
+        )
+
+    o_backing = torch.empty(
+        4 * groups_al * rank_al + 1, device=device, dtype=torch.bfloat16
+    )
+    o_mis = o_backing[1:].view(4, groups_al * rank_al)
+    assert o_mis.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte-aligned output storage"):
+        fn_al(
+            src_al,
+            None,
+            None,
+            weights_al.wo_a.values,
+            weights_al.wo_a.scale_mma,
+            o_mis,
+            None,
+            None,
+            None,
+        )
+
+    # Grouped WO-A 2g x (1024, 4096) parity for plain and lifted inv_rope across M and split-K.
+    torch.manual_seed(9400)
+    groups, rank, width = 2, 1024, 4096
+    w_a = (torch.randn((groups, rank, width), device=device) * 0.03).bfloat16()
+    w_b = (torch.randn((64, groups * rank), device=device) * 0.03).bfloat16()
+    weights = quantize_wo_projection_weights_mxfp8_torch(w_a, w_b)
+    scale_rows = materialize_mxfp8_scale_rows(weights.wo_a)
+    w_a_deq = weights.wo_a.values.permute(2, 0, 1).float() * torch.exp2(
+        scale_rows.view(torch.uint8).float() - 127.0
+    ).repeat_interleave(32, dim=-1)
+    max_pos = 32
+    ang = torch.randn((max_pos, 32), device=device, dtype=torch.float32) * 0.5
+    cs = torch.cat([torch.cos(ang), torch.sin(ang)], dim=-1).contiguous()
+
+    for fuse_inv_rope in (False, True):
+        for sk, warps, use_dsmem in ((1, 8, False), (2, 8, False), (2, 8, True)):
+            for m in (1, 4, 7, 8, 16):
+                if m == 16 and use_dsmem:
+                    continue
+                fn = compile_grouped_woa_tc_gemv(
+                    ordinal,
+                    groups,
+                    rank,
+                    width,
+                    m,
+                    sk,
+                    warps,
+                    fuse_inv_rope=fuse_inv_rope,
+                    head_dim=512,
+                    nope_dim=448,
+                    rope_dim=64,
+                    use_pdl=False,
+                    use_dsmem=use_dsmem,
+                )
+                tmp = torch.full(
+                    (m, groups * rank),
+                    float("nan"),
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                sc = fl = None
+                if sk > 1 and not use_dsmem:
+                    sc = torch.empty(
+                        wo_a16_tc_gemv_splitk_bytes(m, groups, rank, sk) // 4,
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    fl = torch.zeros(
+                        wo_a16_tc_gemv_flags_bytes(groups, rank, sk) // 4,
+                        device=device,
+                        dtype=torch.uint32,
+                    )
+                if fuse_inv_rope:
+                    o = (
+                        torch.randn(
+                            (m, groups * 8, 512), device=device, dtype=torch.bfloat16
+                        )
+                        * 0.2
+                    )
+                    pos = torch.arange(m, device=device, dtype=torch.int64)
+                    fn(
+                        o,
+                        pos,
+                        cs,
+                        weights.wo_a.values,
+                        weights.wo_a.scale_mma,
+                        tmp,
+                        sc,
+                        fl,
+                        None,
+                    )
+                    torch.cuda.synchronize()
+                    x_ref = o.float().clone()
+                    c = cs[pos, :32][:, None, :]
+                    s = cs[pos, 32:][:, None, :]
+                    ev = x_ref[..., 448::2].clone()
+                    od = x_ref[..., 449::2].clone()
+                    x_ref[..., 448::2] = (ev * c + od * s).to(torch.bfloat16).float()
+                    x_ref[..., 449::2] = (od * c - ev * s).to(torch.bfloat16).float()
+                    x_ref = x_ref.view(m, groups, width)
+                else:
+                    src = (
+                        torch.randn(
+                            (m, groups, width), device=device, dtype=torch.bfloat16
+                        )
+                        * 0.2
+                    )
+                    fn(
+                        src,
+                        None,
+                        None,
+                        weights.wo_a.values,
+                        weights.wo_a.scale_mma,
+                        tmp,
+                        sc,
+                        fl,
+                        None,
+                    )
+                    torch.cuda.synchronize()
+                    x_ref = src.float()
+                ref = torch.einsum("tgd,grd->tgr", x_ref, w_a_deq).reshape(
+                    m, groups * rank
+                )
+                assert torch.isfinite(tmp).all()
+                torch.testing.assert_close(tmp.float(), ref, rtol=2e-2, atol=2e-2)

@@ -31,6 +31,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
+    st_global_v4_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
@@ -42,6 +43,8 @@ from b12x._lib.utils.device import (
 )
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
+    _occupancy_query_prohibited,
+    _resolve_cu_function,
     dsmem_partials_smem_bytes,
     sm120_dsmem_auto_enabled,
     sm120_dsmem_auto_requires_single_wave,
@@ -307,26 +310,123 @@ def _ld_global_nc_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
 
 
 @cute.jit
-def _load_weight_v8_u32(
-    w_base: Int64, addr: Int64, coherent: cutlass.Constexpr[bool] = False
+def _load_weight_v8_u32(addr: Int64, coherent: cutlass.Constexpr[bool] = False):
+    if cutlass.const_expr(coherent):
+        return _ld_global_evict_v8_u32(addr)
+    return _ld_global_nc_evict_v8_u32(addr)
+
+
+@dsl_user_op
+def _pack_f32x2_to_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
+    """Convert two FP32 values to a packed BF16x2 word (lo in bits 0..15, hi in 16..31)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(hi).ir_value(loc=loc, ip=ip),
+                Float32(lo).ir_value(loc=loc, ip=ip),
+            ],
+            "cvt.rn.bf16x2.f32 $0, $1, $2;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _store_tile_f32_to_bf16_vec128(
+    out_base: Int64,
+    out_cols: cutlass.Constexpr[int],
+    col_limit: cutlass.Constexpr[int],
+    col_offset: Int32,
+    first_col: Int32,
+    row_base: Int32,
+    rows: Int32,
+    group: Int32,
+    quad: Int32,
+    lane: Int32,
+    s0: Float32,
+    s1: Float32,
+    s2: Float32,
+    s3: Float32,
 ):
-    p0 = Uint32(0)
-    p1 = Uint32(0)
-    p2 = Uint32(0)
-    p3 = Uint32(0)
-    p4 = Uint32(0)
-    p5 = Uint32(0)
-    p6 = Uint32(0)
-    p7 = Uint32(0)
-    if (w_base & Int64(31)) == Int64(0):
-        if cutlass.const_expr(coherent):
-            p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_evict_v8_u32(addr)
-        else:
-            p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_nc_evict_v8_u32(addr)
-    else:
-        p0, p1, p2, p3 = _load_v4_u32(addr, coherent)
-        p4, p5, p6, p7 = _load_v4_u32(addr + Int64(16), coherent)
-    return (p0, p1, p2, p3, p4, p5, p6, p7)
+    """Transpose one 8x16 MMA output tile in registers via 5 shuffles and issue STG.E.128."""
+    is_odd = (group & Int32(1)) != Int32(0)
+    send_lo = s0 if is_odd else s1
+    peer_lo = cute.arch.shuffle_sync_bfly(send_lo, offset=4)
+    u_lo = _pack_f32x2_to_bf16x2(
+        peer_lo if is_odd else s0,
+        s1 if is_odd else peer_lo,
+    )
+    send_hi = s2 if is_odd else s3
+    peer_hi = cute.arch.shuffle_sync_bfly(send_hi, offset=4)
+    u_hi = _pack_f32x2_to_bf16x2(
+        peer_hi if is_odd else s2,
+        s3 if is_odd else peer_hi,
+    )
+    is_hi_half = (group & Int32(2)) != Int32(0)
+    send_s2 = u_lo if is_hi_half else u_hi
+    peer_s2 = cute.arch.shuffle_sync_bfly(send_s2, offset=8)
+    w0 = peer_s2 if is_hi_half else u_lo
+    w1 = u_hi if is_hi_half else peer_s2
+    w2 = cute.arch.shuffle_sync_bfly(w0, offset=16)
+    w3 = cute.arch.shuffle_sync_bfly(w1, offset=16)
+    if lane < Int32(16):
+        r_lane = row_base + quad * Int32(2) + (group & Int32(1))
+        c_lane = first_col + (group >> Int32(1)) * Int32(8)
+        if c_lane < Int32(col_limit) and r_lane < rows:
+            st_global_v4_u32(
+                out_base
+                + (Int64(r_lane) * Int64(out_cols) + Int64(col_offset + c_lane))
+                * Int64(2),
+                w0,
+                w1,
+                w2,
+                w3,
+            )
+
+
+def _configure_prefer_l1_carveout(
+    raw_program,
+    *,
+    threads_per_block: int,
+    dynamic_smem_bytes: int,
+) -> None:
+    """Select the smallest SM12x SMEM carveout that preserves full CTA occupancy."""
+    if _occupancy_query_prohibited():
+        return
+    try:
+        func = _resolve_cu_function(raw_program)
+        if func is None:
+            return
+        st0, max_default = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            func, int(threads_per_block), int(dynamic_smem_bytes)
+        )
+        if st0 != cuda.CUresult.CUDA_SUCCESS or max_default <= 0:
+            return
+        attr = (
+            cuda.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+        )
+        for pct in (0, 16, 25):
+            st_set = cuda.cuFuncSetAttribute(func, attr, pct)
+            if isinstance(st_set, tuple):
+                st_set = st_set[0]
+            if st_set != cuda.CUresult.CUDA_SUCCESS:
+                continue
+            st_q, blocks = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                func, int(threads_per_block), int(dynamic_smem_bytes)
+            )
+            if st_q == cuda.CUresult.CUDA_SUCCESS and blocks >= max_default:
+                return
+        cuda.cuFuncSetAttribute(
+            func, attr, int(cuda.CUshared_carveout.CU_SHAREDMEM_CARVEOUT_DEFAULT)
+        )
+    except Exception:
+        return
 
 
 @cute.jit
@@ -504,6 +604,26 @@ class MXFP8MultiRowTCGemvKernel:
         self.chunks_per_split = (self.active_k // 64) // self.split_k
         self.warps = effective_mxfp8_tc_gemv_warps(self.active_k, self.split_k, warps)
         self.chunks_per_warp = self.chunks_per_split // self.warps
+        self.pair_steps = (
+            self.chunks_per_warp // 2
+            if (
+                self.n_tiles == 1
+                and self.in_features == self.active_k
+                and self.k % 128 == 0
+                and self.chunks_per_warp >= 2
+            )
+            else 0
+        )
+        self._use_half_smem = (
+            self.max_m_tiles == 1
+            and self.n_tiles == 1
+            and self.warps >= 2
+            and self.warps % 2 == 0
+        )
+        self.smem_warp_slots = self.warps // 2 if self._use_half_smem else self.warps
+        self.dynamic_smem_bytes = (
+            self.smem_warp_slots * _LANES * 4 * self.max_m_tiles * self.n_tiles * 4
+        )
 
     def _shared_storage_cls(self):
         class SharedStorage:
@@ -512,11 +632,11 @@ class MXFP8MultiRowTCGemvKernel:
         SharedStorage.__annotations__ = {
             "partials": cute.struct.Align[
                 cute.struct.MemRange[
-                    Float32, self.warps * _LANES * 4 * self.max_m_tiles * self.n_tiles
+                    Float32,
+                    self.smem_warp_slots * _LANES * 4 * self.max_m_tiles * self.n_tiles,
                 ],
                 16,
             ],
-            "last": cute.struct.Align[cute.struct.MemRange[Uint32, 1], 4],
         }
         return cute.struct(SharedStorage)
 
@@ -633,6 +753,96 @@ class MXFP8MultiRowTCGemvKernel:
                 bf_val = rot.to(BFloat16)
         return bf_val
 
+    @cute.jit
+    def _store_epilogue_tile(
+        self,
+        out: cute.Tensor,
+        out_base: Int64,
+        nt: cutlass.Constexpr[int],
+        mt: cutlass.Constexpr[int],
+        first_n: Int32,
+        rows: Int32,
+        group: Int32,
+        quad: Int32,
+        lane: Int32,
+        is_odd,
+        in_rope,
+        cos_sin,
+        s0: Float32,
+        s1: Float32,
+        s2: Float32,
+        s3: Float32,
+    ):
+        if cutlass.const_expr(self.rope_head_dim > 0):
+            f_lo = first_n + Int32(nt * 16) + group
+            f_hi = first_n + Int32(nt * 16) + group + Int32(8)
+            r0 = Int32(mt * 8) + quad * Int32(2)
+            r1 = r0 + Int32(1)
+            b0 = self._maybe_rope(s0, f_lo, r0, rows, is_odd, in_rope, cos_sin)
+            b1 = self._maybe_rope(s1, f_lo, r1, rows, is_odd, in_rope, cos_sin)
+            b2 = self._maybe_rope(s2, f_hi, r0, rows, is_odd, in_rope, cos_sin)
+            b3 = self._maybe_rope(s3, f_hi, r1, rows, is_odd, in_rope, cos_sin)
+            if cutlass.const_expr(self.n % 8 == 0):
+                _store_tile_f32_to_bf16_vec128(
+                    out_base,
+                    self.n,
+                    self.n,
+                    Int32(0),
+                    first_n + Int32(nt * 16),
+                    Int32(mt * 8),
+                    rows,
+                    group,
+                    quad,
+                    lane,
+                    Float32(b0),
+                    Float32(b1),
+                    Float32(b2),
+                    Float32(b3),
+                )
+            else:
+                if f_lo < self.n:
+                    if r0 < rows:
+                        out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = b0
+                    if r1 < rows:
+                        out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = b1
+                if f_hi < self.n:
+                    if r0 < rows:
+                        out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = b2
+                    if r1 < rows:
+                        out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = b3
+        elif cutlass.const_expr(self.n % 8 == 0):
+            _store_tile_f32_to_bf16_vec128(
+                out_base,
+                self.n,
+                self.n,
+                Int32(0),
+                first_n + Int32(nt * 16),
+                Int32(mt * 8),
+                rows,
+                group,
+                quad,
+                lane,
+                s0,
+                s1,
+                s2,
+                s3,
+            )
+        else:
+            f_lo = first_n + Int32(nt * 16) + group
+            f_hi = first_n + Int32(nt * 16) + group + Int32(8)
+            r0 = Int32(mt * 8) + quad * Int32(2)
+            r1 = r0 + Int32(1)
+            if f_lo < self.n:
+                if r0 < rows:
+                    out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = s0.to(BFloat16)
+                if r1 < rows:
+                    out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = s1.to(BFloat16)
+            if f_hi < self.n:
+                if r0 < rows:
+                    out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = s2.to(BFloat16)
+                if r1 < rows:
+                    out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = s3.to(BFloat16)
+
     @cute.kernel
     def kernel(
         self,
@@ -656,6 +866,7 @@ class MXFP8MultiRowTCGemvKernel:
         w_base = Int64(w_u8.toint())
         s_base = Int64(s_u8.toint())
         x_base = get_ptr_as_int64(x, Int64(0))
+        out_base = get_ptr_as_int64(out, Int64(0))
 
         acc = cute.make_rmem_tensor((self.n_tiles, self.max_m_tiles, 4), Float32)
         for nt in cutlass.range_constexpr(self.n_tiles):
@@ -667,99 +878,177 @@ class MXFP8MultiRowTCGemvKernel:
         if cutlass.const_expr(self.n_tiles == 1):
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b = cutlass.min(first_n + group + 8, Int32(self.n - 1))
-            pair_steps = (
-                self.chunks_per_warp // 2
-                if (
-                    self.in_features == self.active_k
-                    and self.k % 128 == 0
-                    and self.chunks_per_warp >= 2
-                )
-                else 0
-            )
+            pair_steps = self.pair_steps
             # Wait on prior grid before ANY global weight, scale, or activation
             # load so a same-stream producer writing RHS weights/scales cannot
             # race with consumer PDL (matching the n_tiles == 2 path below).
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
                 cute.arch.griddepcontrol_launch_dependents()
-            for pstep in cutlass.range_constexpr(pair_steps):
-                chunk = split_chunk_base + warp * self.chunks_per_warp + pstep * 2
-                k_col = chunk * Int32(64) + quad * Int32(32)
-                g = chunk * Int32(2) + quad
-                w_off = Int64(k_col)
-                x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = _load_weight_v8_u32(
-                    w_base,
-                    w_base + Int64(row_a) * Int64(self.k) + w_off,
-                    self.use_pdl,
-                )
-                pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = _load_weight_v8_u32(
-                    w_base,
-                    w_base + Int64(row_b) * Int64(self.k) + w_off,
-                    self.use_pdl,
-                )
-                sa = _ue8m0_to_bf16x2_sm120(
-                    _load_u8(
-                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
-                        self.use_pdl,
+            if cutlass.const_expr(pair_steps > 0):
+                chunk0 = split_chunk_base + warp * self.chunks_per_warp
+                k_col0 = chunk0 * Int32(64) + quad * Int32(32)
+                g0 = chunk0 * Int32(2) + quad
+                wa_base = w_base + Int64(row_a) * Int64(self.k) + Int64(k_col0)
+                wb_base = w_base + Int64(row_b) * Int64(self.k) + Int64(k_col0)
+                sa_base = s_base + _f8_128x4_offset(row_a, g0, self.k_blocks4)
+                sb_base = s_base + _f8_128x4_offset(row_b, g0, self.k_blocks4)
+                x_row_stride_bytes = x_stride_elems * Int64(2)
+                x_off0 = Int64(k_col0) * Int64(2)
+                hoist_x = self.max_m_tiles <= 2
+                if cutlass.const_expr(hoist_x):
+                    x_ptrs = tuple(
+                        x_base
+                        + Int64(cutlass.min(Int32(mt * 8) + group, rows - 1))
+                        * x_row_stride_bytes
+                        + x_off0
+                        for mt in range(self.max_m_tiles)
                     )
-                )
-                sb = _ue8m0_to_bf16x2_sm120(
-                    _load_u8(
-                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
-                        self.use_pdl,
-                    )
-                )
-                pa_words = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
-                pb_words = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
-                for quarter in cutlass.range_constexpr(4):
-                    wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pa_words[quarter * 2], sa
-                    )
-                    wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pa_words[quarter * 2 + 1], sa
-                    )
-                    wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pb_words[quarter * 2], sb
-                    )
-                    wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pb_words[quarter * 2 + 1], sb
-                    )
-                    h_off = x_off + Int64(quarter * 16)
-                    for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                        px = x_base + Int64(token) * (x_stride_elems * Int64(2)) + h_off
-                        x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            acc[0, mt, 0],
-                            acc[0, mt, 1],
-                            acc[0, mt, 2],
-                            acc[0, mt, 3],
-                            wa0,
-                            wb0,
-                            wa1,
-                            wb1,
-                            x0,
-                            x1,
+                else:
+                    x_base0 = x_base + x_off0
+                use_pipe = pair_steps >= 2 and self.max_m_tiles == 1
+                if cutlass.const_expr(use_pipe):
+                    cur_pa = _load_weight_v8_u32(wa_base, self.use_pdl)
+                    cur_pb = _load_weight_v8_u32(wb_base, self.use_pdl)
+                    cur_sa_u8 = _load_u8(sa_base, self.use_pdl)
+                    cur_sb_u8 = _load_u8(sb_base, self.use_pdl)
+                    for pstep in cutlass.range_constexpr(pair_steps):
+                        if cutlass.const_expr(pstep + 1 < pair_steps):
+                            next_pa = _load_weight_v8_u32(
+                                wa_base + Int64((pstep + 1) * 128), self.use_pdl
+                            )
+                            next_pb = _load_weight_v8_u32(
+                                wb_base + Int64((pstep + 1) * 128), self.use_pdl
+                            )
+                            next_sa_u8 = _load_u8(
+                                sa_base + Int64((pstep + 1) * 512), self.use_pdl
+                            )
+                            next_sb_u8 = _load_u8(
+                                sb_base + Int64((pstep + 1) * 512), self.use_pdl
+                            )
+                        sa = _ue8m0_to_bf16x2_sm120(cur_sa_u8)
+                        sb = _ue8m0_to_bf16x2_sm120(cur_sb_u8)
+                        for quarter in cutlass.range_constexpr(4):
+                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                cur_pa[quarter * 2], sa
+                            )
+                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                cur_pa[quarter * 2 + 1], sa
+                            )
+                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                cur_pb[quarter * 2], sb
+                            )
+                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                cur_pb[quarter * 2 + 1], sb
+                            )
+                            step_x_off = Int64(pstep * 256 + quarter * 16)
+                            for mt in cutlass.range_constexpr(self.max_m_tiles):
+                                px = x_ptrs[mt] + step_x_off
+                                x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
+                                a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                    acc[0, mt, 0],
+                                    acc[0, mt, 1],
+                                    acc[0, mt, 2],
+                                    acc[0, mt, 3],
+                                    wa0,
+                                    wb0,
+                                    wa1,
+                                    wb1,
+                                    x0,
+                                    x1,
+                                )
+                                a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                    a0,
+                                    a1,
+                                    a2,
+                                    a3,
+                                    wa2,
+                                    wb2,
+                                    wa3,
+                                    wb3,
+                                    x2,
+                                    x3,
+                                )
+                                (
+                                    acc[0, mt, 0],
+                                    acc[0, mt, 1],
+                                    acc[0, mt, 2],
+                                    acc[0, mt, 3],
+                                ) = (a0, a1, a2, a3)
+                        if cutlass.const_expr(pstep + 1 < pair_steps):
+                            cur_pa = next_pa
+                            cur_pb = next_pb
+                            cur_sa_u8 = next_sa_u8
+                            cur_sb_u8 = next_sb_u8
+                else:
+                    for pstep in cutlass.range_constexpr(pair_steps):
+                        pa_words = _load_weight_v8_u32(
+                            wa_base + Int64(pstep * 128), self.use_pdl
                         )
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wa2,
-                            wb2,
-                            wa3,
-                            wb3,
-                            x2,
-                            x3,
+                        pb_words = _load_weight_v8_u32(
+                            wb_base + Int64(pstep * 128), self.use_pdl
                         )
-                        acc[0, mt, 0], acc[0, mt, 1], acc[0, mt, 2], acc[0, mt, 3] = (
-                            a0,
-                            a1,
-                            a2,
-                            a3,
+                        sa = _ue8m0_to_bf16x2_sm120(
+                            _load_u8(sa_base + Int64(pstep * 512), self.use_pdl)
                         )
+                        sb = _ue8m0_to_bf16x2_sm120(
+                            _load_u8(sb_base + Int64(pstep * 512), self.use_pdl)
+                        )
+                        for quarter in cutlass.range_constexpr(4):
+                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pa_words[quarter * 2], sa
+                            )
+                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pa_words[quarter * 2 + 1], sa
+                            )
+                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pb_words[quarter * 2], sb
+                            )
+                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
+                                pb_words[quarter * 2 + 1], sb
+                            )
+                            step_x_off = Int64(pstep * 256 + quarter * 16)
+                            for mt in cutlass.range_constexpr(self.max_m_tiles):
+                                if cutlass.const_expr(hoist_x):
+                                    px = x_ptrs[mt] + step_x_off
+                                else:
+                                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                                    px = (
+                                        x_base0
+                                        + Int64(token) * x_row_stride_bytes
+                                        + step_x_off
+                                    )
+                                x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
+                                a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                    acc[0, mt, 0],
+                                    acc[0, mt, 1],
+                                    acc[0, mt, 2],
+                                    acc[0, mt, 3],
+                                    wa0,
+                                    wb0,
+                                    wa1,
+                                    wb1,
+                                    x0,
+                                    x1,
+                                )
+                                a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                    a0,
+                                    a1,
+                                    a2,
+                                    a3,
+                                    wa2,
+                                    wb2,
+                                    wa3,
+                                    wb3,
+                                    x2,
+                                    x3,
+                                )
+                                (
+                                    acc[0, mt, 0],
+                                    acc[0, mt, 1],
+                                    acc[0, mt, 2],
+                                    acc[0, mt, 3],
+                                ) = (a0, a1, a2, a3)
             for step in cutlass.range_constexpr(pair_steps * 2, self.chunks_per_warp):
                 chunk = split_chunk_base + warp * self.chunks_per_warp + step
                 k_col = chunk * Int32(64) + quad * Int32(16)
@@ -1001,10 +1290,45 @@ class MXFP8MultiRowTCGemvKernel:
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
             cute.make_layout(
-                (self.warps * _LANES * 4 * self.max_m_tiles * self.n_tiles,)
+                (self.smem_warp_slots * _LANES * 4 * self.max_m_tiles * self.n_tiles,)
             )
         )
-        if cutlass.const_expr(self.warps > 1):
+        if cutlass.const_expr(self._use_half_smem):
+            half_w = self.warps // 2
+            if warp >= Int32(half_w):
+                base = ((warp - Int32(half_w)) * _LANES + lane) * 4
+                partials[base + 0] = acc[0, 0, 0]
+                partials[base + 1] = acc[0, 0, 1]
+                partials[base + 2] = acc[0, 0, 2]
+                partials[base + 3] = acc[0, 0, 3]
+            cute.arch.sync_threads()
+            h0 = acc[0, 0, 0]
+            h1 = acc[0, 0, 1]
+            h2 = acc[0, 0, 2]
+            h3 = acc[0, 0, 3]
+            if warp < Int32(half_w):
+                pbase = (warp * _LANES + lane) * 4
+                h0 = h0 + partials[pbase + 0]
+                h1 = h1 + partials[pbase + 1]
+                h2 = h2 + partials[pbase + 2]
+                h3 = h3 + partials[pbase + 3]
+                if cutlass.const_expr(half_w > 1):
+                    if warp > Int32(0):
+                        partials[pbase + 0] = h0
+                        partials[pbase + 1] = h1
+                        partials[pbase + 2] = h2
+                        partials[pbase + 3] = h3
+            if cutlass.const_expr(half_w > 1):
+                cute.arch.sync_threads()
+                if warp == Int32(0):
+                    for w_i in cutlass.range_constexpr(1, half_w):
+                        pbase = (w_i * _LANES + lane) * 4
+                        h0 = h0 + partials[pbase + 0]
+                        h1 = h1 + partials[pbase + 1]
+                        h2 = h2 + partials[pbase + 2]
+                        h3 = h3 + partials[pbase + 3]
+            acc[0, 0, 0], acc[0, 0, 1], acc[0, 0, 2], acc[0, 0, 3] = h0, h1, h2, h3
+        elif cutlass.const_expr(self.warps > 1):
             for nt in cutlass.range_constexpr(self.n_tiles):
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     slot_idx = nt * self.max_m_tiles + mt
@@ -1014,6 +1338,14 @@ class MXFP8MultiRowTCGemvKernel:
             cute.arch.sync_threads()
 
         is_odd = (group & Int32(1)) != Int32(0)
+        t0 = Float32(0.0)
+        t1 = Float32(0.0)
+        t2 = Float32(0.0)
+        t3 = Float32(0.0)
+        s0 = Float32(0.0)
+        s1 = Float32(0.0)
+        s2 = Float32(0.0)
+        s3 = Float32(0.0)
         if cutlass.const_expr(self.split_k == 1):
             for nt in cutlass.range_constexpr(self.n_tiles):
                 in_rope = False
@@ -1024,62 +1356,18 @@ class MXFP8MultiRowTCGemvKernel:
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     slot_idx = nt * self.max_m_tiles + mt
                     if warp == Int32(slot_idx % self.warps):
-                        for e in cutlass.range_constexpr(4):
-                            total = (
-                                acc[nt, mt, e]
-                                if cutlass.const_expr(self.warps == 1)
-                                else Float32(0.0)
-                            )
-                            if cutlass.const_expr(self.warps > 1):
-                                for w_i in cutlass.range_constexpr(self.warps):
-                                    total = (
-                                        total
-                                        + partials[
-                                            (
-                                                (slot_idx * self.warps + w_i) * _LANES
-                                                + lane
-                                            )
-                                            * 4
-                                            + e
-                                        ]
-                                    )
-                            feature = first_n + nt * 16 + group + (8 if e >= 2 else 0)
-                            row = Int32(mt * 8) + quad * 2 + (e % 2)
-                            bf_val = self._maybe_rope(
-                                total, feature, row, rows, is_odd, in_rope, cos_sin
-                            )
-                            if feature < self.n and row < rows:
-                                out[Int64(row) * Int64(self.n) + Int64(feature)] = (
-                                    bf_val
-                                )
-        elif cutlass.const_expr(self.use_dsmem):
-            partials_addr = shared_ptr_to_u32(storage.partials.data_ptr())
-            for nt in cutlass.range_constexpr(self.n_tiles):
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    slot_idx = nt * self.max_m_tiles + mt
-                    if warp == Int32(slot_idx % self.warps):
-                        t0 = (
-                            acc[nt, mt, 0]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        t1 = (
-                            acc[nt, mt, 1]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        t2 = (
-                            acc[nt, mt, 2]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        t3 = (
-                            acc[nt, mt, 3]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        if cutlass.const_expr(self.warps > 1):
-                            for w_i in cutlass.range_constexpr(self.warps):
+                        if cutlass.const_expr(self._use_half_smem or self.warps == 1):
+                            t0 = acc[nt, mt, 0]
+                            t1 = acc[nt, mt, 1]
+                            t2 = acc[nt, mt, 2]
+                            t3 = acc[nt, mt, 3]
+                        else:
+                            pbase0 = ((slot_idx * self.warps) * _LANES + lane) * 4
+                            t0 = partials[pbase0 + 0]
+                            t1 = partials[pbase0 + 1]
+                            t2 = partials[pbase0 + 2]
+                            t3 = partials[pbase0 + 3]
+                            for w_i in cutlass.range_constexpr(1, self.warps):
                                 pbase = (
                                     (slot_idx * self.warps + w_i) * _LANES + lane
                                 ) * 4
@@ -1087,7 +1375,50 @@ class MXFP8MultiRowTCGemvKernel:
                                 t1 = t1 + partials[pbase + 1]
                                 t2 = t2 + partials[pbase + 2]
                                 t3 = t3 + partials[pbase + 3]
-                        p_out = (slot_idx * self.warps * _LANES + lane) * 4
+                        self._store_epilogue_tile(
+                            out,
+                            out_base,
+                            nt,
+                            mt,
+                            first_n,
+                            rows,
+                            group,
+                            quad,
+                            lane,
+                            is_odd,
+                            in_rope,
+                            cos_sin,
+                            t0,
+                            t1,
+                            t2,
+                            t3,
+                        )
+        elif cutlass.const_expr(self.use_dsmem):
+            partials_addr = shared_ptr_to_u32(storage.partials.data_ptr())
+            for nt in cutlass.range_constexpr(self.n_tiles):
+                for mt in cutlass.range_constexpr(self.max_m_tiles):
+                    slot_idx = nt * self.max_m_tiles + mt
+                    if warp == Int32(slot_idx % self.warps):
+                        if cutlass.const_expr(self._use_half_smem or self.warps == 1):
+                            t0 = acc[nt, mt, 0]
+                            t1 = acc[nt, mt, 1]
+                            t2 = acc[nt, mt, 2]
+                            t3 = acc[nt, mt, 3]
+                        else:
+                            pbase0 = ((slot_idx * self.warps) * _LANES + lane) * 4
+                            t0 = partials[pbase0 + 0]
+                            t1 = partials[pbase0 + 1]
+                            t2 = partials[pbase0 + 2]
+                            t3 = partials[pbase0 + 3]
+                            for w_i in cutlass.range_constexpr(1, self.warps):
+                                pbase = (
+                                    (slot_idx * self.warps + w_i) * _LANES + lane
+                                ) * 4
+                                t0 = t0 + partials[pbase + 0]
+                                t1 = t1 + partials[pbase + 1]
+                                t2 = t2 + partials[pbase + 2]
+                                t3 = t3 + partials[pbase + 3]
+                        p_out = (slot_idx * self.smem_warp_slots * _LANES + lane) * 4
                         partials[p_out + 0] = t0
                         partials[p_out + 1] = t1
                         partials[p_out + 2] = t2
@@ -1105,45 +1436,34 @@ class MXFP8MultiRowTCGemvKernel:
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
                         slot_idx = nt * self.max_m_tiles + mt
                         if warp == Int32(slot_idx % self.warps):
-                            s0 = Float32(0.0)
-                            s1 = Float32(0.0)
-                            s2 = Float32(0.0)
-                            s3 = Float32(0.0)
                             dsm_off = partials_addr + Int32(
-                                (slot_idx * self.warps * _LANES + lane) * 16
+                                (slot_idx * self.smem_warp_slots * _LANES + lane) * 16
                             )
-                            for sp in cutlass.range_constexpr(self.split_k):
+                            s0, s1, s2, s3 = ld_dsm_v4_f32(dsm_off, Int32(0))
+                            for sp in cutlass.range_constexpr(1, self.split_k):
                                 v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(sp))
                                 s0 = s0 + v0
                                 s1 = s1 + v1
                                 s2 = s2 + v2
                                 s3 = s3 + v3
-                            f_lo = first_n + nt * 16 + group
-                            f_hi = first_n + nt * 16 + group + 8
-                            r0 = Int32(mt * 8) + quad * 2
-                            r1 = r0 + 1
-                            b0 = self._maybe_rope(
-                                s0, f_lo, r0, rows, is_odd, in_rope, cos_sin
+                            self._store_epilogue_tile(
+                                out,
+                                out_base,
+                                nt,
+                                mt,
+                                first_n,
+                                rows,
+                                group,
+                                quad,
+                                lane,
+                                is_odd,
+                                in_rope,
+                                cos_sin,
+                                s0,
+                                s1,
+                                s2,
+                                s3,
                             )
-                            b1 = self._maybe_rope(
-                                s1, f_lo, r1, rows, is_odd, in_rope, cos_sin
-                            )
-                            b2 = self._maybe_rope(
-                                s2, f_hi, r0, rows, is_odd, in_rope, cos_sin
-                            )
-                            b3 = self._maybe_rope(
-                                s3, f_hi, r1, rows, is_odd, in_rope, cos_sin
-                            )
-                            if f_lo < self.n:
-                                if r0 < rows:
-                                    out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = b0
-                                if r1 < rows:
-                                    out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = b1
-                            if f_hi < self.n:
-                                if r0 < rows:
-                                    out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = b2
-                                if r1 < rows:
-                                    out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = b3
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
         else:
@@ -1154,28 +1474,18 @@ class MXFP8MultiRowTCGemvKernel:
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     slot_idx = nt * self.max_m_tiles + mt
                     if warp == Int32(slot_idx % self.warps):
-                        t0 = (
-                            acc[nt, mt, 0]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        t1 = (
-                            acc[nt, mt, 1]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        t2 = (
-                            acc[nt, mt, 2]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        t3 = (
-                            acc[nt, mt, 3]
-                            if cutlass.const_expr(self.warps == 1)
-                            else Float32(0.0)
-                        )
-                        if cutlass.const_expr(self.warps > 1):
-                            for w_i in cutlass.range_constexpr(self.warps):
+                        if cutlass.const_expr(self._use_half_smem or self.warps == 1):
+                            t0 = acc[nt, mt, 0]
+                            t1 = acc[nt, mt, 1]
+                            t2 = acc[nt, mt, 2]
+                            t3 = acc[nt, mt, 3]
+                        else:
+                            pbase0 = ((slot_idx * self.warps) * _LANES + lane) * 4
+                            t0 = partials[pbase0 + 0]
+                            t1 = partials[pbase0 + 1]
+                            t2 = partials[pbase0 + 2]
+                            t3 = partials[pbase0 + 3]
+                            for w_i in cutlass.range_constexpr(1, self.warps):
                                 pbase = (
                                     (slot_idx * self.warps + w_i) * _LANES + lane
                                 ) * 4
@@ -1188,15 +1498,14 @@ class MXFP8MultiRowTCGemvKernel:
                         ) * Int64(4)
                         _st_global_wb_v4_f32(vaddr, t0, t1, t2, t3)
             cute.arch.sync_threads()
-            last_flag = storage.last.get_tensor(cute.make_layout((1,)))
             flag_addr = Int64(flags.toint()) + Int64(n_tile) * Int64(4)
             if Int32(tid) == 0:
                 old = _atomic_add_gpu_u32(flag_addr, Uint32(1))
-                last_flag[Int32(0)] = (
-                    Uint32(1) if old == Uint32(self.split_k - 1) else Uint32(0)
+                partials[Int32(0)] = (
+                    Float32(1.0) if old == Uint32(self.split_k - 1) else Float32(0.0)
                 )
             cute.arch.sync_threads()
-            if last_flag[Int32(0)] == Uint32(1):
+            if partials[Int32(0)] != Float32(0.0):
                 tbase = Int64(n_tile) * self.split_k * tile_elems
                 for nt in cutlass.range_constexpr(self.n_tiles):
                     in_rope = False
@@ -1207,12 +1516,10 @@ class MXFP8MultiRowTCGemvKernel:
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
                         slot_idx = nt * self.max_m_tiles + mt
                         if warp == Int32(slot_idx % self.warps):
-                            s0 = Float32(0.0)
-                            s1 = Float32(0.0)
-                            s2 = Float32(0.0)
-                            s3 = Float32(0.0)
                             lane_off = Int64((slot_idx * _LANES + lane) * 4)
-                            for sp in cutlass.range_constexpr(self.split_k):
+                            raddr0 = scratch_base + (tbase + lane_off) * Int64(4)
+                            s0, s1, s2, s3 = _ld_global_cg_v4_f32(raddr0)
+                            for sp in cutlass.range_constexpr(1, self.split_k):
                                 raddr = scratch_base + (
                                     tbase + Int64(sp) * tile_elems + lane_off
                                 ) * Int64(4)
@@ -1221,32 +1528,24 @@ class MXFP8MultiRowTCGemvKernel:
                                 s1 = s1 + v1
                                 s2 = s2 + v2
                                 s3 = s3 + v3
-                            f_lo = first_n + nt * 16 + group
-                            f_hi = first_n + nt * 16 + group + 8
-                            r0 = Int32(mt * 8) + quad * 2
-                            r1 = r0 + 1
-                            b0 = self._maybe_rope(
-                                s0, f_lo, r0, rows, is_odd, in_rope, cos_sin
+                            self._store_epilogue_tile(
+                                out,
+                                out_base,
+                                nt,
+                                mt,
+                                first_n,
+                                rows,
+                                group,
+                                quad,
+                                lane,
+                                is_odd,
+                                in_rope,
+                                cos_sin,
+                                s0,
+                                s1,
+                                s2,
+                                s3,
                             )
-                            b1 = self._maybe_rope(
-                                s1, f_lo, r1, rows, is_odd, in_rope, cos_sin
-                            )
-                            b2 = self._maybe_rope(
-                                s2, f_hi, r0, rows, is_odd, in_rope, cos_sin
-                            )
-                            b3 = self._maybe_rope(
-                                s3, f_hi, r1, rows, is_odd, in_rope, cos_sin
-                            )
-                            if f_lo < self.n:
-                                if r0 < rows:
-                                    out[Int64(r0) * Int64(self.n) + Int64(f_lo)] = b0
-                                if r1 < rows:
-                                    out[Int64(r1) * Int64(self.n) + Int64(f_lo)] = b1
-                            if f_hi < self.n:
-                                if r0 < rows:
-                                    out[Int64(r0) * Int64(self.n) + Int64(f_hi)] = b2
-                                if r1 < rows:
-                                    out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = b3
                 cute.arch.sync_threads()
                 if Int32(tid) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
@@ -1293,9 +1592,15 @@ def _compile_mxfp8_tc_gemv_cached(
         use_pdl,
         use_dsmem,
     )
+    w_align = 32 if kernel.pair_steps > 0 else 16
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(
+            Uint8,
+            32 if w_align == 32 else 16,
+            cute.AddressSpace.gmem,
+            assumed_align=w_align,
+        ),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1309,8 +1614,13 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 18, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 19, key
             ),
+        )
+        _configure_prefer_l1_carveout(
+            raw,
+            threads_per_block=eff_warps * _LANES,
+            dynamic_smem_bytes=kernel.dynamic_smem_bytes,
         )
 
     partials_bytes = mxfp8_tc_gemv_partials_bytes(
@@ -1320,8 +1630,18 @@ def _compile_mxfp8_tc_gemv_cached(
     required_workspace = mxfp8_tc_gemv_workspace_bytes(
         max_m_tiles * 8, n, split_k, n_per_cta
     )
+    require_w_align32 = kernel.pair_steps > 0
+    require_out_align16 = kernel.n % 8 == 0
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
+        if require_w_align32 and int(values.data_ptr()) % 32 != 0:
+            raise ValueError(
+                "MXFP8 TC-GEMV paired 256-bit weight loads require 32-byte-aligned weight storage"
+            )
+        if require_out_align16 and int(output.data_ptr()) % 16 != 0:
+            raise ValueError(
+                "MXFP8 TC-GEMV vectorized output stores require 16-byte-aligned output storage"
+            )
         cu_stream = cuda_stream_from_int_or_current(stream)
         if split_k > 1 and not use_dsmem:
             if scratch is None:
@@ -1366,7 +1686,10 @@ def _compile_mxfp8_tc_gemv_cached(
                     assumed_align=16,
                 ),
                 make_ptr(
-                    Uint8, values.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8,
+                    values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=w_align,
                 ),
                 make_ptr(
                     Uint8,
@@ -1562,9 +1885,15 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         use_pdl,
         use_dsmem,
     )
+    w_align = 32 if kernel.pair_steps > 0 else 16
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(
+            Uint8,
+            32 if w_align == 32 else 16,
+            cute.AddressSpace.gmem,
+            assumed_align=w_align,
+        ),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1579,8 +1908,13 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 12, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 13, key
             ),
+        )
+        _configure_prefer_l1_carveout(
+            raw,
+            threads_per_block=eff_warps * _LANES,
+            dynamic_smem_bytes=kernel.dynamic_smem_bytes,
         )
 
     partials_bytes = mxfp8_tc_gemv_partials_bytes(
@@ -1590,8 +1924,18 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     required_workspace = mxfp8_tc_gemv_workspace_bytes(
         max_m_tiles * 8, n, split_k, n_per_cta
     )
+    require_w_align32 = kernel.pair_steps > 0
+    require_out_align16 = kernel.n % 8 == 0
 
     def run(source, values, scale_bytes, output, cos_sin, scratch, flags, stream):
+        if require_w_align32 and int(values.data_ptr()) % 32 != 0:
+            raise ValueError(
+                "MXFP8 TC-GEMV paired 256-bit weight loads require 32-byte-aligned weight storage"
+            )
+        if require_out_align16 and int(output.data_ptr()) % 16 != 0:
+            raise ValueError(
+                "MXFP8 TC-GEMV vectorized output stores require 16-byte-aligned output storage"
+            )
         cu_stream = cuda_stream_from_int_or_current(stream)
         if split_k > 1 and not use_dsmem:
             if scratch is None:
@@ -1636,7 +1980,10 @@ def _compile_mxfp8_tc_gemv_rope_cached(
                     assumed_align=16,
                 ),
                 make_ptr(
-                    Uint8, values.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8,
+                    values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=w_align,
                 ),
                 make_ptr(
                     Uint8,
