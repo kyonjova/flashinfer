@@ -586,3 +586,78 @@ def test_sm121_mxfp8_tc_gemv_swiglu_provided_workspace_cuda_graph_parity() -> No
                     assert_close(out, ref)
             finally:
                 graph.reset()
+
+
+def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
+    """SM121 tile_n=16 candidates exclude odd-chunk warps=8 and expose even-chunk warps=2."""
+    import inspect
+
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc_gemv
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+    def _tc_choices(q: BlockscaledQuery, dev: DeviceIdentity) -> set[tuple[int, int]]:
+        return {
+            (cfg.split_k, cfg.mma_warps)
+            for _, cfg in TUNING.choices(q, dev)
+            if cfg.mode == "a16" and cfg.a16_backend == "tc_gemv" and cfg.tile_n == 16
+        }
+
+    # K=5120 (80 chunks): sk=2 gives chunks_per_split=40 (% 16 == 8), so SM121
+    # excludes warps=8 (odd chunks_per_warp=5) while keeping sk=1 warps=8 (10)
+    # and exposing sk=4 warps=2 (even chunks_per_warp=10).
+    for n in (1152, 1792):
+        q_5120 = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=8,
+            in_features=5120,
+            padded_in_features=5120,
+            out_features=n,
+            source_contiguous=True,
+        )
+        choices_121 = _tc_choices(q_5120, sm121)
+        assert (2, 8) not in choices_121
+        assert (2, 4) in choices_121
+        assert (1, 8) in choices_121
+        assert (4, 2) in choices_121
+        # SM120 retains odd chunks_per_warp warps=8 candidates.
+        assert (2, 8) in _tc_choices(q_5120, sm120)
+
+    # K=1280 (20 chunks): sk=1 gives chunks_per_split=20 (% 4 == 0, % 8 != 0),
+    # so SM121 includes warps=2 (even chunks_per_warp=10) alongside warps=4.
+    q_1280 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=1280,
+        padded_in_features=1280,
+        out_features=8192,
+        source_contiguous=True,
+    )
+    choices_1280 = _tc_choices(q_1280, sm121)
+    assert (1, 2) in choices_1280
+    assert (1, 4) in choices_1280
+    assert (1, 2) not in _tc_choices(q_1280, sm120)
+
+    # K=1536 (24 chunks): sk=1 gives chunks_per_split=24 (% 16 == 8), so SM121
+    # excludes warps=8 (odd chunks_per_warp=3).
+    q_1536 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=1536,
+        padded_in_features=1536,
+        out_features=25600,
+        source_contiguous=True,
+    )
+    assert (1, 8) not in _tc_choices(q_1536, sm121)
+    assert (1, 4) in _tc_choices(q_1536, sm121)
+
+    # Tail and tile_n=32 loads use non-side-effecting evict-first v4 intrinsics.
+    v4_ro_src = inspect.getsource(_mxfp8_tc_gemv._ld_global_nc_evict_v4_u32_ro)
+    assert "ld.global.nc.L1::evict_first.v4.u32" in v4_ro_src
+    assert "has_side_effects=False" in v4_ro_src
+    assert "ld_global_cs_v4_u32" not in inspect.getsource(_mxfp8_tc_gemv)
+    assert "ld_global_cs_v4_u32" not in inspect.getsource(wo_tc_gemv)

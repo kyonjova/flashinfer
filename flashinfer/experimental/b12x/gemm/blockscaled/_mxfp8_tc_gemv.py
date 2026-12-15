@@ -28,7 +28,6 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
@@ -220,6 +219,55 @@ def _ld_global_nc_v4_u32_ro(addr: Int64, *, loc=None, ip=None):
         Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
     )
+
+
+@dsl_user_op
+def _ld_global_nc_evict_v4_u32_ro(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_evict_v4_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def _load_weight_v4_u32(addr: Int64, coherent: cutlass.Constexpr[bool] = False):
+    if cutlass.const_expr(coherent):
+        return _ld_global_evict_v4_u32(addr)
+    return _ld_global_nc_evict_v4_u32_ro(addr)
 
 
 @dsl_user_op
@@ -718,11 +766,11 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = ld_global_cs_v4_u32(
-                    w_base + Int64(row_a) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _load_weight_v4_u32(
+                    w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pb0, pb1, pb2, pb3 = ld_global_cs_v4_u32(
-                    w_base + Int64(row_b) * Int64(self.k) + w_off
+                pb0, pb1, pb2, pb3 = _load_weight_v4_u32(
+                    w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa = _ue8m0_to_bf16x2_sm120(
                     _load_u8(
@@ -806,17 +854,17 @@ class MXFP8MultiRowTCGemvKernel:
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = ld_global_cs_v4_u32(
-                    w_base + Int64(row_a0) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _load_weight_v4_u32(
+                    w_base + Int64(row_a0) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pb0, pb1, pb2, pb3 = ld_global_cs_v4_u32(
-                    w_base + Int64(row_b0) * Int64(self.k) + w_off
+                pb0, pb1, pb2, pb3 = _load_weight_v4_u32(
+                    w_base + Int64(row_b0) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pc0, pc1, pc2, pc3 = ld_global_cs_v4_u32(
-                    w_base + Int64(row_a1) * Int64(self.k) + w_off
+                pc0, pc1, pc2, pc3 = _load_weight_v4_u32(
+                    w_base + Int64(row_a1) * Int64(self.k) + w_off, self.use_pdl
                 )
-                pd0, pd1, pd2, pd3 = ld_global_cs_v4_u32(
-                    w_base + Int64(row_b1) * Int64(self.k) + w_off
+                pd0, pd1, pd2, pd3 = _load_weight_v4_u32(
+                    w_base + Int64(row_b1) * Int64(self.k) + w_off, self.use_pdl
                 )
                 sa0 = _ue8m0_to_bf16x2_sm120(
                     _load_u8(
@@ -1261,7 +1309,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 17, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 18, key
             ),
         )
 
@@ -1531,7 +1579,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 11, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 12, key
             ),
         )
 

@@ -1715,11 +1715,19 @@ def _tuning_parameters(query, device):
                     return parameters["mma_warps"] in (4, 8)
                 if chunks_per_split <= 4:
                     return parameters["mma_warps"] in (2, 4)
-                if chunks_per_split % 8 == 0 and (
+                sm121_n16 = _is_sm121_device(device) and parameters["tile_n"] == 16
+                warps8_div = 16 if sm121_n16 else 8
+                if chunks_per_split % warps8_div == 0 and (
                     query.num_tokens <= 16
                     or (device is not None and device.sm_count <= 64)
                 ):
                     return parameters["mma_warps"] in (4, 8)
+                if (
+                    sm121_n16
+                    and chunks_per_split % 4 == 0
+                    and chunks_per_split % 8 != 0
+                ):
+                    return parameters["mma_warps"] in (2, 4)
                 return parameters["mma_warps"] == 4
             if q8_tc_gemv:
                 if not (
