@@ -131,6 +131,9 @@ class UnifiedMLATraits:
     # This is not a cache ABI change: it exists only after the gathered row is
     # owned by the math CTA.
     fp8_internal: bool = False
+    # Number of KV staging buffers (2 = double-buffered, 1 = single-buffered for
+    # 2-CTA/SM BI=32 decode).
+    kv_bufs: int = 2
 
 
 def make_unified_traits(

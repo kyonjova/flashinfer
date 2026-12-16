@@ -935,7 +935,7 @@ class _PreparedCompressedSparseMla:
     scratch_plan: object
     launch: object
     mapper: object | None
-    h24_split_arrive: torch.Tensor | None = None
+    split_arrive: torch.Tensor | None = None
     sm_count: int | None = None
 
     def _h24_prefill_launch(self) -> object | None:
@@ -1315,8 +1315,8 @@ class _PreparedCompressedSparseMla:
                 "kv_ready_before_pdl=True requires a plan declared with "
                 "kv_ready_before_pdl=True"
             )
-        if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
-            kwargs["split_arrive"] = self.h24_split_arrive
+        if self.split_arrive is not None and kwargs.get("split_arrive") is None:
+            kwargs["split_arrive"] = self.split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)
         if self.uses_mxfp8_inv_rope_out:
             if caller_mxfp8_heads_per_group is not None and int(
@@ -1403,7 +1403,7 @@ def plan(
             sm_count,
         )
         load_programs(programs)
-        h24_split_arrive = None
+        split_arrive = None
         needs_h24_arrive = (
             bool(getattr(programs.launch, "native_dsv41_h24", False))
             and bool(getattr(programs.launch, "h24_fused_merge", False))
@@ -1412,12 +1412,29 @@ def plan(
             and len(programs.launch) == 1
             and int(getattr(programs.launch[0], "num_splits", 1)) > 1
         )
+        needs_unified_arrive = bool(
+            getattr(programs.launch, "unified_fused_merge", False)
+        )
+        if needs_h24_arrive and needs_unified_arrive:
+            raise RuntimeError(
+                "compressed MLA preparation cannot enable both H24 and unified fused_merge"
+            )
         if needs_h24_arrive:
             from b12x.attention._shared.mla.h24_decode import shared_split_arrive
 
-            h24_split_arrive = shared_split_arrive(
+            split_arrive = shared_split_arrive(
                 torch.device("cuda", device.ordinal),
                 min_rows=query.query_rows,
+            )
+        elif needs_unified_arrive:
+            from b12x.attention._shared.mla.kernel import (
+                shared_unified_split_arrive,
+            )
+
+            split_arrive = shared_unified_split_arrive(
+                torch.device("cuda", device.ordinal),
+                min_slots=query.query_rows
+                * int(getattr(programs.launch, "h_blocks", 1)),
             )
         return attach_programs(
             _PreparedCompressedSparseMla(
@@ -1426,7 +1443,7 @@ def plan(
                 scratch_plan=scratch_plan(selection.config, device),
                 launch=programs.launch,
                 mapper=programs.mapper,
-                h24_split_arrive=h24_split_arrive,
+                split_arrive=split_arrive,
                 sm_count=sm_count,
             ),
             programs,

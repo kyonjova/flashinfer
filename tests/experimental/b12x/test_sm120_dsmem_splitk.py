@@ -372,7 +372,9 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     monkeypatch.setattr(
         dual_tc_mod,
         "_compile_dual_tc_projection_cached",
-        lambda _o, _m, _sk, _na, _nb, _k, _pdl, dsmem: captured_dual.append(dsmem),
+        lambda _o, _m, _sk, _na, _nb, _k, _pdl, dsmem, _out_a_fp32=False: (
+            captured_dual.append(dsmem)
+        ),
     )
     compile_dual_tc_projection(0, 32, 2, 512, 384, 5120)
     compile_dual_tc_projection(0, 8, 4, 512, 384, 5120)

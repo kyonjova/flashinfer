@@ -239,6 +239,7 @@ class _SparseMlaState:
     sm_count: int
     prepared: object | None = None
     _compiled: object | None = None
+    _split_arrive: torch.Tensor | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -323,6 +324,21 @@ class _SparseMlaState:
                 )
         if not planning() and not compile_only_launches_enabled():
             load_programs(prepared)
+            if (
+                bool(getattr(prepared, "unified_fused_merge", False))
+                and self._split_arrive is None
+                and binding.q.is_cuda
+            ):
+                from b12x.attention._shared.mla.kernel import (
+                    shared_unified_split_arrive,
+                )
+
+                split_arrive = shared_unified_split_arrive(
+                    binding.q.device,
+                    min_slots=self.caps.max_q_rows
+                    * int(getattr(prepared, "h_blocks", 1)),
+                )
+                object.__setattr__(self, "_split_arrive", split_arrive)
         object.__setattr__(self, "prepared", prepared)
 
     def run(self, binding: B12XSparseMLABinding, *, kv_cache, attention_sink=None):
@@ -345,6 +361,7 @@ class _SparseMlaState:
                 return_lse=self.caps.return_lse,
                 lse_scale=self.caps.lse_scale,
                 prepared=self.prepared,
+                split_arrive=self._split_arrive,
             )
         from b12x.attention._shared.mla.prefill import run_unified_prefill
 
@@ -400,12 +417,23 @@ def plan(
             caps, device.ordinal, query.prefill_mg_enabled, sm_count
         )
         load_programs(compiled)
+        split_arrive = None
+        if bool(getattr(compiled, "unified_fused_merge", False)):
+            from b12x.attention._shared.mla.kernel import (
+                shared_unified_split_arrive,
+            )
+
+            split_arrive = shared_unified_split_arrive(
+                torch.device("cuda", device.ordinal),
+                min_slots=caps.max_q_rows * int(getattr(compiled, "h_blocks", 1)),
+            )
         return _SparseMlaState(
             caps,
             layout,
             query,
             sm_count if sm_count is not None else device.identity.sm_count,
             _compiled=compiled,
+            _split_arrive=split_arrive,
         )
 
     def compile_jobs(config, device):

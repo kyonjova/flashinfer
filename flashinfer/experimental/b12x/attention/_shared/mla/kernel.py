@@ -34,18 +34,34 @@ from b12x._lib.compiler import (
     run_compiled,
 )
 from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.intrinsics.atomics import (
+    atom_add_acq_rel_gpu_u32,
+    ld_shared_u32,
+    st_shared_u32,
+    store_v4_bf16x2,
+)
+from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_cg_f32,
+    ld_global_cg_u16,
+    ld_global_cg_v4_u32,
     shared_ptr_to_u32,
     st_global_f32,
     st_global_v4_u32,
+    u32_as_f32,
 )
-from b12x._lib.intrinsics.atomics import st_shared_u32
+from b12x._lib.intrinsics.sync import (
+    fence_acq_rel_gpu,
+    st_relaxed_gpu_u32,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import (
     EPILOGUE_FINAL_BF16,
     EPILOGUE_PARTIAL_WRITEBACK,
+    _exp2_approx_ftz_f32,
+    _log2_approx_ftz_f32,
     s0_load_q_bf16_to_smem,
     s0_load_q_bf16_vec,
     s0_normalize_dsv41_kv_to_fp8,
@@ -85,11 +101,20 @@ from .traits import (
 
 # natural-log of 2 (base2 <-> natural LSE conversion).
 _LN2 = math.log(2.0)
+_NEG_INF = float("-inf")
 
 # BI=64 candidates per chunk (one full/empty KV buffer window). The split-K
 # planner cuts the topk into chunk-aligned ranges so split partials are disjoint
-# and the merge is exact (split boundary == chunk boundary).
+# and the merge is exact (split boundary == chunk boundary). DSV4.1 BF16 also
+# supports BI=32 (cw32) with 4 math warps to eliminate small-SM wave cliffs.
 _CAND_WINDOW = 64
+_CAND_WINDOW_32 = 32
+
+# Lock-free last-CTA-wins atomic register-direct fused merge constants.
+_UNIFIED_FUSED_MERGE_MAX_SPLITS = 32
+_UNIFIED_FUSED_MERGE_ARRIVE_STRIDE = 4  # 16B per (token, head_block) slot
+_UNIFIED_FUSED_MERGE_DEFAULT_MIN_SLOTS = 512
+_UNIFIED_SPLIT_ARRIVE_CONSTANT = "b12x.attention.mla.unified_decode.split_arrive"
 
 # DSV4 compressed contract head dim (q_nope 448 + q_rope 64).
 _DSV4_HEAD_DIM = 512
@@ -126,6 +151,379 @@ def _exit_thread(
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
+
+
+def shared_unified_split_arrive(
+    device,
+    *,
+    min_slots: int = _UNIFIED_FUSED_MERGE_DEFAULT_MIN_SLOTS,
+    like: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return a device-keyed zero-initialized 1D int32 arrival counter buffer.
+
+    Each ``(token, head_block)`` slot occupies 4 int32 elements (16 B) to avoid
+    L2 atomic false sharing. The winning CTA resets its own slot to 0 before
+    running the fused merge so the buffer stays zero across CUDA graph replays
+    without ``cudaMemsetAsync``.
+
+    The buffer is cached per ``(device, bucketed slot count)`` and shared across
+    launches on that device. Pass an explicit ``split_arrive`` tensor for
+    concurrent multi-stream launches, and prewarm before CUDA-graph capture.
+    """
+    from torch._subclasses.fake_tensor import FakeTensor
+    from b12x._lib.device_constants import get_device_constant
+
+    slots = max(int(min_slots), _UNIFIED_FUSED_MERGE_DEFAULT_MIN_SLOTS)
+    needed = slots * _UNIFIED_FUSED_MERGE_ARRIVE_STRIDE
+    if like is not None and (
+        isinstance(like, FakeTensor) or getattr(like, "is_meta", False)
+    ):
+        return like.new_zeros((needed,), dtype=torch.int32)
+    dev = torch.device(device)
+    return get_device_constant(
+        _UNIFIED_SPLIT_ARRIVE_CONSTANT,
+        dev,
+        lambda d, alloc: alloc((needed,), dtype=torch.int32, device=d).zero_(),
+        key=(needed,),
+    )
+
+
+def _normalize_unified_split_arrive(
+    split_arrive: torch.Tensor | None, min_slots: int
+) -> torch.Tensor:
+    needed = max(1, int(min_slots)) * _UNIFIED_FUSED_MERGE_ARRIVE_STRIDE
+    if (
+        split_arrive is None
+        or split_arrive.ndim != 1
+        or split_arrive.dtype != torch.int32
+        or not split_arrive.is_contiguous()
+        or int(split_arrive.numel()) < needed
+    ):
+        raise ValueError(
+            f"UnifiedDecodeKernel fused_merge requires contiguous 1D int32 split_arrive "
+            f"with >={needed} elems, got "
+            f"{None if split_arrive is None else (tuple(split_arrive.shape), split_arrive.dtype, split_arrive.stride())}"
+        )
+    return split_arrive
+
+
+def _unified_reduction_offsets(s_count: int) -> tuple[int, ...]:
+    s = int(s_count)
+    if s <= 1:
+        return ()
+    if s == 2:
+        return (1,)
+    if s <= 4:
+        return (2, 1)
+    if s <= 8:
+        return (4, 2, 1)
+    if s <= 16:
+        return (8, 4, 2, 1)
+    return (16, 8, 4, 2, 1)
+
+
+@cute.jit
+def _unified_split_arrive_elect_last(
+    split_arrive: cute.Tensor,
+    slot_idx: Int32,
+    num_splits: cutlass.Constexpr,
+    is_last_smem_addr: Int32,
+    tid: Int32,
+    *,
+    math_threads: cutlass.Constexpr,
+) -> Uint32:
+    """Lock-free last-CTA-wins split arrival across math warps."""
+    cute.arch.barrier(barrier_id=3, number_of_threads=math_threads)
+    if tid == Int32(0):
+        fence_acq_rel_gpu()
+        arrive_ptr = get_ptr_as_int64(
+            split_arrive,
+            slot_idx.to(Int64) * Int64(_UNIFIED_FUSED_MERGE_ARRIVE_STRIDE),
+        )
+        prev = atom_add_acq_rel_gpu_u32(arrive_ptr, Uint32(1))
+        is_last = Uint32(0)
+        if prev == Uint32(num_splits - 1):
+            st_relaxed_gpu_u32(arrive_ptr, Uint32(0))
+            is_last = Uint32(1)
+        st_shared_u32(is_last_smem_addr, is_last)
+    cute.arch.barrier(barrier_id=3, number_of_threads=math_threads)
+    return ld_shared_u32(is_last_smem_addr)
+
+
+@cute.jit
+def _accum_bf16x8_v4_u32(
+    acc: cute.Tensor,
+    ws: Float32,
+    x0: Uint32,
+    x1: Uint32,
+    x2: Uint32,
+    x3: Uint32,
+):
+    """Unpack 4x packed BF16x2 words and accumulate weighted FP32 values into acc[0..7]."""
+    i = 0
+    for x in (x0, x1, x2, x3):
+        acc[i] = acc[i] + ws * u32_as_f32(x << Uint32(16))
+        acc[i + 1] = acc[i + 1] + ws * u32_as_f32(x & Uint32(0xFFFF0000))
+        i += 2
+
+
+@cute.jit
+def _unified_fused_register_direct_sink_merge(
+    mid_out: cute.Tensor,
+    mid_lse: cute.Tensor,
+    output: cute.Tensor,
+    final_lse: cute.Tensor,
+    attn_sink: cute.Tensor,
+    token_idx: Int32,
+    head_base: Int32,
+    warp_id: Int32,
+    lane: Int32,
+    *,
+    valid_hpb: cutlass.Constexpr,
+    math_warps: cutlass.Constexpr,
+    static_num_splits: cutlass.Constexpr,
+    has_sink: cutlass.Constexpr,
+    write_final_lse: cutlass.Constexpr,
+    mid_out_stride_row: cutlass.Constexpr,
+    mid_out_stride_head: cutlass.Constexpr,
+    mid_out_stride_split: cutlass.Constexpr,
+    mid_out_stride_dim: cutlass.Constexpr,
+    mid_lse_stride_row: cutlass.Constexpr,
+    mid_lse_stride_head: cutlass.Constexpr,
+    mid_lse_stride_split: cutlass.Constexpr,
+    output_stride_row: cutlass.Constexpr,
+    output_stride_head: cutlass.Constexpr,
+    output_stride_dim: cutlass.Constexpr,
+    final_lse_stride_row: cutlass.Constexpr,
+    final_lse_stride_head: cutlass.Constexpr,
+    vector_partials: cutlass.Constexpr,
+    vector_output: cutlass.Constexpr,
+):
+    """Register-direct fused split-KV sink-merge executed by the last-arriving CTA.
+
+    Covers all ``valid_hpb`` heads of ``(token_idx, head_block)`` across
+    ``math_warps`` (4 or 8 warps, ``D_V = 512``) using L2-coherent ``.cg``
+    loads, exact base-2 LSE + optional sink folding, and optional final base-2
+    LSE writeback.
+    """
+    s_count = int(static_num_splits)
+    red_offsets = _unified_reduction_offsets(s_count)
+    h_steps = (int(valid_hpb) + int(math_warps) - 1) // int(math_warps)
+
+    tok_mid_base = token_idx.to(Int64) * Int64(mid_out_stride_row)
+    tok_lse_base = token_idx.to(Int64) * Int64(mid_lse_stride_row)
+    tok_out_base = token_idx.to(Int64) * Int64(output_stride_row)
+    tok_flse_base = token_idx.to(Int64) * Int64(final_lse_stride_row)
+
+    acc = cute.make_rmem_tensor((8,), Float32)
+
+    for step in cutlass.range(h_steps, unroll=1):
+        h_local = warp_id + Int32(step) * Int32(math_warps)
+        head_in_bounds = h_local < Int32(valid_hpb)
+        if cutlass.const_expr(int(valid_hpb) % int(math_warps) == 0):
+            head_in_bounds = cutlass.Boolean(True)
+        if head_in_bounds:
+            head_idx = head_base + h_local
+            lse_val = Float32(_NEG_INF)
+            if lane < Int32(s_count):
+                lse_ptr = get_ptr_as_int64(
+                    mid_lse,
+                    tok_lse_base
+                    + head_idx.to(Int64) * Int64(mid_lse_stride_head)
+                    + lane.to(Int64) * Int64(mid_lse_stride_split),
+                )
+                lse_val = ld_global_cg_f32(lse_ptr)
+
+            m = lse_val
+            for off in cutlass.range_constexpr(len(red_offsets)):
+                m = fmax_f32(m, cute.arch.shuffle_sync_bfly(m, offset=red_offsets[off]))
+
+            w_lane = Float32(0.0)
+            if lane < Int32(s_count) and lse_val != Float32(_NEG_INF):
+                w_lane = _exp2_approx_ftz_f32(lse_val - m)
+
+            d = w_lane
+            for off in cutlass.range_constexpr(len(red_offsets)):
+                d = d + cute.arch.shuffle_sync_bfly(d, offset=red_offsets[off])
+
+            scale = Float32(0.0)
+            final_lse_val = Float32(_NEG_INF)
+            if d != Float32(0.0):
+                if cutlass.const_expr(has_sink):
+                    sink_m = Float32(attn_sink[head_idx]) * Float32(LOG2_E)
+                    new_m = fmax_f32(m, sink_m)
+                    prev_scale = _exp2_approx_ftz_f32(m - new_m)
+                    sink_scale = _exp2_approx_ftz_f32(sink_m - new_m)
+                    denom = d * prev_scale + sink_scale
+                    scale = prev_scale * cute.arch.rcp_approx(denom)
+                    if cutlass.const_expr(write_final_lse):
+                        final_lse_val = new_m + _log2_approx_ftz_f32(denom)
+                else:
+                    scale = cute.arch.rcp_approx(d)
+                    if cutlass.const_expr(write_final_lse):
+                        final_lse_val = m + _log2_approx_ftz_f32(d)
+            elif cutlass.const_expr(write_final_lse and has_sink):
+                final_lse_val = Float32(attn_sink[head_idx]) * Float32(LOG2_E)
+
+            if cutlass.const_expr(write_final_lse):
+                if lane == Int32(0):
+                    flse_ptr = get_ptr_as_int64(
+                        final_lse,
+                        tok_flse_base
+                        + head_idx.to(Int64) * Int64(final_lse_stride_head),
+                    )
+                    st_global_f32(flse_ptr, final_lse_val)
+
+            w_norm = Float32(0.0)
+            if lane < Int32(s_count):
+                w_norm = w_lane * scale
+
+            head_mid_base = tok_mid_base + head_idx.to(Int64) * Int64(
+                mid_out_stride_head
+            )
+            head_out_base = tok_out_base + head_idx.to(Int64) * Int64(
+                output_stride_head
+            )
+
+            # Two-pass D_V=512 (256 dims/pass) halves live accumulators (8 vs 16
+            # FP32 regs) and issues up to 4 splits of 128-bit .cg loads in flight
+            # per warp to hide L2 latency on 4-warp cw32 and 8-warp cw64 CTAs.
+            for half in cutlass.range_constexpr(2):
+                dim_off = lane * Int32(8) + Int32(half * 256)
+                for i in cutlass.range_constexpr(8):
+                    acc[i] = Float32(0.0)
+
+                if cutlass.const_expr(vector_partials):
+                    mid_dim_base = head_mid_base + dim_off.to(Int64)
+                    n_quads = s_count // 4
+                    rem_start = n_quads * 4
+                    if cutlass.const_expr(n_quads > 0):
+                        for q in cutlass.range(n_quads, unroll=1):
+                            s0 = Int32(q) * Int32(4)
+                            ws0 = cute.arch.shuffle_sync(w_norm, s0)
+                            ws1 = cute.arch.shuffle_sync(w_norm, s0 + Int32(1))
+                            ws2 = cute.arch.shuffle_sync(w_norm, s0 + Int32(2))
+                            ws3 = cute.arch.shuffle_sync(w_norm, s0 + Int32(3))
+                            if (
+                                ws0 != Float32(0.0)
+                                and ws1 != Float32(0.0)
+                                and ws2 != Float32(0.0)
+                                and ws3 != Float32(0.0)
+                            ):
+                                b0 = mid_dim_base + s0.to(Int64) * Int64(
+                                    mid_out_stride_split
+                                )
+                                p0 = get_ptr_as_int64(mid_out, b0)
+                                p1 = get_ptr_as_int64(
+                                    mid_out, b0 + Int64(mid_out_stride_split)
+                                )
+                                p2 = get_ptr_as_int64(
+                                    mid_out, b0 + Int64(2 * mid_out_stride_split)
+                                )
+                                p3 = get_ptr_as_int64(
+                                    mid_out, b0 + Int64(3 * mid_out_stride_split)
+                                )
+                                a0, a1, a2, a3 = ld_global_cg_v4_u32(p0)
+                                b_0, b_1, b_2, b_3 = ld_global_cg_v4_u32(p1)
+                                c0, c1, c2, c3 = ld_global_cg_v4_u32(p2)
+                                d0, d1, d2, d3 = ld_global_cg_v4_u32(p3)
+                                _accum_bf16x8_v4_u32(acc, ws0, a0, a1, a2, a3)
+                                _accum_bf16x8_v4_u32(acc, ws1, b_0, b_1, b_2, b_3)
+                                _accum_bf16x8_v4_u32(acc, ws2, c0, c1, c2, c3)
+                                _accum_bf16x8_v4_u32(acc, ws3, d0, d1, d2, d3)
+                            else:
+                                for sub in cutlass.range(4, unroll=1):
+                                    ss = s0 + Int32(sub)
+                                    ws = cute.arch.shuffle_sync(w_norm, ss)
+                                    if ws != Float32(0.0):
+                                        src = get_ptr_as_int64(
+                                            mid_out,
+                                            mid_dim_base
+                                            + ss.to(Int64)
+                                            * Int64(mid_out_stride_split),
+                                        )
+                                        x0, x1, x2, x3 = ld_global_cg_v4_u32(src)
+                                        _accum_bf16x8_v4_u32(acc, ws, x0, x1, x2, x3)
+                    rem = s_count - rem_start
+                    if cutlass.const_expr(rem >= 2):
+                        s0 = Int32(rem_start)
+                        ws0 = cute.arch.shuffle_sync(w_norm, s0)
+                        ws1 = cute.arch.shuffle_sync(w_norm, s0 + Int32(1))
+                        if ws0 != Float32(0.0) and ws1 != Float32(0.0):
+                            b0 = mid_dim_base + Int64(rem_start * mid_out_stride_split)
+                            a0, a1, a2, a3 = ld_global_cg_v4_u32(
+                                get_ptr_as_int64(mid_out, b0)
+                            )
+                            b_0, b_1, b_2, b_3 = ld_global_cg_v4_u32(
+                                get_ptr_as_int64(
+                                    mid_out, b0 + Int64(mid_out_stride_split)
+                                )
+                            )
+                            _accum_bf16x8_v4_u32(acc, ws0, a0, a1, a2, a3)
+                            _accum_bf16x8_v4_u32(acc, ws1, b_0, b_1, b_2, b_3)
+                        else:
+                            for sub in cutlass.range(2, unroll=1):
+                                ss = s0 + Int32(sub)
+                                ws = cute.arch.shuffle_sync(w_norm, ss)
+                                if ws != Float32(0.0):
+                                    src = get_ptr_as_int64(
+                                        mid_out,
+                                        mid_dim_base
+                                        + ss.to(Int64) * Int64(mid_out_stride_split),
+                                    )
+                                    x0, x1, x2, x3 = ld_global_cg_v4_u32(src)
+                                    _accum_bf16x8_v4_u32(acc, ws, x0, x1, x2, x3)
+                    if cutlass.const_expr((rem % 2) == 1):
+                        s_last = Int32(s_count - 1)
+                        ws = cute.arch.shuffle_sync(w_norm, s_last)
+                        if ws != Float32(0.0):
+                            src = get_ptr_as_int64(
+                                mid_out,
+                                mid_dim_base
+                                + Int64((s_count - 1) * mid_out_stride_split),
+                            )
+                            x0, x1, x2, x3 = ld_global_cg_v4_u32(src)
+                            _accum_bf16x8_v4_u32(acc, ws, x0, x1, x2, x3)
+                else:
+                    for s in cutlass.range(s_count, unroll=1):
+                        ws = cute.arch.shuffle_sync(w_norm, Int32(s))
+                        if ws != Float32(0.0):
+                            split_base = head_mid_base + Int32(s).to(Int64) * Int64(
+                                mid_out_stride_split
+                            )
+                            for i in cutlass.range_constexpr(8):
+                                p = get_ptr_as_int64(
+                                    mid_out,
+                                    split_base
+                                    + (dim_off + Int32(i)).to(Int64)
+                                    * Int64(mid_out_stride_dim),
+                                )
+                                acc[i] = acc[i] + ws * u32_as_f32(
+                                    ld_global_cg_u16(p) << Uint32(16)
+                                )
+
+                if cutlass.const_expr(vector_output):
+                    dst = get_ptr_as_int64(output, head_out_base + dim_off.to(Int64))
+                    store_v4_bf16x2(
+                        dst,
+                        acc[0],
+                        acc[1],
+                        acc[2],
+                        acc[3],
+                        acc[4],
+                        acc[5],
+                        acc[6],
+                        acc[7],
+                    )
+                else:
+                    for i in cutlass.range_constexpr(8):
+                        elem = head_out_base + (dim_off + Int32(i)).to(Int64) * Int64(
+                            output_stride_dim
+                        )
+                        cute.make_tensor(
+                            output.iterator + elem,
+                            cute.make_layout((1,), stride=(1,)),
+                        )[Int32(0)] = acc[i].to(output.element_type)
 
 
 # Optional decode num_splits override (P9b AutoTuner sweep hook). ``<= 0`` (or an
@@ -392,6 +790,179 @@ def plan_unified_decode_splits(
     return num_chunks, num_splits, chunks_per_split
 
 
+def should_use_unified_fused_merge(
+    *,
+    model_type: int,
+    num_splits: int,
+    direct_output: bool,
+    return_lse: bool,
+    cand_window: int = _CAND_WINDOW,
+    forced_num_splits: int | None = None,
+    sm_count: int | None = None,
+) -> bool:
+    """Default policy for last-CTA-wins atomic fused sink-merge on ``UnifiedDecodeKernel``.
+
+    Coalesced S7 partial writeback plus parallel ``SparseMLASplitDecodeSinkMerge``
+    outperforms single-CTA atomic merge across ``S=2..32`` on small-SM GPUs
+    (48-SM GB10), and >64-SM auto-selection requires hardware-specific validation
+    across all model and head geometries. Default selection therefore returns
+    ``False``; callers can opt in explicitly via ``fused_merge=True`` for
+    ``2 <= num_splits <= 32``.
+    """
+    del (
+        model_type,
+        num_splits,
+        direct_output,
+        return_lse,
+        cand_window,
+        forced_num_splits,
+        sm_count,
+    )
+    return False
+
+
+def plan_unified_cw32_splits(
+    *,
+    model_type: int,
+    native_dsv41_fp8: bool,
+    native_dsv41_h24: bool,
+    topk: int,
+    extra_topk: int,
+    has_extra: bool,
+    max_chunks: int,
+    num_tokens: int,
+    h_blocks: int,
+    sm_count: int | None,
+    cw64_splits: int,
+    cw64_cps: int,
+    forced_num_splits: int | None = None,
+    return_lse: bool = False,
+    cand_window_override: int | None = None,
+    kv_bufs_override: int | None = None,
+) -> tuple[int, int, int, int, int, bool]:
+    """Select BI=32 (cw32) split-KV wave-balanced geometry for DSV4.1 BF16.
+
+    Returns ``(cand_window, kv_bufs, num_chunks, num_splits, chunks_per_split, balanced_splits)``.
+
+    On small-SM Blackwell GPUs (<= 64 SMs, e.g., GB10 48-SM Spark), BI=64
+    consumes 97 KiB SMEM (1 CTA/SM) and has only 10 chunks for SWA=128 +
+    Indexed=512, collapsing from S=10 (40/48 SMs, 1 chunk/CTA) at M=4 to S=5
+    (25-35/48 SMs, 2 chunks/CTA) at M=5..7. BI=32 (20 chunks, 4 math warps +
+    1 IO warp) fills idle SMs in one wave with balanced tail-weighted split
+    bounds so heavier SWA prefix splits take ``floor(chunks / S)`` chunks and
+    lighter NVFP4 tail splits absorb ``ceil(chunks / S)`` chunks.
+    """
+    topk_i = max(int(topk), 0)
+    extra_i = max(int(extra_topk), 0) if has_extra else 0
+    cw64_chunks = max(
+        1,
+        (topk_i + _CAND_WINDOW - 1) // _CAND_WINDOW
+        + ((extra_i + _CAND_WINDOW - 1) // _CAND_WINDOW if has_extra else 0),
+    )
+    dsv41_bf16 = (
+        int(model_type) == int(ModelType.DSV41)
+        and not bool(native_dsv41_fp8)
+        and not bool(native_dsv41_h24)
+    )
+    if kv_bufs_override is not None and int(kv_bufs_override) not in (1, 2):
+        raise ValueError(f"kv_bufs must be 1 or 2, got {int(kv_bufs_override)}")
+    bufs_req = 2 if kv_bufs_override is None else int(kv_bufs_override)
+
+    def _cw64_plan() -> tuple[int, int, int, int, int, bool]:
+        if bufs_req == 1:
+            raise ValueError(
+                "kv_bufs=1 is only supported with cand_window=32 (DSV4.1 BF16)"
+            )
+        return _CAND_WINDOW, 2, cw64_chunks, int(cw64_splits), int(cw64_cps), False
+
+    if cand_window_override is not None:
+        cw = int(cand_window_override)
+        if cw not in (_CAND_WINDOW, _CAND_WINDOW_32):
+            raise ValueError(
+                f"UnifiedDecodeKernel cand_window must be {_CAND_WINDOW} or {_CAND_WINDOW_32}, got {cw}"
+            )
+        if cw == _CAND_WINDOW:
+            return _cw64_plan()
+        if not dsv41_bf16:
+            raise ValueError(
+                "BI=32 (cw32) is only supported for DSV4.1 BF16 UnifiedDecodeKernel"
+            )
+        cw32_main = (topk_i + _CAND_WINDOW_32 - 1) // _CAND_WINDOW_32
+        cw32_extra = (
+            (extra_i + _CAND_WINDOW_32 - 1) // _CAND_WINDOW_32 if has_extra else 0
+        )
+        cw32_chunks = max(1, cw32_main + cw32_extra)
+        per_token_head = max(1, int(num_tokens)) * max(1, int(h_blocks))
+        if forced_num_splits is not None:
+            cw32_splits = max(1, int(forced_num_splits))
+        elif sm_count and int(sm_count) > 0:
+            wave_cap = int(sm_count) * (2 if bufs_req == 1 else 1)
+            cw32_splits = max(1, wave_cap // per_token_head)
+        else:
+            cw32_splits = int(cw64_splits)
+        cw32_splits = min(
+            cw32_splits,
+            cw32_chunks,
+            max(1, int(max_chunks)),
+            _UNIFIED_FUSED_MERGE_MAX_SPLITS,
+        )
+        cw32_cps = (cw32_chunks + cw32_splits - 1) // cw32_splits
+        balanced = cw32_splits >= 2 and (cw32_chunks % cw32_splits) != 0
+        return _CAND_WINDOW_32, bufs_req, cw32_chunks, cw32_splits, cw32_cps, balanced
+
+    # Auto cw32 selection for small-SM GPUs (<= 64 SMs, e.g., 48-SM GB10 and
+    # 34-SM RTX PRO 2000):
+    # - Multi-chunk BI=64 cliffs (cw64_cps >= 2 with idle SMs).
+    # - Small-batch dual-cache single-chunk decode (cw64_cps == 1, cw64_chunks >= 4,
+    #   and BI=64 fills <= half of SMs -> cw32 halves KV/CTA).
+    if (
+        not dsv41_bf16
+        or forced_num_splits is not None
+        or _env_num_splits_override() > 0
+        or return_lse
+        or sm_count is None
+        or not (0 < int(sm_count) <= 64)
+    ):
+        return _cw64_plan()
+
+    per_token_head = max(1, int(num_tokens)) * max(1, int(h_blocks))
+    sm_i = int(sm_count)
+    cw64_active = per_token_head * int(cw64_splits)
+    if int(cw64_cps) < 2:
+        if not (has_extra and cw64_chunks >= 4 and cw64_active <= sm_i // 2):
+            return _cw64_plan()
+    elif cw64_active >= sm_i:
+        return _cw64_plan()
+
+    cw32_main = (topk_i + _CAND_WINDOW_32 - 1) // _CAND_WINDOW_32
+    cw32_extra = (extra_i + _CAND_WINDOW_32 - 1) // _CAND_WINDOW_32 if has_extra else 0
+    cw32_chunks = max(1, cw32_main + cw32_extra)
+    # Default auto mode uses double-buffered kv_bufs=2 (1 CTA/SM, 57.4 KiB SMEM)
+    # unless kv_bufs_override selects 1 (2 CTAs/SM, 39.9 KiB SMEM).
+    wave_cap = sm_i * (2 if bufs_req == 1 else 1)
+    cw32_splits = min(
+        max(1, wave_cap // per_token_head),
+        cw32_chunks,
+        max(1, int(max_chunks)),
+        _UNIFIED_FUSED_MERGE_MAX_SPLITS,
+    )
+    cw32_cps = (cw32_chunks + cw32_splits - 1) // cw32_splits
+    # Require strictly more splits AND strictly lower peak tokens/CTA than BI=64
+    # (or equal peak tokens with balanced SWA prefix strictly smaller than BI=64).
+    if cw32_splits <= int(cw64_splits):
+        return _cw64_plan()
+    cw32_min_chunks = cw32_chunks // cw32_splits
+    if cw32_cps * _CAND_WINDOW_32 > int(cw64_cps) * _CAND_WINDOW:
+        return _cw64_plan()
+    if (
+        cw32_cps * _CAND_WINDOW_32 == int(cw64_cps) * _CAND_WINDOW
+        and cw32_min_chunks * _CAND_WINDOW_32 >= int(cw64_cps) * _CAND_WINDOW
+    ):
+        return _cw64_plan()
+    balanced = cw32_splits >= 2 and (cw32_chunks % cw32_splits) != 0
+    return _CAND_WINDOW_32, bufs_req, cw32_chunks, cw32_splits, cw32_cps, balanced
+
+
 class UnifiedDecodeKernel:
     """Warp-specialized sparse-MLA decode with split-K partial writeback.
 
@@ -433,9 +1004,18 @@ class UnifiedDecodeKernel:
         native_dsv41_fp8=False,
         vector_q=False,
         direct_output=False,
+        fused_merge=False,
+        output_stride=(0, 0, 1),
+        final_lse_stride=(0, 1),
+        total_h_blocks=1,
+        balanced_splits=False,
+        total_chunks=0,
+        min_blocks_per_mp=1,
         has_attn_sink=False,
         write_lse=True,
         use_pdl=False,
+        mid_out_aligned_16=True,
+        final_out_aligned_16=True,
     ):
         self.traits = traits
         self.layout = layout
@@ -536,8 +1116,43 @@ class UnifiedDecodeKernel:
             )
         )
         self.direct_output = bool(direct_output)
-        self.has_attn_sink = bool(direct_output and has_attn_sink)
+        self.fused_merge = bool(fused_merge)
+        if self.direct_output and self.fused_merge:
+            raise ValueError(
+                "UnifiedDecodeKernel cannot enable both direct_output and fused_merge"
+            )
+        if self.fused_merge and not (
+            2 <= self.num_splits <= _UNIFIED_FUSED_MERGE_MAX_SPLITS
+        ):
+            raise ValueError(
+                "UnifiedDecodeKernel fused_merge requires "
+                f"2 <= num_splits <= {_UNIFIED_FUSED_MERGE_MAX_SPLITS}, "
+                f"got {self.num_splits}"
+            )
+        if self.fused_merge and int(traits.d_v) != 512:
+            raise ValueError(
+                f"UnifiedDecodeKernel fused_merge requires d_v == 512, got {traits.d_v}"
+            )
+        self.mid_out_aligned_16 = bool(mid_out_aligned_16)
+        self.final_out_aligned_16 = bool(final_out_aligned_16)
+        self.has_attn_sink = bool(
+            (self.direct_output or self.fused_merge) and has_attn_sink
+        )
+        self.write_final_lse = bool(self.fused_merge and write_lse)
         self.write_lse = bool((not self.direct_output) or write_lse)
+        self.output_stride_row = int(output_stride[0])
+        self.output_stride_head = int(output_stride[1])
+        self.output_stride_dim = int(output_stride[2])
+        self.final_lse_stride_row = int(final_lse_stride[0])
+        self.final_lse_stride_head = int(final_lse_stride[1])
+        self.total_h_blocks = max(1, int(total_h_blocks))
+        self.balanced_splits = bool(balanced_splits)
+        self.total_chunks = int(total_chunks)
+        if self.balanced_splits and self.total_chunks <= 0:
+            raise ValueError(
+                "UnifiedDecodeKernel balanced_splits requires total_chunks > 0"
+            )
+        self.min_blocks_per_mp = max(1, int(min_blocks_per_mp))
         self.use_pdl = bool(use_pdl)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         if self.native_dsv4_h8 or self.native_dsv4_h16:
@@ -581,7 +1196,10 @@ class UnifiedDecodeKernel:
         latent_scale: Float32,
         section_len: Int32,  # MAIN per-row valid topk length
         stride_kv_block: Int64,  # MAIN per-block byte stride
-        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output/fused_merge)
+        final_out: cute.Tensor,  # (rows, heads, D_V) bf16 final output (fused_merge only)
+        final_lse: cute.Tensor,  # (rows, heads) f32 final base-2 LSE (fused_merge only)
+        split_arrive: cute.Tensor,  # 1D int32 arrival counters (fused_merge only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -599,14 +1217,18 @@ class UnifiedDecodeKernel:
             section_len,
             stride_kv_block,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
             # The unified DSV4/GLM decode layouts consume 93--101 KiB of
             # shared memory, so only one CTA can reside on an SM120 SM.  Make
             # that existing resource contract visible to ptxas so it need not
-            # target artificial multi-CTA register occupancy.
-            min_blocks_per_mp=1,
+            # target artificial multi-CTA register occupancy. Single-buffered
+            # BI=32 uses ~40 KiB and sets min_blocks_per_mp=2.
+            min_blocks_per_mp=self.min_blocks_per_mp,
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -628,14 +1250,17 @@ class UnifiedDecodeKernel:
         extra_section_len: Int32,  # EXTRA per-row valid length
         num_main_chunks: Int32,  # ceil(main_len/BI); chunks >= this read the EXTRA cache
         stride_extra_kv_block: Int64,  # EXTRA per-block byte stride
-        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output/fused_merge)
+        final_out: cute.Tensor,  # (rows, heads, D_V) bf16 final output (fused_merge only)
+        final_lse: cute.Tensor,  # (rows, heads) f32 final base-2 LSE (fused_merge only)
+        split_arrive: cute.Tensor,  # 1D int32 arrival counters (fused_merge only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
         # DUAL-CACHE entry (DSV4 P7c): the dispatcher selects this (func=
         # kernel.call_extra) only when has_extra=True, so its DISTINCT mangled name
         # never collides with the single-cache __call__. It launches
-        # the 15-param @cute.kernel (self.kernel_extra), which shares the body via
+        # the @cute.kernel (self.kernel_extra), which shares the body via
         # _kernel_body(has_extra=True).
         self.kernel_extra(
             q_all,
@@ -653,10 +1278,13 @@ class UnifiedDecodeKernel:
             num_main_chunks,
             stride_extra_kv_block,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.min_blocks_per_mp,
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -673,7 +1301,10 @@ class UnifiedDecodeKernel:
         latent_scale: Float32,
         topk_length: cute.Tensor,  # (rows,) int32 per-token MAIN valid length
         stride_kv_block: Int64,  # MAIN per-block byte stride
-        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output/fused_merge)
+        final_out: cute.Tensor,  # (rows, heads, D_V) bf16 final output (fused_merge only)
+        final_lse: cute.Tensor,  # (rows, heads) f32 final base-2 LSE (fused_merge only)
+        split_arrive: cute.Tensor,  # 1D int32 arrival counters (fused_merge only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -695,10 +1326,13 @@ class UnifiedDecodeKernel:
             topk_length,
             stride_kv_block,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.min_blocks_per_mp,
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -720,7 +1354,10 @@ class UnifiedDecodeKernel:
         extra_topk_length: cute.Tensor,  # (rows,) int32 per-token EXTRA valid length
         num_main_chunks: Int32,  # ceil(MAX main_len/BI); chunks >= this read EXTRA
         stride_extra_kv_block: Int64,
-        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output/fused_merge)
+        final_out: cute.Tensor,  # (rows, heads, D_V) bf16 final output (fused_merge only)
+        final_lse: cute.Tensor,  # (rows, heads) f32 final base-2 LSE (fused_merge only)
+        split_arrive: cute.Tensor,  # 1D int32 arrival counters (fused_merge only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -744,10 +1381,13 @@ class UnifiedDecodeKernel:
             num_main_chunks,
             stride_extra_kv_block,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.min_blocks_per_mp,
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -773,7 +1413,10 @@ class UnifiedDecodeKernel:
         table_width: Int32,
         table_stride: Int64,
         indexed_num_pages: Int64,
-        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output only)
+        attn_sink: cute.Tensor,  # (heads,) f32 natural-log sink (direct_output/fused_merge)
+        final_out: cute.Tensor,  # (rows, heads, D_V) bf16 final output (fused_merge only)
+        final_lse: cute.Tensor,  # (rows, heads) f32 final base-2 LSE (fused_merge only)
+        split_arrive: cute.Tensor,  # 1D int32 arrival counters (fused_merge only)
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -797,10 +1440,13 @@ class UnifiedDecodeKernel:
             table_stride,
             indexed_num_pages,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
         ).launch(
             grid=(num_tokens, self.h_blocks, self.num_splits),
             block=[self.block_threads, 1, 1],
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=self.min_blocks_per_mp,
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -818,6 +1464,9 @@ class UnifiedDecodeKernel:
         section_len: Int32,
         stride_kv_block: Int64,
         attn_sink: cute.Tensor,
+        final_out: cute.Tensor,
+        final_lse: cute.Tensor,
+        split_arrive: cute.Tensor,
     ):
         # SINGLE-CACHE uniform-length @cute.kernel. Shares the body with the
         # other entries (has_extra=False, per_token_len=False); the extra-section
@@ -840,6 +1489,9 @@ class UnifiedDecodeKernel:
             swa_indices,
             swa_indices,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
             has_extra=False,
             per_token_len=False,
         )
@@ -862,6 +1514,9 @@ class UnifiedDecodeKernel:
         num_main_chunks: Int32,
         stride_extra_kv_block: Int64,
         attn_sink: cute.Tensor,
+        final_out: cute.Tensor,
+        final_lse: cute.Tensor,
+        split_arrive: cute.Tensor,
     ):
         # DUAL-CACHE @cute.kernel: threads the real extra-section args into the
         # shared body (has_extra=True).
@@ -883,6 +1538,9 @@ class UnifiedDecodeKernel:
             swa_indices,
             extra_indices,  # length tensors unused (per_token_len=False)
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
             has_extra=True,
             per_token_len=False,
         )
@@ -900,6 +1558,9 @@ class UnifiedDecodeKernel:
         topk_length: cute.Tensor,
         stride_kv_block: Int64,
         attn_sink: cute.Tensor,
+        final_out: cute.Tensor,
+        final_lse: cute.Tensor,
+        split_arrive: cute.Tensor,
     ):
         # SINGLE-CACHE PER-TOKEN @cute.kernel (P10b): the per-token MAIN length
         # tensor replaces the scalar section_len; the body reads
@@ -925,6 +1586,9 @@ class UnifiedDecodeKernel:
             topk_length,
             swa_indices,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
             has_extra=False,
             per_token_len=True,
         )
@@ -947,6 +1611,9 @@ class UnifiedDecodeKernel:
         num_main_chunks: Int32,
         stride_extra_kv_block: Int64,
         attn_sink: cute.Tensor,
+        final_out: cute.Tensor,
+        final_lse: cute.Tensor,
+        split_arrive: cute.Tensor,
     ):
         # DUAL-CACHE PER-TOKEN @cute.kernel (P10b): both MAIN and EXTRA section
         # lengths are read per-token (topk_length / extra_topk_length at
@@ -970,6 +1637,9 @@ class UnifiedDecodeKernel:
             topk_length,
             extra_topk_length,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
             has_extra=True,
             per_token_len=True,
         )
@@ -996,6 +1666,9 @@ class UnifiedDecodeKernel:
         table_stride: Int64,
         indexed_num_pages: Int64,
         attn_sink: cute.Tensor,
+        final_out: cute.Tensor,
+        final_lse: cute.Tensor,
+        split_arrive: cute.Tensor,
     ):
         self._kernel_body(
             q_all,
@@ -1015,6 +1688,9 @@ class UnifiedDecodeKernel:
             topk_length,
             extra_topk_length,
             attn_sink,
+            final_out,
+            final_lse,
+            split_arrive,
             has_extra=True,
             per_token_len=True,
             mapping_page_table=indexed_page_table,
@@ -1043,6 +1719,9 @@ class UnifiedDecodeKernel:
         topk_length: cute.Tensor,
         extra_topk_length: cute.Tensor,
         attn_sink: cute.Tensor,
+        final_out: cute.Tensor,
+        final_lse: cute.Tensor,
+        split_arrive: cute.Tensor,
         *,
         has_extra: cutlass.Constexpr,
         per_token_len: cutlass.Constexpr,
@@ -1109,7 +1788,7 @@ class UnifiedDecodeKernel:
         if cutlass.const_expr(self.native_dsv4_h8 or self.native_dsv4_h16):
             kv_rope_addr = kv_fp8_addr + Int32(_DSV4_PACKED_ROPE_OFFSET)
             kv_rope_buf = kv_fp8_buf
-            kv_sc_addr = kv_fp8_addr + Int32(2) * kv_fp8_buf
+            kv_sc_addr = kv_fp8_addr + Int32(L.kv_bufs) * kv_fp8_buf
         if cutlass.const_expr(self.packed_glm_generic):
             # RoPE follows the 528 nope+scale bytes inside each 656-byte row.
             kv_rope_addr = kv_fp8_addr + Int32(t.kv_smem_stride)
@@ -1254,35 +1933,55 @@ class UnifiedDecodeKernel:
                         hpb_local=self.vector_q_hpb,
                         coherent_q_loads=self.use_pdl,
                     )
+        split_first_chunk = Int32(0)
+        split_last_chunk = Int32(0)
+        if cutlass.const_expr(self.balanced_splits):
+            base_cps = self.total_chunks // self.num_splits
+            rem_cps = self.total_chunks % self.num_splits
+            small_splits = self.num_splits - rem_cps
+            if split_idx < Int32(small_splits):
+                split_first_chunk = split_idx * Int32(base_cps)
+                split_last_chunk = split_first_chunk + Int32(base_cps)
+            else:
+                split_first_chunk = Int32(small_splits * base_cps) + (
+                    split_idx - Int32(small_splits)
+                ) * Int32(base_cps + 1)
+                split_last_chunk = split_first_chunk + Int32(base_cps + 1)
+        else:
+            cps = Int32(self.chunks_per_split)
+            split_first_chunk = split_idx * cps
+            split_last_chunk = split_first_chunk + cps
+
         pre_idx0 = Int32(-1)
         pre_idx1 = Int32(-1)
         pre_ci = Int32(-1)
         if cutlass.const_expr(self.packed_io):
             if is_io:
                 io_lane_pre = tid - Int32(self.math_threads)
-                pre_ci = split_idx * Int32(self.chunks_per_split)
+                pre_ci = split_first_chunk
                 main_cap = Int32(self.topk if self.topk > 0 else 1)
                 if cutlass.const_expr(has_extra):
                     if pre_ci >= num_main_chunks:
-                        pc = (pre_ci - num_main_chunks) * Int32(
-                            _CAND_WINDOW
-                        ) + io_lane_pre
+                        pc = (pre_ci - num_main_chunks) * Int32(t.bi) + io_lane_pre
                         if pc < Int32(self.extra_topk):
                             pre_idx0 = Int32(extra_row[pc])
-                        if pc + Int32(32) < Int32(self.extra_topk):
-                            pre_idx1 = Int32(extra_row[pc + Int32(32)])
+                        if cutlass.const_expr(t.bi > 32):
+                            if pc + Int32(32) < Int32(self.extra_topk):
+                                pre_idx1 = Int32(extra_row[pc + Int32(32)])
                     else:
-                        pc = pre_ci * Int32(_CAND_WINDOW) + io_lane_pre
+                        pc = pre_ci * Int32(t.bi) + io_lane_pre
                         if pc < main_cap:
                             pre_idx0 = Int32(topk_row[pc])
-                        if pc + Int32(32) < main_cap:
-                            pre_idx1 = Int32(topk_row[pc + Int32(32)])
+                        if cutlass.const_expr(t.bi > 32):
+                            if pc + Int32(32) < main_cap:
+                                pre_idx1 = Int32(topk_row[pc + Int32(32)])
                 else:
-                    pc = pre_ci * Int32(_CAND_WINDOW) + io_lane_pre
+                    pc = pre_ci * Int32(t.bi) + io_lane_pre
                     if pc < main_cap:
                         pre_idx0 = Int32(topk_row[pc])
-                    if pc + Int32(32) < main_cap:
-                        pre_idx1 = Int32(topk_row[pc + Int32(32)])
+                    if cutlass.const_expr(t.bi > 32):
+                        if pc + Int32(32) < main_cap:
+                            pre_idx1 = Int32(topk_row[pc + Int32(32)])
                 if cutlass.const_expr(self.speculative_first_chunk):
                     # The first active chunk of a single-section split is
                     # always split_first_chunk, so its record copies start as
@@ -1295,15 +1994,9 @@ class UnifiedDecodeKernel:
                     # burn bandwidth. An empty split still waits on the stage
                     # before it exits, which completes at once with no copies
                     # in flight.
-                    spec_valid_chunks = (
-                        section_len + Int32(_CAND_WINDOW - 1)
-                    ) // Int32(_CAND_WINDOW)
-                    if spec_valid_chunks > Int32(
-                        (self.topk + _CAND_WINDOW - 1) // _CAND_WINDOW
-                    ):
-                        spec_valid_chunks = Int32(
-                            (self.topk + _CAND_WINDOW - 1) // _CAND_WINDOW
-                        )
+                    spec_valid_chunks = (section_len + Int32(t.bi - 1)) // Int32(t.bi)
+                    if spec_valid_chunks > Int32((self.topk + t.bi - 1) // t.bi):
+                        spec_valid_chunks = Int32((self.topk + t.bi - 1) // t.bi)
                     if pre_ci < spec_valid_chunks:
                         io_issue_packed_payload(
                             kv_cache_u8,
@@ -1323,16 +2016,10 @@ class UnifiedDecodeKernel:
         # and extra chunk prefixes. This also handles a short-main gap before the
         # fixed extra-section boundary. Producer and consumer use the same compact
         # order, so their mbarrier phases remain matched.
-        cps = Int32(self.chunks_per_split)
-        split_first_chunk = split_idx * cps
-        split_last_chunk = split_first_chunk + cps
-
-        main_valid_chunks = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(
-            _CAND_WINDOW
-        )
+        main_valid_chunks = (section_len + Int32(t.bi - 1)) // Int32(t.bi)
         if main_valid_chunks < Int32(0):
             main_valid_chunks = Int32(0)
-        max_main_chunks = Int32((self.topk + _CAND_WINDOW - 1) // _CAND_WINDOW)
+        max_main_chunks = Int32((self.topk + t.bi - 1) // t.bi)
         if main_valid_chunks > max_main_chunks:
             main_valid_chunks = max_main_chunks
         main_chunk_end = split_last_chunk
@@ -1345,14 +2032,10 @@ class UnifiedDecodeKernel:
         extra_first_chunk = split_first_chunk
         extra_chunk_count = Int32(0)
         if cutlass.const_expr(has_extra):
-            extra_valid_chunks = (extra_section_len + Int32(_CAND_WINDOW - 1)) // Int32(
-                _CAND_WINDOW
-            )
+            extra_valid_chunks = (extra_section_len + Int32(t.bi - 1)) // Int32(t.bi)
             if extra_valid_chunks < Int32(0):
                 extra_valid_chunks = Int32(0)
-            max_extra_chunks = Int32(
-                (self.extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
-            )
+            max_extra_chunks = Int32((self.extra_topk + t.bi - 1) // t.bi)
             if extra_valid_chunks > max_extra_chunks:
                 extra_valid_chunks = max_extra_chunks
             if extra_first_chunk < num_main_chunks:
@@ -1369,7 +2052,13 @@ class UnifiedDecodeKernel:
         if active_chunks == Int32(0):
             if cutlass.const_expr(self.direct_output):
                 if not is_io:
-                    if cutlass.const_expr(self.mid_out_stride_dim == 1):
+                    if cutlass.const_expr(
+                        self.mid_out_aligned_16
+                        and self.mid_out_stride_dim == 1
+                        and self.mid_out_stride_row % 8 == 0
+                        and self.mid_out_stride_head % 8 == 0
+                        and t.d_v % 8 == 0
+                    ):
                         vecs_per_head = t.d_v // 8
                         z_idx = tid
                         while z_idx < Int32(self.valid_hpb * vecs_per_head):
@@ -1437,10 +2126,13 @@ class UnifiedDecodeKernel:
                     if tid == Int32(self.math_threads):
                         cute.arch.mbarrier_arrive(mbar_base)
                     cute.arch.mbarrier_wait(mbar_base, phase=0)
-            if cutlass.const_expr(self.use_pdl and not self.direct_output):
+            if cutlass.const_expr(
+                self.use_pdl and not self.direct_output and not self.fused_merge
+            ):
                 cute.arch.barrier()
                 cute.arch.griddepcontrol_launch_dependents()
-            _exit_thread()
+            if cutlass.const_expr(not self.fused_merge):
+                _exit_thread()
 
         # ════════════════════════════════════════════════════════════════════
         # IO WARP (PRODUCER) vs MATH WARPS (CONSUMER).
@@ -1455,7 +2147,11 @@ class UnifiedDecodeKernel:
                 if cutlass.const_expr(has_extra):
                     if active_idx >= main_chunk_count:
                         ci = extra_first_chunk + active_idx - main_chunk_count
-                buf = Int32(lc) & Int32(1)
+                buf = (
+                    Int32(0)
+                    if cutlass.const_expr(n_buf == 1)
+                    else (Int32(lc) & Int32(1))
+                )
 
                 cute.arch.mbarrier_wait(mbar_base + n_buf + prod_idx, phase=prod_phase)
 
@@ -1506,8 +2202,8 @@ class UnifiedDecodeKernel:
                 if cutlass.const_expr(has_extra):
                     if ci >= num_main_chunks:
                         cis = ci - num_main_chunks
-                        g_start = cis * Int32(_CAND_WINDOW)
-                        g_end = g_start + Int32(_CAND_WINDOW)
+                        g_start = cis * Int32(t.bi)
+                        g_end = g_start + Int32(t.bi)
                         if g_end > extra_section_len:
                             g_end = extra_section_len
                         if cutlass.const_expr(self.packed_io):
@@ -1561,8 +2257,8 @@ class UnifiedDecodeKernel:
                                 **io_kw_extra,
                             )
                     else:
-                        g_start = ci * Int32(_CAND_WINDOW)
-                        g_end = g_start + Int32(_CAND_WINDOW)
+                        g_start = ci * Int32(t.bi)
+                        g_end = g_start + Int32(t.bi)
                         if g_end > section_len:
                             g_end = section_len
                         if cutlass.const_expr(self.packed_io):
@@ -1601,8 +2297,8 @@ class UnifiedDecodeKernel:
                                 **io_kw,
                             )
                 else:
-                    g_start = ci * Int32(_CAND_WINDOW)
-                    g_end = g_start + Int32(_CAND_WINDOW)
+                    g_start = ci * Int32(t.bi)
+                    g_end = g_start + Int32(t.bi)
                     if g_end > section_len:
                         g_end = section_len
                     if cutlass.const_expr(self.packed_io):
@@ -1645,8 +2341,9 @@ class UnifiedDecodeKernel:
                     prod_idx = Int32(0)
                     prod_phase ^= Int32(1)
 
-        else:
-            # MATH WARPS (CONSUMER, warps 0-7 = 256 threads).
+        elif active_chunks > Int32(0):
+            # MATH WARPS (CONSUMER, warps 0..math_warps-1).
+            math_warps = self.math_threads // 32
             n_acc_tiles = int(t.n_v_chunks) * int(t.nt_per_warp_xv)
 
             # ── Native H16 per-group staging bases. Identity aliases when the
@@ -1774,8 +2471,16 @@ class UnifiedDecodeKernel:
                         if active_idx >= main_chunk_count:
                             is_extra = cutlass.Boolean(True)
                             ci = extra_first_chunk + active_idx - main_chunk_count
-                    buf = active_idx & Int32(1)
-                    phase_cur = (active_idx >> Int32(1)) & Int32(1)
+                    buf = (
+                        Int32(0)
+                        if cutlass.const_expr(n_buf == 1)
+                        else (active_idx & Int32(1))
+                    )
+                    phase_cur = (
+                        active_idx & Int32(1)
+                        if cutlass.const_expr(n_buf == 1)
+                        else ((active_idx >> Int32(1)) & Int32(1))
+                    )
                     kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
                     tok_buf_view = cute.make_tensor(
                         token_idx_view.iterator + buf * tok_buf_elems,
@@ -1833,13 +2538,13 @@ class UnifiedDecodeKernel:
                             q_nope_bf16_stride=t.q_nope_stride,
                             swa=True,
                         )
-                    sc_start = ci * Int32(_CAND_WINDOW)
+                    sc_start = ci * Int32(t.bi)
                     sec_len = section_len
                     if cutlass.const_expr(has_extra):
                         if is_extra:
-                            sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
+                            sc_start = (ci - num_main_chunks) * Int32(t.bi)
                             sec_len = extra_section_len
-                    sc_end = sc_start + Int32(_CAND_WINDOW)
+                    sc_end = sc_start + Int32(t.bi)
                     if sc_end > sec_len:
                         sc_end = sec_len
                     qk = s3_mask_and_scale(
@@ -1868,7 +2573,7 @@ class UnifiedDecodeKernel:
                         tid,
                         n_v_chunks=t.n_v_chunks,
                         hpb=t.hpb,
-                        n_warps=8,
+                        n_warps=math_warps,
                         valid_hpb=self.valid_hpb,
                         num_threads=self.math_threads,
                         barrier_id=3,
@@ -1906,7 +2611,7 @@ class UnifiedDecodeKernel:
                                 n_v_chunks=t.n_v_chunks,
                                 v_chunk=t.quant_tile,
                                 bi=t.bi,
-                                n_warps=8,
+                                n_warps=math_warps,
                                 nt_per_warp_xv=t.nt_per_warp_xv,
                                 sm_p_stride=L.sm_p_full_stride,
                                 swa=False,
@@ -1921,7 +2626,7 @@ class UnifiedDecodeKernel:
                                 n_v_chunks=t.n_v_chunks,
                                 v_chunk=t.quant_tile,
                                 bi=t.bi,
-                                n_warps=8,
+                                n_warps=math_warps,
                                 nt_per_warp_xv=t.nt_per_warp_xv,
                                 sm_p_stride=L.sm_p_full_stride,
                                 swa=True,
@@ -1936,7 +2641,7 @@ class UnifiedDecodeKernel:
                             n_v_chunks=t.n_v_chunks,
                             v_chunk=t.quant_tile,
                             bi=t.bi,
-                            n_warps=8,
+                            n_warps=math_warps,
                             nt_per_warp_xv=t.nt_per_warp_xv,
                             sm_p_stride=L.sm_p_full_stride,
                             swa=True,
@@ -1965,8 +2670,12 @@ class UnifiedDecodeKernel:
                     if cutlass.const_expr(has_extra):
                         if active_idx >= main_chunk_count:
                             ci = extra_first_chunk + active_idx - main_chunk_count
-                    split_cand_start = ci * Int32(_CAND_WINDOW)
-                    buf = Int32(lc) & Int32(1)
+                    split_cand_start = ci * Int32(t.bi)
+                    buf = (
+                        Int32(0)
+                        if cutlass.const_expr(n_buf == 1)
+                        else (Int32(lc) & Int32(1))
+                    )
 
                     kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
                     kv_rope_b = kv_rope_addr + buf * kv_rope_buf
@@ -2135,9 +2844,9 @@ class UnifiedDecodeKernel:
                         sec_len = section_len
                         if cutlass.const_expr(has_extra):
                             if ci >= num_main_chunks:
-                                sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
+                                sc_start = (ci - num_main_chunks) * Int32(t.bi)
                                 sec_len = extra_section_len
-                        sc_end = sc_start + Int32(_CAND_WINDOW)
+                        sc_end = sc_start + Int32(t.bi)
                         if sc_end > sec_len:
                             sc_end = sec_len
                         qk = s3_mask_and_scale_glm_h8_swap_ab(
@@ -2274,9 +2983,9 @@ class UnifiedDecodeKernel:
                             sc_start = split_cand_start
                             sec_len = section_len
                             if ci >= num_main_chunks:
-                                sc_start = (ci - num_main_chunks) * Int32(_CAND_WINDOW)
+                                sc_start = (ci - num_main_chunks) * Int32(t.bi)
                                 sec_len = extra_section_len
-                            sc_end = sc_start + Int32(_CAND_WINDOW)
+                            sc_end = sc_start + Int32(t.bi)
                             if sc_end > sec_len:
                                 sc_end = sec_len
                             qk = s3_mask_and_scale(
@@ -2290,7 +2999,7 @@ class UnifiedDecodeKernel:
                                 lane,
                             )
                         else:
-                            split_cand_end = split_cand_start + Int32(_CAND_WINDOW)
+                            split_cand_end = split_cand_start + Int32(t.bi)
                             if split_cand_end > section_len:
                                 split_cand_end = section_len
                             qk = s3_mask_and_scale(
@@ -2467,7 +3176,7 @@ class UnifiedDecodeKernel:
             if cutlass.const_expr(
                 self.native_dsv41_fp8
                 and self.valid_hpb < 8
-                and not (self.use_pdl and not self.direct_output)
+                and not ((self.use_pdl or self.fused_merge) and not self.direct_output)
             ):
                 # H8 MMA computes padded rows, but the output pool is sized for
                 # the actual TP shard. All cross-warp work is complete here.
@@ -2497,7 +3206,7 @@ class UnifiedDecodeKernel:
             if cutlass.const_expr(
                 self.native_dsv41_fp8
                 and self.valid_hpb < 8
-                and self.use_pdl
+                and (self.use_pdl or self.fused_merge)
                 and not self.direct_output
             ):
                 if (lane >> Int32(2)) < Int32(self.valid_hpb):
@@ -2514,7 +3223,9 @@ class UnifiedDecodeKernel:
                         v_chunk=t.quant_tile,
                         d_nope=t.d_nope,
                         d_rope=t.d_rope,
-                        n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
+                        n_warps=(
+                            4 if (self.native_h8 or self.native_h16) else math_warps
+                        ),
                         valid_hpb=(8 if self.native_h16 else self.valid_hpb),
                         nt_per_warp_xv=t.nt_per_warp_xv,
                         v_has_rope=t.v_has_rope,
@@ -2527,6 +3238,24 @@ class UnifiedDecodeKernel:
                         head_base=head_base_stage,
                     )
             else:
+                s7_coalesced = cutlass.const_expr(
+                    dsv41_bf16
+                    and not self.native_h8
+                    and not self.native_h16
+                    and out_o.element_type == cutlass.BFloat16
+                    and self.mid_out_aligned_16
+                    and self.mid_out_stride_dim == 1
+                    and self.mid_out_stride_row % 8 == 0
+                    and self.mid_out_stride_head % 8 == 0
+                    and self.mid_out_stride_split % 8 == 0
+                    and t.d_v % 8 == 0
+                    and self.valid_hpb * t.d_v * 2 <= L.kv_fp8_buf_bytes
+                )
+                if cutlass.const_expr(s7_coalesced):
+                    # Ensure all math warps finish reading kv_fp8_addr on the
+                    # final chunk (buf == 0 for kv_bufs == 1 or odd chunk count)
+                    # before S7 reuses kv_fp8_addr for BF16 staging.
+                    cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                 s7_epilogue(
                     fin_acc_nope,
                     fin_acc_rope,
@@ -2540,7 +3269,7 @@ class UnifiedDecodeKernel:
                     v_chunk=t.quant_tile,
                     d_nope=t.d_nope,
                     d_rope=t.d_rope,
-                    n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
+                    n_warps=(4 if (self.native_h8 or self.native_h16) else math_warps),
                     valid_hpb=(8 if self.native_h16 else self.valid_hpb),
                     nt_per_warp_xv=t.nt_per_warp_xv,
                     v_has_rope=t.v_has_rope,
@@ -2555,11 +3284,78 @@ class UnifiedDecodeKernel:
                     has_attn_sink=(self.direct_output and self.has_attn_sink),
                     attn_sink=attn_sink,
                     head_base=head_base_stage,
+                    fast_rcp=dsv41_bf16,
+                    staging_base_addr=kv_fp8_addr if s7_coalesced else None,
+                    d_v=t.d_v,
+                    num_threads=self.math_threads,
+                    barrier_id=3,
+                    coalesced_output=s7_coalesced,
                     write_lse=self.write_lse,
                 )
-            if cutlass.const_expr(self.use_pdl and not self.direct_output):
+            if cutlass.const_expr(
+                self.use_pdl and not self.direct_output and not self.fused_merge
+            ):
                 cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                 cute.arch.griddepcontrol_launch_dependents()
+
+        # Lock-free last-CTA-wins atomic register-direct sink-merge (2 <= S <= 32).
+        if cutlass.const_expr(self.fused_merge):
+            if not is_io:
+                arrive_slot = token_idx * Int32(self.total_h_blocks) + head_block
+                is_last = _unified_split_arrive_elect_last(
+                    split_arrive,
+                    arrive_slot,
+                    self.num_splits,
+                    reduce_addr,
+                    tid,
+                    math_threads=self.math_threads,
+                )
+                if is_last != Uint32(0):
+                    if cutlass.const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    coalesced_partials = cutlass.const_expr(
+                        self.mid_out_aligned_16
+                        and self.mid_out_stride_dim == 1
+                        and self.mid_out_stride_row % 8 == 0
+                        and self.mid_out_stride_head % 8 == 0
+                        and self.mid_out_stride_split % 8 == 0
+                    )
+                    coalesced_final = cutlass.const_expr(
+                        self.final_out_aligned_16
+                        and self.output_stride_dim == 1
+                        and self.output_stride_row % 8 == 0
+                        and self.output_stride_head % 8 == 0
+                    )
+                    _unified_fused_register_direct_sink_merge(
+                        mid_out,
+                        mid_lse,
+                        final_out,
+                        final_lse,
+                        attn_sink,
+                        token_idx,
+                        head_base,
+                        warp_id,
+                        lane,
+                        valid_hpb=self.valid_hpb,
+                        math_warps=self.math_threads // 32,
+                        static_num_splits=self.num_splits,
+                        has_sink=self.has_attn_sink,
+                        write_final_lse=self.write_final_lse,
+                        mid_out_stride_row=self.mid_out_stride_row,
+                        mid_out_stride_head=self.mid_out_stride_head,
+                        mid_out_stride_split=self.mid_out_stride_split,
+                        mid_out_stride_dim=self.mid_out_stride_dim,
+                        mid_lse_stride_row=self.mid_lse_stride_row,
+                        mid_lse_stride_head=self.mid_lse_stride_head,
+                        mid_lse_stride_split=self.mid_lse_stride_split,
+                        output_stride_row=self.output_stride_row,
+                        output_stride_head=self.output_stride_head,
+                        output_stride_dim=self.output_stride_dim,
+                        final_lse_stride_row=self.final_lse_stride_row,
+                        final_lse_stride_head=self.final_lse_stride_head,
+                        vector_partials=coalesced_partials,
+                        vector_output=coalesced_final,
+                    )
 
 
 def _to_cute(x, dtype, align=16, dynamic_layout=False):
@@ -2691,6 +3487,15 @@ def _sparse_mla_decode_grid_flat_launch(
     direct_output: bool = False,
     write_lse: bool = True,
     use_pdl_override: bool | None = None,
+    fused_merge: bool = False,
+    final_out: torch.Tensor | None = None,
+    final_lse: torch.Tensor | None = None,
+    split_arrive: torch.Tensor | None = None,
+    total_h_blocks: int = 1,
+    cand_window: int = _CAND_WINDOW,
+    kv_bufs: int = 2,
+    balanced_splits: bool = False,
+    total_chunks: int = 0,
     _prepared=None,
 ) -> None:
     q_head_dim = int(q_all.shape[-1])
@@ -2750,6 +3555,12 @@ def _sparse_mla_decode_grid_flat_launch(
             and int(q_all.data_ptr()) % 16 == 0
         )
     )
+    mid_out_aligned_16 = (
+        int(mid_out.storage_offset()) * int(mid_out.element_size()) % 16 == 0
+        if (compile_only_launches_enabled() and hasattr(mid_out, "fake_mode"))
+        else int(mid_out.data_ptr()) % 16 == 0
+    )
+    mid_out_align = 16 if mid_out_aligned_16 else 2
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     if per_token_len:
@@ -2757,7 +3568,9 @@ def _sparse_mla_decode_grid_flat_launch(
             _to_cute(q_all, cutlass.BFloat16, dynamic_layout=True),
             _to_cute(kv_flat, cutlass.Uint8, align=16),
             _to_cute(swa_indices, cutlass.Int32, align=4, dynamic_layout=True),
-            _to_cute(mid_out, cutlass.BFloat16, align=16, dynamic_layout=True),
+            _to_cute(
+                mid_out, cutlass.BFloat16, align=mid_out_align, dynamic_layout=True
+            ),
             _to_cute(mid_lse, cutlass.Float32, align=4, dynamic_layout=True),
             Float32(float(sm_scale) * LOG2_E),
             Float32(float(latent_scale)),
@@ -2781,7 +3594,9 @@ def _sparse_mla_decode_grid_flat_launch(
             _to_cute(q_all, cutlass.BFloat16, dynamic_layout=True),
             _to_cute(kv_flat, cutlass.Uint8, align=16),
             _to_cute(swa_indices, cutlass.Int32, align=4, dynamic_layout=True),
-            _to_cute(mid_out, cutlass.BFloat16, align=16, dynamic_layout=True),
+            _to_cute(
+                mid_out, cutlass.BFloat16, align=mid_out_align, dynamic_layout=True
+            ),
             _to_cute(mid_lse, cutlass.Float32, align=4, dynamic_layout=True),
             Float32(float(sm_scale) * LOG2_E),
             Float32(float(latent_scale)),
@@ -2835,12 +3650,54 @@ def _sparse_mla_decode_grid_flat_launch(
         )
 
     direct_output = bool(direct_output)
-    has_attn_sink = bool(direct_output and attn_sink is not None)
-    write_lse = bool((not direct_output) or write_lse)
+    fused_merge = bool(fused_merge)
+    has_attn_sink = bool((direct_output or fused_merge) and attn_sink is not None)
+    write_final_lse = bool(fused_merge and write_lse)
+    write_lse_arg = bool((not direct_output and not fused_merge) or write_lse)
     sink_t = attn_sink if has_attn_sink else mid_lse.as_strided((1,), (1,))
+    if fused_merge:
+        if final_out is None:
+            raise ValueError("UnifiedDecodeKernel fused_merge requires final_out")
+        final_out_t = final_out
+        if write_final_lse:
+            if final_lse is None:
+                raise ValueError(
+                    "UnifiedDecodeKernel fused_merge with write_lse=True requires final_lse"
+                )
+            final_lse_t = final_lse
+        else:
+            final_lse_t = mid_lse.as_strided((1,), (1,))
+        arrive_t = _normalize_unified_split_arrive(
+            split_arrive, max(1, rows) * max(1, int(total_h_blocks))
+        )
+    else:
+        final_out_t = mid_out.as_strided((1,), (1,))
+        final_lse_t = mid_lse.as_strided((1,), (1,))
+        arrive_t = swa_indices.as_strided((1,), (1,))
+    final_out_aligned_16 = (
+        (
+            int(final_out_t.storage_offset()) * int(final_out_t.element_size()) % 16
+            == 0
+            if (compile_only_launches_enabled() and hasattr(final_out_t, "fake_mode"))
+            else int(final_out_t.data_ptr()) % 16 == 0
+        )
+        if fused_merge
+        else mid_out_aligned_16
+    )
+    final_out_align = 16 if final_out_aligned_16 else 2
     args = (
         args[:-2]
-        + (_to_cute(sink_t, cutlass.Float32, align=4, dynamic_layout=True),)
+        + (
+            _to_cute(sink_t, cutlass.Float32, align=4, dynamic_layout=True),
+            _to_cute(
+                final_out_t,
+                cutlass.BFloat16,
+                align=final_out_align,
+                dynamic_layout=True,
+            ),
+            _to_cute(final_lse_t, cutlass.Float32, align=4, dynamic_layout=True),
+            _to_cute(arrive_t, cutlass.Int32, align=4, dynamic_layout=True),
+        )
         + args[-2:]
     )
 
@@ -2849,6 +3706,17 @@ def _sparse_mla_decode_grid_flat_launch(
     # compile keys on serving replay.
     if _prepared is not None:
         return run_compiled(_prepared, args)
+
+    cw = int(cand_window)
+    bufs = int(kv_bufs)
+    if cw not in (_CAND_WINDOW, _CAND_WINDOW_32):
+        raise ValueError(
+            f"UnifiedDecodeKernel cand_window must be {_CAND_WINDOW} or {_CAND_WINDOW_32}, got {cw}"
+        )
+    if bufs not in (1, 2):
+        raise ValueError(f"UnifiedDecodeKernel kv_bufs must be 1 or 2, got {bufs}")
+    if bufs == 1 and cw != _CAND_WINDOW_32:
+        raise ValueError("UnifiedDecodeKernel kv_bufs=1 requires cand_window=32")
 
     traits = make_unified_traits(
         int(model_type),
@@ -2877,6 +3745,26 @@ def _sparse_mla_decode_grid_flat_launch(
     elif native_dsv4_h16 or native_dsv41_fp8:
         # Two H8 groups retain group-private Q/reduction/P/W staging.
         traits = replace(traits, nt_per_warp_xv=int(traits.nt_per_warp_xv) * 2)
+    if cw == _CAND_WINDOW_32:
+        if not (
+            int(traits.model_type) == int(ModelType.DSV41)
+            and not native_dsv41_fp8
+            and not native_h8
+            and not native_dsv4_h16
+        ):
+            raise ValueError(
+                "cand_window=32 is only supported for DSV4.1 BF16 UnifiedDecodeKernel"
+            )
+        traits = replace(
+            traits,
+            bi=_CAND_WINDOW_32,
+            kv_bufs=bufs,
+            bulk_tx_bytes=_CAND_WINDOW_32 * 528,
+            nt_per_warp_xv=int(traits.nt_per_warp_xv) * 2,
+            math_threads=128,
+            block_threads=160,
+        )
+    min_blocks_per_mp = 2 if (cw == _CAND_WINDOW_32 and bufs == 1) else 1
     layout = make_smem_layout(traits)
     hpb = int(traits.hpb)
     d_v = int(traits.d_v)
@@ -2915,9 +3803,18 @@ def _sparse_mla_decode_grid_flat_launch(
         native_dsv41_fp8=native_dsv41_fp8,
         vector_q=vector_q,
         direct_output=direct_output,
+        fused_merge=fused_merge,
+        output_stride=tuple(final_out.stride()) if fused_merge else (0, 0, 1),
+        final_lse_stride=(tuple(final_lse.stride()) if write_final_lse else (0, 1)),
+        total_h_blocks=int(total_h_blocks),
+        balanced_splits=bool(balanced_splits),
+        total_chunks=int(total_chunks),
+        min_blocks_per_mp=int(min_blocks_per_mp),
         has_attn_sink=has_attn_sink,
-        write_lse=write_lse,
+        write_lse=write_lse_arg,
         use_pdl=use_pdl,
+        mid_out_aligned_16=mid_out_aligned_16,
+        final_out_aligned_16=final_out_aligned_16,
     )
     spec_fields = [
         key_field("model_type", traits.model_type),
@@ -2947,9 +3844,19 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("v41_fp8_internal", int(v41_fp8_internal)),
         key_field("v41_heads_per_block", int(v41_heads_per_block)),
         key_field("direct_output", int(direct_output)),
+        key_field("fused_merge", int(fused_merge)),
+        key_field("write_final_lse", int(write_final_lse)),
+        key_field("total_h_blocks", int(total_h_blocks)),
+        key_field("cand_window", cw),
+        key_field("kv_bufs", bufs),
+        key_field("balanced_splits", int(balanced_splits)),
+        key_field("total_chunks", int(total_chunks) if balanced_splits else 0),
+        key_field("min_blocks_per_mp", int(min_blocks_per_mp)),
         key_field("has_attn_sink", int(has_attn_sink)),
-        key_field("write_lse", int(write_lse)),
+        key_field("write_lse", int(write_lse_arg)),
         key_field("use_pdl", int(use_pdl)),
+        key_field("mid_out_aligned_16", int(mid_out_aligned_16)),
+        key_field("final_out_aligned_16", int(final_out_aligned_16)),
         tensor_key(
             "q_all",
             q_all,
@@ -3004,6 +3911,22 @@ def _sparse_mla_decode_grid_flat_launch(
                     dims=(DimKey.dynamic(),),
                 )
             )
+    if fused_merge:
+        spec_fields.append(
+            tensor_key(
+                "final_out",
+                final_out,
+                dims=(DimKey.dynamic(), DimKey.exact(heads), DimKey.exact(d_v)),
+            )
+        )
+        if write_final_lse:
+            spec_fields.append(
+                tensor_key(
+                    "final_lse",
+                    final_lse,
+                    dims=(DimKey.dynamic(), DimKey.exact(heads)),
+                )
+            )
     compile_spec = KernelCompileSpec.from_fields(
         "attention.mla.sm120.decode",
         # v18: latent_scale == 1.0 is folded out at trace time, producing a
@@ -3045,7 +3968,10 @@ def _sparse_mla_decode_grid_flat_launch(
         # v63: emit producer-warp sync_warp around SMEM-write arrives and expect_tx.
         # v64: M2 invalid tail-gather skip, M3 LDS.128+shfl SWA QK, last-chunk barrier
         # elision, and direct_output return_lse=False LSE skip.
-        64,
+        # v65: coalesced S7 partial writeback on DSV4.1 BF16, opt-in fused
+        # last-CTA-wins atomic register-direct sink-merge (2-pass 4-split
+        # L2-pipelined), and BI=32 (cw32) balanced split-KV wave planning.
+        65,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
@@ -3070,7 +3996,7 @@ def _sparse_mla_decode_grid_flat_launch(
 
 @torch.library.custom_op(
     "b12x::sparse_mla_sm120_decode_grid",
-    mutates_args=("mid_out", "mid_lse"),
+    mutates_args=("mid_out", "mid_lse", "final_out", "final_lse", "split_arrive"),
 )
 def _sparse_mla_decode_grid_op(
     q_all: torch.Tensor,
@@ -3108,6 +4034,15 @@ def _sparse_mla_decode_grid_op(
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
     write_lse: bool = True,
+    fused_merge: bool = False,
+    final_out: torch.Tensor | None = None,
+    final_lse: torch.Tensor | None = None,
+    split_arrive: torch.Tensor | None = None,
+    total_h_blocks: int = 1,
+    cand_window: int = _CAND_WINDOW,
+    kv_bufs: int = 2,
+    balanced_splits: bool = False,
+    total_chunks: int = 0,
 ) -> None:
     _sparse_mla_decode_grid_flat_launch(
         q_all,
@@ -3145,6 +4080,15 @@ def _sparse_mla_decode_grid_op(
         attn_sink=attn_sink,
         direct_output=direct_output,
         write_lse=write_lse,
+        fused_merge=fused_merge,
+        final_out=final_out,
+        final_lse=final_lse,
+        split_arrive=split_arrive,
+        total_h_blocks=total_h_blocks,
+        cand_window=cand_window,
+        kv_bufs=kv_bufs,
+        balanced_splits=balanced_splits,
+        total_chunks=total_chunks,
     )
 
 
@@ -3185,6 +4129,15 @@ def _sparse_mla_decode_grid_fake(
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
     write_lse: bool = True,
+    fused_merge: bool = False,
+    final_out: torch.Tensor | None = None,
+    final_lse: torch.Tensor | None = None,
+    split_arrive: torch.Tensor | None = None,
+    total_h_blocks: int = 1,
+    cand_window: int = _CAND_WINDOW,
+    kv_bufs: int = 2,
+    balanced_splits: bool = False,
+    total_chunks: int = 0,
 ) -> None:
     return None
 
@@ -3222,6 +4175,10 @@ class UnifiedDecodeLaunch:
     merge_program: object | None = None
     lse_program: object | None = None
     direct_output: bool = False
+    unified_fused_merge: bool = False
+    cand_window: int = _CAND_WINDOW
+    kv_bufs: int = 2
+    balanced_splits: bool = False
     native_dsv41_h24: bool = False
     h24_fused_merge: bool = False
     h24_cw32: bool = False
@@ -3260,6 +4217,9 @@ def prepare_unified_decode_launch(
     kv_ready_before_pdl: bool = False,
     use_h24: bool | None = None,
     latent_scale: float = 1.0,
+    fused_merge: bool | None = None,
+    cand_window: int | None = None,
+    kv_bufs: int | None = None,
 ) -> UnifiedDecodeLaunch:
     has_extra = indexed_k_cache is not None or indexed_indices is not None
     if has_extra != (
@@ -3405,11 +4365,41 @@ def prepare_unified_decode_launch(
         sm_count=sm_count,
         preferred_num_splits=preferred,
     )
+    planned_cw = _CAND_WINDOW
+    planned_kv_bufs = 2
+    planned_balanced = False
+    if not native_dsv41_h24:
+        (
+            planned_cw,
+            planned_kv_bufs,
+            num_chunks,
+            num_splits,
+            chunks_per_split,
+            planned_balanced,
+        ) = plan_unified_cw32_splits(
+            model_type=int(traits.model_type),
+            native_dsv41_fp8=native_dsv41_fp8,
+            native_dsv41_h24=native_dsv41_h24,
+            topk=topk,
+            extra_topk=extra_topk,
+            has_extra=has_extra,
+            max_chunks=max_chunks,
+            num_tokens=rows,
+            h_blocks=h_blocks,
+            sm_count=sm_count,
+            cw64_splits=num_splits,
+            cw64_cps=chunks_per_split,
+            forced_num_splits=forced_num_splits,
+            return_lse=bool(return_lse),
+            cand_window_override=cand_window,
+            kv_bufs_override=kv_bufs,
+        )
     direct_output = num_splits == 1
     h24_cw32 = False
     h24_cw32_main = 0
     h24_cw32_splits = 0
     h24_fused_merge = False
+    unified_fused_merge = False
     if native_dsv41_h24:
         h24_cw32, h24_cw32_main, h24_cw32_splits = should_use_cw32(
             rows,
@@ -3429,6 +4419,28 @@ def prepare_unified_decode_launch(
             and not bool(return_lse)
             and should_use_fused_merge(rows, num_splits)
         )
+    else:
+        if fused_merge is not None:
+            unified_fused_merge = bool(fused_merge)
+            if unified_fused_merge and (
+                direct_output
+                or not (2 <= num_splits <= _UNIFIED_FUSED_MERGE_MAX_SPLITS)
+            ):
+                raise ValueError(
+                    "UnifiedDecodeKernel fused_merge requires "
+                    f"2 <= num_splits <= {_UNIFIED_FUSED_MERGE_MAX_SPLITS}, "
+                    f"got {num_splits}"
+                )
+        elif not direct_output:
+            unified_fused_merge = should_use_unified_fused_merge(
+                model_type=int(traits.model_type),
+                num_splits=num_splits,
+                direct_output=direct_output,
+                return_lse=bool(return_lse),
+                cand_window=planned_cw,
+                forced_num_splits=forced_num_splits,
+                sm_count=sm_count,
+            )
     return UnifiedDecodeLaunch(
         traits=traits,
         rows=rows,
@@ -3462,6 +4474,10 @@ def prepare_unified_decode_launch(
             == 0
         ),
         direct_output=direct_output,
+        unified_fused_merge=unified_fused_merge,
+        cand_window=planned_cw,
+        kv_bufs=planned_kv_bufs,
+        balanced_splits=planned_balanced,
         native_dsv41_h24=native_dsv41_h24,
         h24_fused_merge=h24_fused_merge,
         h24_cw32=h24_cw32,
@@ -3495,7 +4511,11 @@ def compile_unified_decode_launch(
     with compile_only_launches():
         run_unified_decode(prepared=prepared, resolved_programs=resolved, **run_kwargs)
     grid_count = int(prepared.h_blocks_full > 0) + int(prepared.rem_heads > 0)
-    skip_merge = bool(prepared.direct_output or prepared.h24_fused_merge)
+    skip_merge = bool(
+        prepared.direct_output
+        or prepared.h24_fused_merge
+        or prepared.unified_fused_merge
+    )
     if skip_merge:
         expected = grid_count
     else:
@@ -3556,6 +4576,9 @@ def run_unified_decode(
     split_arrive: torch.Tensor | None = None,
     kv_ready_before_pdl: bool = False,
     use_h24: bool | None = None,
+    fused_merge: bool | None = None,
+    cand_window: int | None = None,
+    kv_bufs: int | None = None,
 ):
     """Active SM120 sparse-MLA decode: kernel (split-K partials) + merge.
 
@@ -3675,6 +4698,9 @@ def run_unified_decode(
                 scale_format_override,
                 model_type_override,
                 fp8_rope_override,
+                fused_merge,
+                cand_window,
+                kv_bufs,
             )
         ):
             raise ValueError(
@@ -3732,7 +4758,11 @@ def run_unified_decode(
                 raise RuntimeError(
                     "prepared unified decode is missing resident grid launchers"
                 )
-            if not (prepared.direct_output or prepared.h24_fused_merge):
+            if not (
+                prepared.direct_output
+                or prepared.h24_fused_merge
+                or prepared.unified_fused_merge
+            ):
                 if prepared.merge_program is None:
                     raise RuntimeError(
                         "prepared unified decode is missing its merge launcher"
@@ -3934,6 +4964,14 @@ def run_unified_decode(
         num_splits = prepared.num_splits
         chunks_per_split = prepared.chunks_per_split
         native_glm_h8 = prepared.native_glm_h8
+        planned_cw = int(prepared.cand_window)
+        planned_kv_bufs = int(prepared.kv_bufs)
+        planned_balanced = bool(prepared.balanced_splits)
+        unified_fused_merge = bool(prepared.unified_fused_merge)
+        num_main_chunks = (topk + planned_cw - 1) // planned_cw
+        num_extra_chunks = (
+            (extra_topk + planned_cw - 1) // planned_cw if has_extra else 0
+        )
     else:
         preferred_num_splits = None
         if int(model_type) == int(ModelType.DSV4):
@@ -3954,6 +4992,39 @@ def run_unified_decode(
             extra_topk=extra_topk,
             preferred_num_splits=preferred_num_splits,
         )
+        planned_cw = _CAND_WINDOW
+        planned_kv_bufs = 2
+        planned_balanced = False
+        if not native_dsv41_h24:
+            (
+                planned_cw,
+                planned_kv_bufs,
+                num_chunks,
+                num_splits,
+                chunks_per_split,
+                planned_balanced,
+            ) = plan_unified_cw32_splits(
+                model_type=int(model_type),
+                native_dsv41_fp8=native_dsv41_fp8,
+                native_dsv41_h24=native_dsv41_h24,
+                topk=topk,
+                extra_topk=extra_topk,
+                has_extra=has_extra,
+                max_chunks=max_chunks,
+                num_tokens=rows,
+                h_blocks=h_blocks,
+                sm_count=sm_count,
+                cw64_splits=num_splits,
+                cw64_cps=chunks_per_split,
+                forced_num_splits=forced_num_splits,
+                return_lse=bool(return_lse),
+                cand_window_override=cand_window,
+                kv_bufs_override=kv_bufs,
+            )
+            num_main_chunks = (topk + planned_cw - 1) // planned_cw
+            num_extra_chunks = (
+                (extra_topk + planned_cw - 1) // planned_cw if has_extra else 0
+            )
         native_glm_h8 = bool(
             int(model_type) == int(ModelType.GLM_NSA)
             and int(heads) == 8
@@ -3961,6 +5032,7 @@ def run_unified_decode(
             and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
             and _env_glm_h8_native_enabled()
         )
+        unified_fused_merge = False
     native_h8 = native_glm_h8 or native_dsv4_h8
     direct_output = (
         bool(prepared.direct_output) if prepared is not None else (num_splits == 1)
@@ -3996,6 +5068,28 @@ def run_unified_decode(
         h24_cw32_main = 0
         h24_cw32_splits = 0
         h24_fused_merge = False
+        if fused_merge is not None:
+            unified_fused_merge = bool(fused_merge)
+            if unified_fused_merge and (
+                direct_output
+                or not (2 <= num_splits <= _UNIFIED_FUSED_MERGE_MAX_SPLITS)
+            ):
+                raise ValueError(
+                    "UnifiedDecodeKernel fused_merge requires "
+                    f"2 <= num_splits <= {_UNIFIED_FUSED_MERGE_MAX_SPLITS}, "
+                    f"got {num_splits}"
+                )
+        elif not direct_output:
+            unified_fused_merge = should_use_unified_fused_merge(
+                model_type=int(model_type),
+                num_splits=num_splits,
+                direct_output=direct_output,
+                return_lse=bool(return_lse),
+                cand_window=planned_cw,
+                forced_num_splits=forced_num_splits,
+                sm_count=sm_count,
+            )
+    is_cw32 = planned_cw == _CAND_WINDOW_32
     LAST_DECODE_PLAN.clear()
     LAST_DECODE_PLAN.update(
         model_type=str(model_type),
@@ -4005,11 +5099,15 @@ def run_unified_decode(
         native_dsv41_h24=native_dsv41_h24,
         h24_fused_merge=h24_fused_merge,
         h24_cw32=h24_cw32,
+        unified_fused_merge=unified_fused_merge,
+        cand_window=int(planned_cw),
+        kv_bufs=int(planned_kv_bufs),
+        balanced_splits=bool(planned_balanced),
         heads_per_block=(24 if native_dsv41_h24 else (8 if native_h8 else 16)),
-        math_warps=(4 if native_h8 else 8),
+        math_warps=(4 if (native_h8 or is_cw32) else 8),
         block_threads=(
             160
-            if native_h8
+            if (native_h8 or is_cw32)
             else (320 if native_dsv4_h16 else int(traits.block_threads))
         ),
         io_warps=(2 if native_dsv4_h16 else 1),
@@ -4104,7 +5202,28 @@ def run_unified_decode(
         grid_lse = workspace.tmp_lse.as_strided(
             (rows, heads, merge_splits), workspace.tmp_lse.stride()
         )
-        lse_dest = None
+        if unified_fused_merge and return_lse:
+            if getattr(workspace, "final_lse", None) is not None:
+                lse_dest = workspace.final_lse[:rows, :heads]
+            else:
+                lse_dest = torch.empty(
+                    (rows, heads), dtype=torch.float32, device=q_all.device
+                )
+        else:
+            lse_dest = None
+
+    unified_arrive_t = None
+    if unified_fused_merge:
+        unified_min_slots = (prepared.rows if prepared is not None else rows) * h_blocks
+        unified_arrive_t = (
+            split_arrive
+            if split_arrive is not None
+            else shared_unified_split_arrive(
+                q_all.device,
+                min_slots=unified_min_slots,
+                like=q_all,
+            )
+        )
 
     stride_kv_block = _cache_block_stride_bytes(
         swa_k_cache,
@@ -4199,9 +5318,20 @@ def run_unified_decode(
                 vector_q_override=None if prepared is None else prepared.vector_q,
                 indexed_page_table=indexed_page_table,
                 indexed_num_pages=int(indexed_k_cache.shape[0]) if has_extra else 0,
-                attn_sink=attn_sink if direct_output else None,
+                attn_sink=attn_sink if (direct_output or unified_fused_merge) else None,
                 direct_output=direct_output,
-                write_lse=(not direct_output) or bool(return_lse),
+                write_lse=(
+                    bool(return_lse) if (direct_output or unified_fused_merge) else True
+                ),
+                fused_merge=unified_fused_merge,
+                final_out=output if unified_fused_merge else None,
+                final_lse=lse_dest if (unified_fused_merge and return_lse) else None,
+                split_arrive=unified_arrive_t,
+                total_h_blocks=int(h_blocks),
+                cand_window=int(planned_cw),
+                kv_bufs=int(planned_kv_bufs),
+                balanced_splits=bool(planned_balanced),
+                total_chunks=int(num_chunks),
                 _prepared=prepared_program,
             )
             if resolved_programs is not None:
@@ -4213,9 +5343,18 @@ def run_unified_decode(
             return launched
         return torch.ops.b12x.sparse_mla_sm120_decode_grid(
             *args,
-            attn_sink if direct_output else None,
+            attn_sink if (direct_output or unified_fused_merge) else None,
             direct_output,
-            (not direct_output) or bool(return_lse),
+            bool(return_lse) if (direct_output or unified_fused_merge) else True,
+            unified_fused_merge,
+            output if unified_fused_merge else None,
+            lse_dest if (unified_fused_merge and return_lse) else None,
+            unified_arrive_t,
+            int(h_blocks),
+            int(planned_cw),
+            int(planned_kv_bufs),
+            bool(planned_balanced),
+            int(num_chunks),
         )
 
     if native_dsv41_h24:
@@ -4325,6 +5464,12 @@ def run_unified_decode(
 
     if h24_fused_merge:
         return output
+
+    if unified_fused_merge:
+        if not return_lse:
+            return output
+        lse = lse_dest if lse_scale == "base2" else lse_dest.mul_(_LN2)
+        return output, lse
 
     from .merge import (
         build_sparse_mla_split_decode_merge_binding,

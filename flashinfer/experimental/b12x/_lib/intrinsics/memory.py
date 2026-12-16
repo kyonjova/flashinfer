@@ -738,6 +738,24 @@ def ld_global_cg_v4_u32(
 
 
 @dsl_user_op
+def ld_global_cg_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 16 bits from global memory, cached at L2 only, zero-extended into uint32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .u16 tmp; ld.global.cg.u16 tmp, [$1]; cvt.u32.u16 $0, tmp; }",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def st_global_u64(base_ptr: Int64, value: Uint64, *, loc=None, ip=None):
     """Store 64 bits to global memory."""
     llvm.inline_asm(

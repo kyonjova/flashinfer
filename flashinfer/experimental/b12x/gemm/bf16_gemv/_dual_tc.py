@@ -50,9 +50,34 @@ from ._tensor_core import (
 )
 
 
-def dual_tc_split_k(n_a: int, n_b: int, k: int, max_rows: int) -> int:
-    """Pick wave-balanced split-K for dual BF16 TC-GEMV."""
+DUAL_TC_SUPPORTS_FP32_OUT_A = True
+
+
+def dual_tc_split_k(
+    n_a: int,
+    n_b: int,
+    k: int,
+    max_rows: int,
+    *,
+    sm_count: int | None = None,
+) -> int:
+    """Pick wave-balanced split-K for dual BF16 TC-GEMV.
+
+    When ``sm_count`` is supplied and the combined N-block grid already fills
+    the GPU (``total_blocks >= sm_count``), ``split_k = 1`` avoids split-K
+    scratch writes and atomic reduction barriers while saturating all SMs.
+    """
     chunks = int(k) // 64
+    if sm_count is not None and int(sm_count) > 0:
+        sm_i = int(sm_count)
+        total_blocks = (int(n_a) + 15) // 16 + (int(n_b) + 15) // 16
+        if total_blocks >= sm_i:
+            return 1
+        max_wave_sk = max(1, sm_i // max(1, total_blocks))
+        for sk in (8, 7, 4, 2, 1):
+            if sk <= max_wave_sk and chunks % sk == 0:
+                return sk
+        return 1
     preferred = (7, 8, 4, 2, 1) if max_rows <= 16 else (8, 7, 4, 2, 1)
     for sk in preferred:
         if chunks % sk == 0:
@@ -71,7 +96,7 @@ def dual_tc_flags_numel(n_a: int, n_b: int) -> int:
 
 
 class DualBf16TCGemvKernel:
-    """Fused ``out_a[m, n_a] (BF16)`` and ``out_b[m, n_b] (FP32)`` from shared ``x[m, k]``."""
+    """Fused ``out_a[m, n_a] (BF16/FP32)`` and ``out_b[m, n_b] (FP32)`` from shared ``x[m, k]``."""
 
     def __init__(
         self,
@@ -82,6 +107,7 @@ class DualBf16TCGemvKernel:
         split_k: int,
         use_pdl: bool = False,
         use_dsmem: bool = False,
+        out_a_fp32: bool = False,
     ):
         if k <= 0 or k % 64 != 0:
             raise ValueError(
@@ -100,6 +126,7 @@ class DualBf16TCGemvKernel:
         self.split_k = int(split_k)
         self.use_pdl = bool(use_pdl)
         self.use_dsmem = bool(use_dsmem)
+        self.out_a_fp32 = bool(out_a_fp32)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -309,21 +336,29 @@ class DualBf16TCGemvKernel:
                     if is_a:
                         if f_lo < cur_n:
                             if r0 < rows:
-                                out_a[Int64(r0) * oa_stride + Int64(f_lo)] = t0.to(
-                                    BFloat16
+                                out_a[Int64(r0) * oa_stride + Int64(f_lo)] = (
+                                    t0
+                                    if cutlass.const_expr(self.out_a_fp32)
+                                    else t0.to(BFloat16)
                                 )
                             if r1 < rows:
-                                out_a[Int64(r1) * oa_stride + Int64(f_lo)] = t1.to(
-                                    BFloat16
+                                out_a[Int64(r1) * oa_stride + Int64(f_lo)] = (
+                                    t1
+                                    if cutlass.const_expr(self.out_a_fp32)
+                                    else t1.to(BFloat16)
                                 )
                         if f_hi < cur_n:
                             if r0 < rows:
-                                out_a[Int64(r0) * oa_stride + Int64(f_hi)] = t2.to(
-                                    BFloat16
+                                out_a[Int64(r0) * oa_stride + Int64(f_hi)] = (
+                                    t2
+                                    if cutlass.const_expr(self.out_a_fp32)
+                                    else t2.to(BFloat16)
                                 )
                             if r1 < rows:
-                                out_a[Int64(r1) * oa_stride + Int64(f_hi)] = t3.to(
-                                    BFloat16
+                                out_a[Int64(r1) * oa_stride + Int64(f_hi)] = (
+                                    t3
+                                    if cutlass.const_expr(self.out_a_fp32)
+                                    else t3.to(BFloat16)
                                 )
                     else:
                         if f_lo < cur_n:
@@ -398,21 +433,29 @@ class DualBf16TCGemvKernel:
                         if is_a:
                             if f_lo < cur_n:
                                 if r0 < rows:
-                                    out_a[Int64(r0) * oa_stride + Int64(f_lo)] = s0.to(
-                                        BFloat16
+                                    out_a[Int64(r0) * oa_stride + Int64(f_lo)] = (
+                                        s0
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s0.to(BFloat16)
                                     )
                                 if r1 < rows:
-                                    out_a[Int64(r1) * oa_stride + Int64(f_lo)] = s1.to(
-                                        BFloat16
+                                    out_a[Int64(r1) * oa_stride + Int64(f_lo)] = (
+                                        s1
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s1.to(BFloat16)
                                     )
                             if f_hi < cur_n:
                                 if r0 < rows:
-                                    out_a[Int64(r0) * oa_stride + Int64(f_hi)] = s2.to(
-                                        BFloat16
+                                    out_a[Int64(r0) * oa_stride + Int64(f_hi)] = (
+                                        s2
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s2.to(BFloat16)
                                     )
                                 if r1 < rows:
-                                    out_a[Int64(r1) * oa_stride + Int64(f_hi)] = s3.to(
-                                        BFloat16
+                                    out_a[Int64(r1) * oa_stride + Int64(f_hi)] = (
+                                        s3
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s3.to(BFloat16)
                                     )
                         else:
                             if f_lo < cur_n:
@@ -498,21 +541,29 @@ class DualBf16TCGemvKernel:
                         if is_a:
                             if f_lo < cur_n:
                                 if r0 < rows:
-                                    out_a[Int64(r0) * oa_stride + Int64(f_lo)] = s0.to(
-                                        BFloat16
+                                    out_a[Int64(r0) * oa_stride + Int64(f_lo)] = (
+                                        s0
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s0.to(BFloat16)
                                     )
                                 if r1 < rows:
-                                    out_a[Int64(r1) * oa_stride + Int64(f_lo)] = s1.to(
-                                        BFloat16
+                                    out_a[Int64(r1) * oa_stride + Int64(f_lo)] = (
+                                        s1
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s1.to(BFloat16)
                                     )
                             if f_hi < cur_n:
                                 if r0 < rows:
-                                    out_a[Int64(r0) * oa_stride + Int64(f_hi)] = s2.to(
-                                        BFloat16
+                                    out_a[Int64(r0) * oa_stride + Int64(f_hi)] = (
+                                        s2
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s2.to(BFloat16)
                                     )
                                 if r1 < rows:
-                                    out_a[Int64(r1) * oa_stride + Int64(f_hi)] = s3.to(
-                                        BFloat16
+                                    out_a[Int64(r1) * oa_stride + Int64(f_hi)] = (
+                                        s3
+                                        if cutlass.const_expr(self.out_a_fp32)
+                                        else s3.to(BFloat16)
                                     )
                         else:
                             if f_lo < cur_n:
@@ -543,10 +594,14 @@ def _compile_dual_tc_projection_cached(
     k: int,
     use_pdl: bool,
     use_dsmem: bool,
+    out_a_fp32: bool = False,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     use_pdl = bool(use_pdl)
     use_dsmem = bool(use_dsmem)
+    out_a_fp32 = bool(out_a_fp32)
+    oa_ctype = Float32 if out_a_fp32 else BFloat16
+    oa_align = 4 if out_a_fp32 else 2
     kernel = DualBf16TCGemvKernel(
         n_a,
         n_b,
@@ -555,12 +610,22 @@ def _compile_dual_tc_projection_cached(
         split_k=split_k,
         use_pdl=use_pdl,
         use_dsmem=use_dsmem,
+        out_a_fp32=out_a_fp32,
     )
-    key = (max_m_tiles, int(split_k), int(n_a), int(n_b), int(k), use_pdl, use_dsmem)
+    key = (
+        max_m_tiles,
+        int(split_k),
+        int(n_a),
+        int(n_b),
+        int(k),
+        use_pdl,
+        use_dsmem,
+        out_a_fp32,
+    )
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_wa = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_wb = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    fake_oa = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2)
+    fake_oa = make_ptr(oa_ctype, 16, cute.AddressSpace.gmem, assumed_align=oa_align)
     fake_ob = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4)
     fake_sc = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_fl = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
@@ -582,7 +647,7 @@ def _compile_dual_tc_projection_cached(
             Int64(n_b),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.dual_tc_multirow", 5, key
+                "gemm.bf16_projection.dual_tc_multirow", 6, key
             ),
         )
 
@@ -627,10 +692,10 @@ def _compile_dual_tc_projection_cached(
                         assumed_align=16,
                     ),
                     make_ptr(
-                        BFloat16,
+                        oa_ctype,
                         out_a.data_ptr(),
                         cute.AddressSpace.gmem,
-                        assumed_align=2,
+                        assumed_align=oa_align,
                     ),
                     make_ptr(
                         Float32,
@@ -701,6 +766,7 @@ def compile_dual_tc_projection(
     *,
     use_pdl: bool | None = None,
     use_dsmem: bool | None = None,
+    out_a_fp32: bool = False,
 ):
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True)
@@ -719,7 +785,15 @@ def compile_dual_tc_projection(
                 f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
             )
     launcher = _compile_dual_tc_projection_cached(
-        ordinal, max_rows, split_k, n_a, n_b, k, resolved_pdl, resolved_dsmem
+        ordinal,
+        max_rows,
+        split_k,
+        n_a,
+        n_b,
+        k,
+        resolved_pdl,
+        resolved_dsmem,
+        out_a_fp32,
     )
     if resolved_dsmem:
         warps = _dual_tc_warps(k, split_k)
@@ -736,7 +810,15 @@ def compile_dual_tc_projection(
         ):
             if auto_dsmem:
                 return _compile_dual_tc_projection_cached(
-                    ordinal, max_rows, split_k, n_a, n_b, k, resolved_pdl, False
+                    ordinal,
+                    max_rows,
+                    split_k,
+                    n_a,
+                    n_b,
+                    k,
+                    resolved_pdl,
+                    False,
+                    out_a_fp32,
                 )
             raise RuntimeError(
                 f"Compiled DualBf16TCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
@@ -762,12 +844,26 @@ def bf16_dual_gemv_out(
     max_rows: int,
     split_k: int,
 ) -> None:
+    if out_a.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(
+            f"bf16_dual_gemv_out out_a must be bfloat16 or float32, got {out_a.dtype}"
+        )
+    if out_b.dtype != torch.float32:
+        raise TypeError(f"bf16_dual_gemv_out out_b must be float32, got {out_b.dtype}")
     if x.shape[0] == 0:
         return
     ordinal = int(x.device.index or 0)
     n_a, k = int(w_a.shape[0]), int(w_a.shape[1])
     n_b = int(w_b.shape[0])
-    launcher = compile_dual_tc_projection(ordinal, max_rows, split_k, n_a, n_b, k)
+    launcher = compile_dual_tc_projection(
+        ordinal,
+        max_rows,
+        split_k,
+        n_a,
+        n_b,
+        k,
+        out_a_fp32=(out_a.dtype == torch.float32),
+    )
     launcher(x, w_a, w_b, out_a, out_b, scratch=scratch, flags=flags)
 
 

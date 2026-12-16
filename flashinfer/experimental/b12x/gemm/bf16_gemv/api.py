@@ -24,6 +24,7 @@ from ._preparation import (  # noqa: F401
 from ._preparation import plan, query_from_call
 from ._tuning import GemvConfig, GemvQuery
 from ._dual_tc import (
+    DUAL_TC_SUPPORTS_FP32_OUT_A,
     bf16_dual_gemv_out,
     compile_dual_tc_projection,
     dual_tc_flags_numel,
@@ -168,6 +169,7 @@ __all__ = [
     "bf16_gemv_vocab_summary_stage1",
     "reduce_vocab_tile_summaries",
     "bf16_gemv_vocab_summary",
+    "DUAL_TC_SUPPORTS_FP32_OUT_A",
     "compile_dual_tc_projection",
     "dual_tc_flags_numel",
     "dual_tc_scratch_numel",

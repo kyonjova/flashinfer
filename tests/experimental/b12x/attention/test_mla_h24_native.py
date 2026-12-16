@@ -1111,7 +1111,7 @@ def test_prepared_h24_decode_and_split_prefill_cuda_graph_capture_and_stride_gua
                 extra_page_block_size=page_size,
                 mid_out=bad_mid_out,
                 mid_lse=pf_binding.scratch.h24_mid_lse,
-                split_arrive=pf_state.h24_split_arrive,
+                split_arrive=pf_state.split_arrive,
                 prepared=prepared_h24,
             )
 

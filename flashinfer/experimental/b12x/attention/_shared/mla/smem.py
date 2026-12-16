@@ -65,19 +65,10 @@ from .traits import ModelType, ScaleFormat, UnifiedMLATraits
 # SMEM_CAPACITY_MAP; proven launchable by .sm120port/probes/gate_g2_smem.py).
 SM120_SMEM_CARVEOUT_BYTES = 101376
 
-# Double-buffered KV gather (full/empty parity). The P5 synchronous loader only
-# uses buf 0 per chunk, but the two-buffer sizing is pinned now so the P6
-# mbarrier pipeline (w_fp8[vc&1]-style ping-pong) drops in without a relayout.
-_KV_BUF_COUNT = 2
-
 # w_fp8 is double-buffered across the XV vc loop (w_fp8[vc&1]) to drop the
 # read-after-write bar_sync between consecutive vc iterations (FlashInfer
 # decode_dsv4_kernel.cuh:112 OFF_W_FP8 + parity).
 _W_FP8_BUF_COUNT = 2
-
-# token-index validity buffer is staged per KV buffer (one int32 row of BI
-# candidates per buf) so the consumer mask matches the buffered KV.
-_TOKEN_IDX_BUF_COUNT = _KV_BUF_COUNT
 
 # Number of math warps participating in the cross-warp softmax reduce (8 warps =
 # 256 math threads). The IO warp (P6) is excluded from this reduce.
@@ -86,13 +77,6 @@ _MATH_WARPS = 8
 # w_fp8 ldmatrix pad: the XV W A-operand is loaded with ldmatrix.x4 over BI
 # columns; FlashInfer pads the row to (BI + 16) (W_FP8_STRIDE) for the load.
 _W_FP8_PAD = 16
-
-# Per-stage mbarrier cost: full[KV_BUF_COUNT] + empty[KV_BUF_COUNT], 8B (u64)
-# each. The P6 warp-specialized pipeline needs a full/empty pair PER buffer
-# (FlashInfer decode_dsv4_kernel.cuh:226 mbar_full(s)/mbar_empty(s) for s in
-# [0, DSV4_KV_BUF_COUNT)) so the IO producer and math consumer ping-pong on
-# independent parities. Layout order: full[0], full[1], empty[0], empty[1].
-_MBAR_BYTES = 2 * _KV_BUF_COUNT * 8
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -205,7 +189,9 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     n_v_chunks = traits.n_v_chunks
     kv_smem_stride = traits.kv_smem_stride
     q_nope_stride = traits.q_nope_stride
-    bufs = _KV_BUF_COUNT
+    bufs = int(traits.kv_bufs)
+    if bufs not in (1, 2):
+        raise ValueError(f"kv_bufs must be 1 or 2, got {bufs}")
 
     off = 0
 
@@ -272,7 +258,7 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     # --- P6 mbarrier pair placeholder (16B aligned; reserved, unused in P5). ---
     off = _align_up(off, 16)
     mbar_off = off
-    mbar_bytes = _MBAR_BYTES
+    mbar_bytes = 2 * bufs * 8
     off = mbar_off + mbar_bytes
 
     # --- cross-warp softmax reduce scratch: warp_max | warp_sum (fp32). ---
@@ -303,11 +289,11 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     off = w_fp8_off + w_fp8_buf_bytes * w_fp8_bufs
 
     # --- staged raw-token-index validity buffer (incl -1 sentinel), int32. ---
-    # 16-align for clean int32 indexing; double-buffered to track the KV buf.
+    # 16-align for clean int32 indexing; tracks the KV buffer count.
     off = _align_up(off, 16)
     token_idx_off = off
     token_idx_buf_bytes = bi * 4
-    token_idx_bufs = _TOKEN_IDX_BUF_COUNT
+    token_idx_bufs = bufs
     off = token_idx_off + token_idx_buf_bytes * token_idx_bufs
 
     # --- static sm_p_full (bf16), 128B-aligned for the S6b ldmatrix.x4 read. ---
@@ -564,11 +550,23 @@ def _run_module_asserts() -> None:
     dsv4 = _assert_model(ModelType.DSV4, ComputeMode.FP8, ScaleFormat.UE8M0_BYTE)
     _assert_model(ModelType.DSV4, ComputeMode.BF16, ScaleFormat.UE8M0_BYTE)
     dsv41 = _assert_model(ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3)
-    dsv41_layout = make_smem_layout(
-        make_unified_traits(ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3)
+    dsv41_traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3
     )
+    dsv41_layout = make_smem_layout(dsv41_traits)
     assert dsv41_layout.kv_fp8_buf_bytes >= 64 * DSV41_INDEXED_SMEM_STRIDE
     assert dsv41 < SM120_SMEM_CARVEOUT_BYTES
+    from dataclasses import replace
+
+    dsv41_cw32_2buf = make_smem_layout(
+        replace(dsv41_traits, bi=32, kv_bufs=2, bulk_tx_bytes=32 * 528)
+    )
+    assert dsv41_cw32_2buf.kv_fp8_buf_bytes >= 32 * DSV41_INDEXED_SMEM_STRIDE
+    assert dsv41_cw32_2buf.total_bytes < 64 * 1024
+    dsv41_cw32_1buf = make_smem_layout(
+        replace(dsv41_traits, bi=32, kv_bufs=1, bulk_tx_bytes=32 * 528)
+    )
+    assert dsv41_cw32_1buf.total_bytes * 2 <= SM120_SMEM_CARVEOUT_BYTES
     glm = _assert_model(ModelType.GLM_NSA, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32)
     _assert_model(ModelType.GLM_NSA, ComputeMode.BF16, ScaleFormat.ARBITRARY_FP32)
     _assert_model(ModelType.GLM_NSA, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3)
