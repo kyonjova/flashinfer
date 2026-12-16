@@ -274,6 +274,8 @@ class PCIeTwoShotSP:
             contract=(
                 int(max_rows),
                 int(row_elems),
+                _twoshot_resident_block_capacity(device_obj),
+                normalized_block_limit,
                 layout,
             ),
         )

@@ -584,6 +584,8 @@ class PCIeDCPA2A:
                     self.output_capacity_elems,
                     self.lse_offset,
                     self.lse_capacity,
+                    _resident_block_capacity(self.device),
+                    _resolved_block_limit_override(block_limit),
                 ),
             )
 
@@ -816,6 +818,8 @@ class PCIeDCPA2A:
                 int(total_heads),
                 int(head_dim),
                 int(query_head_dim),
+                _resident_block_capacity(device_obj),
+                _resolved_block_limit_override(block_limit),
                 layout,
             ),
         )
@@ -2134,11 +2138,6 @@ class PCIeDCPA2APool:
         self._closed = False
         if channel_factory is None:
             assert self.exchange_group is not None
-            _require_collective_contract(
-                owner="PCIe DCP A2A pool overlap contract",
-                exchange_group=self.exchange_group,
-                contract=self.max_concurrent_channels,
-            )
             _require_full_grid_residency(
                 owner="PCIe DCP A2A pool",
                 required_sms=_construction_required_sms(
@@ -2147,6 +2146,18 @@ class PCIeDCPA2APool:
                 ),
                 device=self.device,
                 exchange_group=self.exchange_group,
+            )
+            _require_collective_contract(
+                owner="PCIe DCP A2A pool overlap contract",
+                exchange_group=self.exchange_group,
+                contract=(
+                    self.max_concurrent_channels,
+                    _resident_block_capacity(
+                        self.device,
+                        max_concurrent_channels=self.max_concurrent_channels,
+                    ),
+                    _resolved_block_limit_override(self._block_limit_override),
+                ),
             )
         if channel_factory is None and self.single_channel:
             self.prepare_channels((_SINGLE_CHANNEL_ID,))

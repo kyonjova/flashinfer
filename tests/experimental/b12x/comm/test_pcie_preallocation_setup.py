@@ -270,9 +270,20 @@ def test_pool_overlap_residency_scales_with_declared_concurrency(monkeypatch) ->
         contract for name, contract in events if name == "oneshot_contract"
     )
     assert oneshot_contract[-2] == 3
-    assert ("dcp_contract", 2) in events
+    dcp_capacity = dcp._resident_block_capacity(
+        torch.device("cuda:0"),
+        max_concurrent_channels=2,
+    )
+    assert ("dcp_contract", (2, dcp_capacity, 0)) in events
+    assert ("dcp_contract", (2, dcp_capacity, 16)) in events
     assert ("dcp_sms", 2) in events
     assert ("dcp_sms", 16 * 2) in events
+    assert events.index(("dcp_sms", 2)) < events.index(
+        ("dcp_contract", (2, dcp_capacity, 0))
+    )
+    assert events.index(("dcp_sms", 16 * 2)) < events.index(
+        ("dcp_contract", (2, dcp_capacity, 16))
+    )
 
 
 @pytest.mark.parametrize("module_name", ("oneshot", "dcp"))
@@ -358,12 +369,17 @@ def test_dcp_overlap_contract_mismatch_fails_before_channel_allocation(
     monkeypatch.setattr(
         oneshot,
         "_broadcast_gather_object",
-        lambda contract, group: [contract, 1],
+        lambda contract, group: [contract, (1, contract[1], contract[2])],
     )
     monkeypatch.setattr(
         dcp,
         "_require_full_grid_residency",
-        lambda **kwargs: pytest.fail("residency/allocation must not start"),
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        dcp.PCIeDCPA2APool,
+        "prepare_channels",
+        lambda self, channel_ids: pytest.fail("channel allocation must not start"),
     )
 
     with pytest.raises(RuntimeError, match="contract differs across ranks"):
@@ -375,6 +391,7 @@ def test_dcp_overlap_contract_mismatch_fails_before_channel_allocation(
             total_heads=16,
             head_dim=64,
             exchange_group=object(),
+            single_channel=True,
             max_concurrent_channels=2,
         )
 

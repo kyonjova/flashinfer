@@ -541,6 +541,12 @@ class PCIeWireMxfp8RSAG:
                     self.rs_wire,
                     self.pairwise,
                     self.threads,
+                    _pcie_resident_block_capacity(
+                        device_obj,
+                        max_blocks=_MAX_BLOCKS,
+                        owner="PCIe wire-mxfp8 RSAG",
+                    ),
+                    self._grid_x,
                     self._layout.slab_bytes,
                 ),
             )

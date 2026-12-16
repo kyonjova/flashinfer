@@ -108,9 +108,8 @@ class CollectiveQuery:
 
 def _resident_block_cap(device, setup, *, max_blocks: int = 64) -> int:
     """Return the per-channel resident CTA ceiling for candidate generation."""
-    from .pcie_oneshot import _test_visible_sm_count
+    from .pcie_oneshot import _clamp_resident_block_capacity
 
-    hard_max = int(max_blocks)
     visible_sms: int | None = None
     if device is not None:
         sm_count = getattr(device, "sm_count", None)
@@ -123,17 +122,14 @@ def _resident_block_cap(device, setup, *, max_blocks: int = 64) -> int:
             if visible_sms is None
             else min(visible_sms, int(setup_visible_sms))
         )
-    test_visible_sms = _test_visible_sm_count()
-    if test_visible_sms > 0:
-        visible_sms = (
-            test_visible_sms
-            if visible_sms is None
-            else min(visible_sms, test_visible_sms)
-        )
-    if visible_sms is None:
-        return hard_max
-    channels = max(1, int(setup.get("max_concurrent_channels", 1)))
-    return max(1, min(hard_max, visible_sms // channels))
+    return max(
+        1,
+        _clamp_resident_block_capacity(
+            visible_sms,
+            max_blocks=max_blocks,
+            max_concurrent_channels=int(setup.get("max_concurrent_channels", 1)),
+        ),
+    )
 
 
 def _configs(query, device=None):

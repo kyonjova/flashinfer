@@ -2190,7 +2190,7 @@ def test_pcie_dcp_pool_init_wires_construction_residency_gate(
 ) -> None:
     from b12x.comm.pcie import pcie_dcp_a2a
 
-    required_sms_events: list[int] = []
+    events: list[tuple[str, object]] = []
     monkeypatch.setattr(pcie_dcp_a2a.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(pcie_dcp_a2a.dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(
@@ -2201,12 +2201,12 @@ def test_pcie_dcp_pool_init_wires_construction_residency_gate(
     monkeypatch.setattr(
         pcie_dcp_a2a,
         "_require_collective_contract",
-        lambda **_kwargs: None,
+        lambda **kwargs: events.append(("contract", kwargs["contract"])),
     )
     monkeypatch.setattr(
         pcie_dcp_a2a,
         "_require_full_grid_residency",
-        lambda **kwargs: required_sms_events.append(int(kwargs["required_sms"])),
+        lambda **kwargs: events.append(("residency", int(kwargs["required_sms"]))),
     )
 
     pool_unpinned = pcie_dcp_a2a.PCIeDCPA2APool(
@@ -2234,7 +2234,16 @@ def test_pcie_dcp_pool_init_wires_construction_residency_gate(
     )
     pool_pinned._closed = True
 
-    assert required_sms_events == [2, 32]
+    capacity = pcie_dcp_a2a._resident_block_capacity(
+        torch.device("cuda", 0),
+        max_concurrent_channels=2,
+    )
+    assert events == [
+        ("residency", 2),
+        ("contract", (2, capacity, 0)),
+        ("residency", 32),
+        ("contract", (2, capacity, 16)),
+    ]
 
 
 def test_dcp_query_from_runtime_skips_block_limit_check_for_non_block_limit_surfaces(
@@ -2611,3 +2620,407 @@ def test_collective_tuning_caps_dcp_route_row_and_green_context_partitions(
         ValueError, match="outside the native collective parameter space"
     ):
         _collective_tuning._validate_config(cq_full, cfg_64, dev_188)
+
+
+def test_pcie_collective_contracts_reject_asymmetric_sm_and_override_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PCIe constructors agree on resident CTA capacity and grid overrides before IPC allocation."""
+    from contextlib import nullcontext
+
+    from b12x.comm.pcie import (
+        pcie_dcp_a2a,
+        pcie_oneshot,
+        pcie_twoshot,
+        pcie_twoshot_bf16,
+        pcie_wire_mxfp8,
+    )
+
+    dev = torch.device("cuda", 0)
+    visible_sms = {"value": 36}
+    peer_contract_override: dict[str, object] = {"value": None}
+
+    class _FakeIPC:
+        def cudaSetDevice(self, _dev: int) -> None:
+            pass
+
+    monkeypatch.delenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", raising=False)
+    monkeypatch.delenv("B12X_PCIE_DCP_BLOCK_LIMIT", raising=False)
+    monkeypatch.setattr(
+        pcie_oneshot, "get_visible_sm_count", lambda _d: visible_sms["value"]
+    )
+    monkeypatch.setattr(
+        pcie_oneshot,
+        "_broadcast_gather_object",
+        lambda local, _group: (
+            [local, local]
+            if local == () or peer_contract_override["value"] is None
+            else [local, peer_contract_override["value"]]
+        ),
+    )
+
+    for mod in (pcie_dcp_a2a, pcie_twoshot, pcie_twoshot_bf16, pcie_wire_mxfp8):
+        monkeypatch.setattr(mod.dist, "get_rank", lambda group=None: 0)
+        monkeypatch.setattr(mod.dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(
+            mod,
+            "_run_collective_preallocation_setup",
+            lambda **kwargs: kwargs["setup"](),
+        )
+        monkeypatch.setattr(mod, "_cuda_device_index", lambda _d: 0)
+        monkeypatch.setattr(mod, "CudaRTLibrary", _FakeIPC)
+
+    monkeypatch.setattr(pcie_wire_mxfp8, "_device_guard", lambda _d: nullcontext())
+    monkeypatch.setattr(
+        pcie_oneshot.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        classmethod(
+            lambda cls, *args, **kwargs: pytest.fail(
+                "IPC slab allocation must not start after contract mismatch"
+            )
+        ),
+    )
+
+    def _capture_contract(fn) -> tuple:
+        captured: list[object] = []
+
+        def _record(local, _group):
+            if local != ():
+                captured.append(local)
+            return [local, local]
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(pcie_oneshot, "_broadcast_gather_object", _record)
+            ctx.setattr(
+                pcie_oneshot.PCIeOneshotAllReduce,
+                "_allocate_shared_buffer",
+                classmethod(
+                    lambda cls, *args, **kwargs: (_ for _ in ()).throw(
+                        StopIteration("stop before allocation")
+                    )
+                ),
+            )
+            try:
+                fn()
+            except StopIteration:
+                pass
+        assert len(captured) == 1
+        return captured[0]
+
+    # 1. PCIeDCPA2A.from_exchange_group: 36-SM rank vs 188-SM rank diverges, while 110 vs 188 agrees.
+    visible_sms["value"] = 36
+    dcp_36 = _capture_contract(
+        lambda: pcie_dcp_a2a.PCIeDCPA2A.from_exchange_group(
+            exchange_group=object(),
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+        )
+    )
+    visible_sms["value"] = 110
+    dcp_110 = _capture_contract(
+        lambda: pcie_dcp_a2a.PCIeDCPA2A.from_exchange_group(
+            exchange_group=object(),
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+        )
+    )
+    visible_sms["value"] = 188
+    dcp_188 = _capture_contract(
+        lambda: pcie_dcp_a2a.PCIeDCPA2A.from_exchange_group(
+            exchange_group=object(),
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+        )
+    )
+    dcp_188_pinned = _capture_contract(
+        lambda: pcie_dcp_a2a.PCIeDCPA2A.from_exchange_group(
+            exchange_group=object(),
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+            block_limit=16,
+        )
+    )
+    assert dcp_110 == dcp_188
+    assert dcp_36 != dcp_188
+    assert dcp_188 != dcp_188_pinned
+
+    visible_sms["value"] = 36
+    peer_contract_override["value"] = dcp_188
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_dcp_a2a.PCIeDCPA2A.from_exchange_group(
+            exchange_group=object(),
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+        )
+
+    visible_sms["value"] = 188
+    peer_contract_override["value"] = dcp_188_pinned
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_dcp_a2a.PCIeDCPA2A.from_exchange_group(
+            exchange_group=object(),
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+        )
+
+    # 2. PCIeDCPA2A direct constructor rejects mismatched resident capacity and block_limit.
+    visible_sms["value"] = 36
+    direct_kwargs = dict(
+        rank=0,
+        world_size=2,
+        device=dev,
+        signal_ptrs=(100, 200),
+        staging0_ptrs=(300, 400),
+        staging1_ptrs=(500, 600),
+        max_batch_size=8,
+        total_heads=16,
+        head_dim=64,
+        output_capacity_elems=8 * 16 * 64,
+        lse_offset=8 * 16 * 64 * 2,
+        lse_capacity=8 * 16,
+        exchange_group=object(),
+    )
+    peer_contract_override["value"] = (
+        2,
+        8,
+        16,
+        64,
+        64,
+        8 * 16 * 64,
+        8 * 16 * 64 * 2,
+        8 * 16,
+        64,
+        0,
+    )
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_dcp_a2a.PCIeDCPA2A(**direct_kwargs)
+
+    visible_sms["value"] = 188
+    peer_contract_override["value"] = (
+        2,
+        8,
+        16,
+        64,
+        64,
+        8 * 16 * 64,
+        8 * 16 * 64 * 2,
+        8 * 16,
+        64,
+        16,
+    )
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_dcp_a2a.PCIeDCPA2A(**direct_kwargs)
+
+    # 3. PCIeDCPA2APool: rejects asymmetric 110 vs 188 SMs for 2 concurrent channels
+    # (55 vs 64 per channel), rejects mismatched block_limit, and fails via coordinated
+    # residency exchange when visible_sms < max_concurrent_channels.
+    visible_sms["value"] = 110
+    peer_contract_override["value"] = (2, 64, 0)
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_dcp_a2a.PCIeDCPA2APool(
+            rank=0,
+            world_size=2,
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+            exchange_group=object(),
+            max_concurrent_channels=2,
+        )
+
+    visible_sms["value"] = 188
+    peer_contract_override["value"] = (2, 64, 16)
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_dcp_a2a.PCIeDCPA2APool(
+            rank=0,
+            world_size=2,
+            device=dev,
+            max_batch_size=8,
+            total_heads=16,
+            head_dim=64,
+            exchange_group=object(),
+            max_concurrent_channels=2,
+        )
+
+    visible_sms["value"] = 1
+    peer_contract_override["value"] = None
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            pcie_dcp_a2a,
+            "_require_collective_contract",
+            lambda **kwargs: pytest.fail(
+                "pool residency exchange must fail before contract evaluation"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="requires at least 2 visible SMs"):
+            pcie_dcp_a2a.PCIeDCPA2APool(
+                rank=0,
+                world_size=2,
+                device=dev,
+                max_batch_size=8,
+                total_heads=16,
+                head_dim=64,
+                exchange_group=object(),
+                max_concurrent_channels=2,
+            )
+
+    # 4. PCIeTwoShotSP and PCIeTwoShotBF16 reject asymmetric <64-SM ranks and mismatched block_limit.
+    for cls, extra_kwargs in (
+        (pcie_twoshot.PCIeTwoShotSP, {}),
+        (pcie_twoshot_bf16.PCIeTwoShotBF16, {}),
+    ):
+        visible_sms["value"] = 36
+        c_36 = _capture_contract(
+            lambda cls=cls, extra_kwargs=extra_kwargs: cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=16,
+                row_elems=128,
+                **extra_kwargs,
+            )
+        )
+        visible_sms["value"] = 110
+        c_110 = _capture_contract(
+            lambda cls=cls, extra_kwargs=extra_kwargs: cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=16,
+                row_elems=128,
+                **extra_kwargs,
+            )
+        )
+        visible_sms["value"] = 188
+        c_188 = _capture_contract(
+            lambda cls=cls, extra_kwargs=extra_kwargs: cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=16,
+                row_elems=128,
+                **extra_kwargs,
+            )
+        )
+        c_188_pinned = _capture_contract(
+            lambda cls=cls, extra_kwargs=extra_kwargs: cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=16,
+                row_elems=128,
+                block_limit=16,
+                **extra_kwargs,
+            )
+        )
+        assert c_110 == c_188
+        assert c_36 != c_188
+        assert c_188 != c_188_pinned
+
+        visible_sms["value"] = 36
+        peer_contract_override["value"] = c_188
+        with pytest.raises(RuntimeError, match="contract differs across ranks"):
+            cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=16,
+                row_elems=128,
+                **extra_kwargs,
+            )
+
+        visible_sms["value"] = 188
+        peer_contract_override["value"] = c_188_pinned
+        with pytest.raises(RuntimeError, match="contract differs across ranks"):
+            cls.from_exchange_group(
+                exchange_group=object(),
+                device=dev,
+                max_rows=16,
+                row_elems=128,
+                **extra_kwargs,
+            )
+
+    # 5. PCIeWireMxfp8RSAG rejects asymmetric <64-SM ranks and mismatched grid_x overrides.
+    visible_sms["value"] = 36
+    wire_36 = _capture_contract(
+        lambda: pcie_wire_mxfp8.PCIeWireMxfp8RSAG(
+            rank=0,
+            world_size=2,
+            max_rows=128,
+            row_elems=128,
+            rs_wire="bf16",
+            exchange_group=object(),
+            device=dev,
+        )
+    )
+    visible_sms["value"] = 110
+    wire_110 = _capture_contract(
+        lambda: pcie_wire_mxfp8.PCIeWireMxfp8RSAG(
+            rank=0,
+            world_size=2,
+            max_rows=128,
+            row_elems=128,
+            rs_wire="bf16",
+            exchange_group=object(),
+            device=dev,
+        )
+    )
+    visible_sms["value"] = 188
+    wire_188 = _capture_contract(
+        lambda: pcie_wire_mxfp8.PCIeWireMxfp8RSAG(
+            rank=0,
+            world_size=2,
+            max_rows=128,
+            row_elems=128,
+            rs_wire="bf16",
+            exchange_group=object(),
+            device=dev,
+        )
+    )
+    wire_188_pinned = _capture_contract(
+        lambda: pcie_wire_mxfp8.PCIeWireMxfp8RSAG(
+            rank=0,
+            world_size=2,
+            max_rows=128,
+            row_elems=128,
+            rs_wire="bf16",
+            exchange_group=object(),
+            device=dev,
+            grid_x=16,
+        )
+    )
+    assert wire_110 == wire_188
+    assert wire_36 != wire_188
+    assert wire_188 != wire_188_pinned
+
+    visible_sms["value"] = 36
+    peer_contract_override["value"] = wire_188
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_wire_mxfp8.PCIeWireMxfp8RSAG(
+            rank=0,
+            world_size=2,
+            max_rows=128,
+            row_elems=128,
+            rs_wire="bf16",
+            exchange_group=object(),
+            device=dev,
+        )
+
+    visible_sms["value"] = 188
+    peer_contract_override["value"] = wire_188_pinned
+    with pytest.raises(RuntimeError, match="contract differs across ranks"):
+        pcie_wire_mxfp8.PCIeWireMxfp8RSAG(
+            rank=0,
+            world_size=2,
+            max_rows=128,
+            row_elems=128,
+            rs_wire="bf16",
+            exchange_group=object(),
+            device=dev,
+        )

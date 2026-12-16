@@ -858,13 +858,38 @@ def _test_visible_sm_count() -> int:
     return int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
 
 
+def _bound_visible_sm_count(visible_sms: Optional[int]) -> Optional[int]:
+    """Bound ``visible_sms`` by ``B12X_PCIE_TEST_VISIBLE_SM_COUNT`` without CUDA."""
+    effective = None if visible_sms is None else int(visible_sms)
+    test_visible_sms = _test_visible_sm_count()
+    if test_visible_sms > 0:
+        effective = (
+            test_visible_sms if effective is None else min(effective, test_visible_sms)
+        )
+    return effective
+
+
+def _clamp_resident_block_capacity(
+    visible_sms: Optional[int],
+    *,
+    max_blocks: int,
+    max_concurrent_channels: int = 1,
+) -> int:
+    """Return per-channel resident CTA capacity ``min(max_blocks, sms // channels)``."""
+    hard_max = int(max_blocks)
+    effective_sms = _bound_visible_sm_count(visible_sms)
+    if effective_sms is None:
+        return hard_max
+    channels = max(1, int(max_concurrent_channels))
+    return min(hard_max, effective_sms // channels)
+
+
 def _visible_sm_count(device: torch.device) -> int:
     """Return visible SM count for ``device``, bounded by any test override."""
     visible_sms = int(get_visible_sm_count(device))
-    test_visible_sms = _test_visible_sm_count()
-    if test_visible_sms > 0:
-        visible_sms = min(visible_sms, test_visible_sms)
-    return visible_sms
+    effective = _bound_visible_sm_count(visible_sms)
+    assert effective is not None
+    return effective
 
 
 def _partitioned_visible_sm_count(device: torch.device) -> Optional[int]:
@@ -911,14 +936,18 @@ def _resident_block_capacity(
             return hard_max
         raise
     channels = max(1, int(max_concurrent_channels))
-    per_channel = visible_sms // channels
-    if per_channel <= 0:
+    capacity = _clamp_resident_block_capacity(
+        visible_sms,
+        max_blocks=hard_max,
+        max_concurrent_channels=channels,
+    )
+    if capacity <= 0:
         raise RuntimeError(
             f"{owner} requires at least {channels} visible SMs for "
             f"{channels} concurrent channel(s); this device/MIG slice exposes "
             f"{visible_sms}"
         )
-    return min(hard_max, per_channel)
+    return capacity
 
 
 def _require_full_grid_residency(

@@ -51,6 +51,7 @@ from .pcie_twoshot import (
     _MAX_BLOCKS,
     _SIGNAL_BYTES,
     _twoshot_construction_required_sms,
+    _twoshot_resident_block_capacity,
 )
 
 _PACK_ELEMS = 8
@@ -284,7 +285,13 @@ class PCIeTwoShotBF16:
         _require_collective_contract(
             owner="PCIe twoshot-bf16 channel layout",
             exchange_group=exchange_group,
-            contract=(int(max_rows), int(row_elems), layout),
+            contract=(
+                int(max_rows),
+                int(row_elems),
+                _twoshot_resident_block_capacity(device_obj, owner="PCIe twoshot-bf16"),
+                normalized_block_limit,
+                layout,
+            ),
         )
         if lazy:
             return cls._from_prepared_factory(
