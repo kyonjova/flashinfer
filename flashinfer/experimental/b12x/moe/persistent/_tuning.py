@@ -18,6 +18,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    normalize_w4a8_weight_pack,
+)
 from b12x.preparation import (
     DeviceIdentity,
     FrozenMapping,
@@ -119,6 +123,7 @@ class PersistentQuery:
     two_shot_w0_min: int = _DEFAULT_TWO_SHOT_W0_MIN
     two_shot_w1_min: int = _DEFAULT_TWO_SHOT_W1_MIN
     inbox_max_rows: int | None = None
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,6 +169,11 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
     fuse_post_mhc = _check_bool("fuse_post_mhc", query.fuse_post_mhc)
     fp16_route_output = _check_bool("fp16_route_output", query.fp16_route_output)
     has_shared_out = _check_bool("has_shared_out", query.has_shared_out)
+    if not isinstance(query.weight_pack, str):
+        raise TypeError(
+            f"weight_pack must be a str, got {type(query.weight_pack).__name__}"
+        )
+    weight_pack = normalize_w4a8_weight_pack(query.weight_pack)
 
     if hidden != _LAYER_HIDDEN:
         raise ValueError(f"hidden must be {_LAYER_HIDDEN}, got {hidden}")
@@ -258,6 +268,10 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
             raise ValueError("trellismx_pre_ffn does not accept csf_inline=True")
         if fuse_post_mhc:
             raise ValueError("trellismx_pre_ffn does not accept fuse_post_mhc=True")
+        if weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                f"trellismx_pre_ffn does not accept weight_pack={weight_pack!r}"
+            )
         fp16_route_output = False
         has_shared_out = True
         two_shot_w1_min = _DEFAULT_TWO_SHOT_W1_MIN
@@ -287,6 +301,10 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
             )
         if csf_inline:
             raise ValueError("trellismx_post_ffn does not accept csf_inline=True")
+        if weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                f"trellismx_post_ffn does not accept weight_pack={weight_pack!r}"
+            )
         score_func = "sqrtsoftplus"
         p8_input_mode = "1plane"
         two_shot_w0_min = _DEFAULT_TWO_SHOT_W0_MIN
@@ -312,6 +330,7 @@ def normalize_query(query: PersistentQuery) -> PersistentQuery:
         two_shot_w0_min=two_shot_w0_min,
         two_shot_w1_min=two_shot_w1_min,
         inbox_max_rows=inbox_max_rows,
+        weight_pack=weight_pack,
     )
 
 
@@ -365,7 +384,12 @@ def default_config(
 
 def _encode_query(query: PersistentQuery) -> dict[str, object]:
     normalized = normalize_query(query)
-    return {name: getattr(normalized, name) for name in normalized.__dataclass_fields__}
+    encoded = {
+        name: getattr(normalized, name) for name in normalized.__dataclass_fields__
+    }
+    if normalized.weight_pack == W4A8_DEFAULT_WEIGHT_PACK:
+        encoded.pop("weight_pack", None)
+    return encoded
 
 
 def _tuning_parameters(

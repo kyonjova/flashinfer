@@ -784,3 +784,75 @@ def e2m1x8_to_qmma_e2m1x8(
     lo = llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)
     hi = llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)
     return Uint32(lo), Uint32(hi)
+
+
+@dsl_user_op
+def e2m1x8_to_qmma_e2m1x8_presplit(
+    packed_u32: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Spread eight pre-split FP4 nibbles into QMMA E2M1 byte containers (0 PRMT).
+
+    Expects ``packed_u32`` prepacked with intra-word nibble order
+    ``[n0, n4, n1, n5, n2, n6, n3, n7]`` so each byte ``k`` holds
+    ``(n_{k+4} << 4) | n_k``.  Then ``shl 2`` places ``[n0, n1, n2, n3]`` into
+    bits 5:2 of each byte and ``shr 2`` places ``[n4, n5, n6, n7]`` into bits
+    5:2 of each byte — eliminating both ``PRMT`` instructions completely
+    (4 instructions vs 6; bit-exact to :func:`e2m1x8_to_qmma_e2m1x8` on unsplit
+    words).
+    """
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(packed_u32).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            shl.b32 $0, $2, 2;
+            shr.u32 $1, $2, 2;
+            and.b32 $0, $0, 0x3C3C3C3C;
+            and.b32 $1, $1, 0x3C3C3C3C;
+        }
+        """,
+        "=&r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
+
+
+@dsl_user_op
+def e2m1x8_unsplit_nibbles(presplit_u32: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Invert intra-word nibble split ``[n0,n4,n1,n5,n2,n6,n3,n7] -> [n0..n7]``.
+
+    Used by scalar/half2 decode consumers (e.g. ``tiny_decode``) so they remain
+    0-ULP bit-exact on ``canonical_presplit`` W4A8 weights.
+    """
+    res = llvm.inline_asm(
+        T.i32(),
+        [Uint32(presplit_u32).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 lo, hi, los, his;
+            and.b32 lo, $1, 0x0F0F0F0F;
+            shr.u32 hi, $1, 4;
+            and.b32 hi, hi, 0x0F0F0F0F;
+            shr.u32 los, lo, 4;
+            or.b32 lo, lo, los;
+            and.b32 lo, lo, 0x00FF00FF;
+            shr.u32 his, hi, 4;
+            or.b32 hi, hi, his;
+            and.b32 hi, hi, 0x00FF00FF;
+            prmt.b32 $0, lo, hi, 0x6420;
+        }
+        """,
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(res)

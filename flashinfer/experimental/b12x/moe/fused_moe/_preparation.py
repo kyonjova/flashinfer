@@ -44,6 +44,10 @@ from ._tuning import (
     MoeNvfp4PrefillDirectPoolQuery,
     TUNING,
 )
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    normalize_w4a8_weight_pack,
+)
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 from .planning import _packed_recipe
 from .weights import PreparedExperts
@@ -358,7 +362,10 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
     w4a16_layout = (
         plan.required_weight_layout("w4a16") if "w4a16" in plan.quant_modes else None
     )
-    return {
+    w4a8_weight_pack = normalize_w4a8_weight_pack(
+        getattr(experts, "w4a8_weight_pack", None)
+    )
+    payload: dict[str, object] = {
         "quant_modes": tuple(sorted(plan.quant_modes)),
         "csf_inline_scales": plan.csf_inline_scales,
         "source_format": plan.source_format,
@@ -384,6 +391,9 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         else tuple(sorted(plan.trellis_pair_kinds)),
         "intermediate_hadamard_blocks": plan.intermediate_hadamard_blocks,
     }
+    if w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+        payload["w4a8_weight_pack"] = w4a8_weight_pack
+    return payload
 
 
 def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
@@ -1385,7 +1395,12 @@ def _nvfp4_decode_tc_launches(plan, caps):
     )
 
 
-def _compact_launches(plan, caps):
+def _compact_launches(
+    plan,
+    caps,
+    *,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+):
     if not (
         plan.implementation == "micro"
         and plan.quant_mode == "w4a8_mx"
@@ -1435,6 +1450,7 @@ def _compact_launches(plan, caps):
             plan.decode_config.micro_fc1_max_copy_groups,
             plan.decode_config.compact_fuse_input_quantization,
             plan.decode_config.micro_fc1_pipeline_stages,
+            weight_pack=w4a8_weight_pack,
         )
         for dtype in (torch.int32, torch.int64)
     }
@@ -1498,6 +1514,7 @@ def _program_carriers(
     nvfp4_decode_tc_launches=None,
     input_scale_count: int,
     intermediate_scale_count: int,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
 ):
     """Return every real launch carrier required by the selected native branch."""
     from . import _impl
@@ -1552,6 +1569,7 @@ def _program_carriers(
                         device=plan.device,
                         topk_ids_dtype=dtype,
                         swiglu_limit=plan.swiglu_limit,
+                        weight_pack=w4a8_weight_pack,
                     )
                 )
         else:
@@ -1626,6 +1644,12 @@ def _program_carriers(
             w4a8_dynamic_options["split_phase_pdl"] = True
         if dynamic.get("packed_m32", False):
             w4a8_dynamic_options["packed_m32"] = True
+        if (
+            w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
+            and dynamic["w4a8_repacked"]
+            and not (caps.weight_plan.trellis_bits or 0)
+        ):
+            w4a8_dynamic_options["w4a8_weight_pack"] = w4a8_weight_pack
         for dtype in (torch.int32, torch.int64):
             launch, _ = _impl._get_dynamic_kernel(
                 plan.weight_E,
@@ -1898,6 +1922,9 @@ def compile_fused_moe_split_phases(
     query = _decode_query(query_payload)
     config = MoeDecodeConfig.from_config(FrozenMapping(config_payload))
     weight_args = dict(weight_payload)
+    w4a8_weight_pack = normalize_w4a8_weight_pack(
+        weight_args.pop("w4a8_weight_pack", None)
+    )
     weight_args["params_dtype"] = getattr(
         torch, str(weight_args["params_dtype"]).removeprefix("torch.")
     )
@@ -1929,6 +1956,12 @@ def compile_fused_moe_split_phases(
         w4a8_dynamic_options["split_phase_pdl"] = True
     if dynamic.get("packed_m32", False):
         w4a8_dynamic_options["packed_m32"] = True
+    if (
+        w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
+        and dynamic["w4a8_repacked"]
+        and not (caps.weight_plan.trellis_bits or 0)
+    ):
+        w4a8_dynamic_options["w4a8_weight_pack"] = w4a8_weight_pack
     launches = []
     with torch.cuda.device(ordinal):
         for split_phase in (1, 2):
@@ -2109,6 +2142,9 @@ def compile_fused_moe(
     query = _decode_query(query_payload)
     config = MoeDecodeConfig.from_config(FrozenMapping(config_payload))
     weight_args = dict(weight_payload)
+    w4a8_weight_pack = normalize_w4a8_weight_pack(
+        weight_args.pop("w4a8_weight_pack", None)
+    )
     weight_args["params_dtype"] = getattr(
         torch, str(weight_args["params_dtype"]).removeprefix("torch.")
     )
@@ -2131,7 +2167,11 @@ def compile_fused_moe(
             and not scratch.full_rotation
             else None
         )
-        compact = _compact_launches(scratch.launch_plan, caps)
+        compact = _compact_launches(
+            scratch.launch_plan,
+            caps,
+            w4a8_weight_pack=w4a8_weight_pack,
+        )
         nvfp4_tc = _nvfp4_decode_tc_launches(scratch.launch_plan, caps)
         launchers = _program_carriers(
             scratch,
@@ -2141,6 +2181,7 @@ def compile_fused_moe(
             nvfp4_decode_tc_launches=nvfp4_tc,
             input_scale_count=int(scale_counts[0]),
             intermediate_scale_count=int(scale_counts[1]),
+            w4a8_weight_pack=w4a8_weight_pack,
         )
     return attach_programs(
         _FusedMoePrograms(
@@ -3118,6 +3159,11 @@ def plan(
                 ),
                 "controls": controls,
                 **({"nvfp4_csf_programs": lsc_payload} if lsc_payload else {}),
+                **(
+                    {"w4a8_weight_pack": weight_payload["w4a8_weight_pack"]}
+                    if "w4a8_weight_pack" in weight_payload
+                    else {}
+                ),
             }
         )
 

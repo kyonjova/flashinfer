@@ -432,6 +432,10 @@ class PreparedExperts:
         return self._impl.representation
 
     @property
+    def w4a8_weight_pack(self) -> str | None:
+        return self._impl.w4a8_weight_pack
+
+    @property
     def nvfp4_csf(self):
         return self._impl.nvfp4_csf
 

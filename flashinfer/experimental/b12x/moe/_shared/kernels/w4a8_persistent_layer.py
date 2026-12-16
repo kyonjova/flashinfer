@@ -66,6 +66,11 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+    normalize_w4a8_weight_pack,
+)
 
 from .persistent_layer._attn_tail import (
     run_gate_tile_full_tail,
@@ -197,6 +202,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
         two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
         inbox_max_rows: int | None = None,
+        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         if mode not in LAYER_SUPPORTED_MODES:
             raise ValueError(f"mode must be in {LAYER_SUPPORTED_MODES}, got {mode!r}")
@@ -365,6 +371,10 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self.use_pdl = bool(use_pdl)
         self.score_func = score_func
         self.csf_inline = bool(csf_inline)
+        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
+        self.canonical_presplit = (
+            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        )
 
         # SMEM union: 20 KiB for full_tail (4 KiB per-stage o_attn + 2x8 KiB double-buffered wo_a,
         # 16 KiB wo_b, 12 KiB J_OWNA fn, Push-v2 self-slot), or 4/8 KiB for ffn_only.
@@ -1275,6 +1285,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                         ws_off_phase0_ready=self._ws_off_phase0_ready,
                         ws_off_router_logits=self._ws_off_router_logits,
                         ws_off_router_arrive=self._ws_off_router_arrive,
+                        emit_y_fp8_b12x=(not self.canonical_presplit),
                     )
                     if cutlass.const_expr(not disjoint_r8_r16):
                         cute.arch.sync_threads()
@@ -1392,6 +1403,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                             ws_off_y_sf_u32=self._ws_off_y_sf_u32,
                             ws_off_phase0_arrive=self._ws_off_phase0_arrive,
                             ws_off_phase0_ready=self._ws_off_phase0_ready,
+                            emit_y_fp8_b12x=(not self.canonical_presplit),
                         )
                         xn_idx = xn_idx + xn_stride
 
@@ -1463,6 +1475,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                                 ws_off_phase0_ready=self._ws_off_phase0_ready,
                                 ws_off_router_logits=self._ws_off_router_logits,
                                 ws_off_router_arrive=self._ws_off_router_arrive,
+                                emit_y_fp8_b12x=(not self.canonical_presplit),
                             )
                         elif bid < total_gate + m_live_g:
                             run_route_token_full_tail(
@@ -1538,6 +1551,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                                 ws_off_phase0_ready=self._ws_off_phase0_ready,
                                 ws_off_router_logits=self._ws_off_router_logits,
                                 ws_off_router_arrive=self._ws_off_router_arrive,
+                                emit_y_fp8_b12x=(not self.canonical_presplit),
                             )
                             g_idx = g_idx + Int32(self.grid_ctas)
                             if g_idx < total_gate:
@@ -1704,8 +1718,10 @@ def _compile_w4a8_persistent_layer_cached(
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
+    resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     kernel = W4A8PersistentLayerMegakernel(
         mode=mode,
         num_experts=num_experts,
@@ -1724,6 +1740,7 @@ def _compile_w4a8_persistent_layer_cached(
         two_shot_w0_min=two_shot_w0_min,
         two_shot_w1_min=two_shot_w1_min,
         inbox_max_rows=resolved_inbox_rows,
+        weight_pack=resolved_pack,
     )
     key = (
         str(mode),
@@ -1744,6 +1761,7 @@ def _compile_w4a8_persistent_layer_cached(
         int(two_shot_w0_min),
         int(two_shot_w1_min),
         int(resolved_inbox_rows),
+        str(resolved_pack),
     )
 
     def dummy(align: int = 16):
@@ -1781,7 +1799,7 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 36, key
+                "moe.w4a8.persistent_layer", 37, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch
@@ -1810,6 +1828,7 @@ def _compile_w4a8_persistent_layer_cached(
             "two_shot_w0_min": int(two_shot_w0_min),
             "two_shot_w1_min": int(two_shot_w1_min),
             "inbox_max_rows": int(resolved_inbox_rows),
+            "weight_pack": str(resolved_pack),
         },
     )
 
@@ -1833,6 +1852,7 @@ def compile_w4a8_persistent_layer(
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     device: torch.device | int | None = None,
 ):
     """Precompile and cache a specialized W4A8 persistent layer megakernel."""
@@ -1841,6 +1861,7 @@ def compile_w4a8_persistent_layer(
         sm_count = get_active_sm_count(torch.device(f"cuda:{device_index}"))
     oa_dim = default_oa_for_intermediate(intermediate) if oa is None else int(oa)
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
+    resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     return _compile_w4a8_persistent_layer_cached(
         device_index,
         str(mode),
@@ -1860,6 +1881,7 @@ def compile_w4a8_persistent_layer(
         int(two_shot_w0_min),
         int(two_shot_w1_min),
         resolved_inbox_rows,
+        resolved_pack,
     )
 
 
@@ -1948,6 +1970,7 @@ def launch_w4a8_persistent_layer(
     pm_next_a_smma: torch.Tensor | None = None,
     pm_norm_eps: float | None = None,
     pm_min_amax: float = 0.0,
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     compiled: Any | None = None,
 ) -> torch.Tensor:
     """Launch the unified SM120 persistent layer megakernel (full_tail or ffn_only)."""
@@ -2168,6 +2191,7 @@ def launch_w4a8_persistent_layer(
     sh_dn_k_stride = validate_sh_dn_k_stride(intermediate, sh_dn_vals)
     eff_pm_norm_eps = norm_eps if pm_norm_eps is None else float(pm_norm_eps)
 
+    resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     if compiled is None:
         compiled = compile_w4a8_persistent_layer(
             mode=mode,
@@ -2186,6 +2210,7 @@ def launch_w4a8_persistent_layer(
             two_shot_w0_min=two_shot_w0_min,
             two_shot_w1_min=two_shot_w1_min,
             inbox_max_rows=inbox_max_rows,
+            weight_pack=resolved_pack,
             device=combined_out.device,
         )
     else:
@@ -2205,6 +2230,7 @@ def launch_w4a8_persistent_layer(
             "use_pdl": bool(use_pdl),
             "two_shot_w0_min": int(two_shot_w0_min),
             "two_shot_w1_min": int(two_shot_w1_min),
+            "weight_pack": str(resolved_pack),
         }
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)

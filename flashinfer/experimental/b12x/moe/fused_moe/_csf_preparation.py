@@ -17,6 +17,7 @@ from b12x.moe._shared.kernels.activations import (
     moe_activation_w1_rows,
     normalize_w13_layout_for_activation,
 )
+from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 from .weights import CsfBlockPlanes, Mxfp4CsfWeights, Nvfp4CsfWeights, PackedWeights
 
 
@@ -39,7 +40,13 @@ def _swap_w13_fp4_halves_inplace(w1_fp4: torch.Tensor, *, n: int) -> None:
         sl[:, n:] = tmp
 
 
-def prepare_csf_block_weights(plan, weights, *, allocate=None):
+def prepare_csf_block_weights(
+    plan,
+    weights,
+    *,
+    allocate=None,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+):
     """Apply native preparation once and retain only compressed resident scales."""
     from .planning import ActivationMode, _prepare_weights
 
@@ -173,7 +180,11 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         table = torch.arange(256, device=device).clamp_max_(clamp).to(torch.uint8)
         tables = (table, table)
     prepared = _prepare_weights(
-        plan=plan, weights=native_weights, allocate=allocate, scale_allocate=torch.empty
+        plan=plan,
+        weights=native_weights,
+        w4a8_weight_pack=w4a8_weight_pack,
+        allocate=allocate,
+        scale_allocate=torch.empty,
     )
     rep = prepared._impl.representation
     native = None if rep is None else rep.value
@@ -281,7 +292,14 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
     )
 
 
-def prepare_online_csf_weights(plan, weights, scale_scratch, *, allocate=None):
+def prepare_online_csf_weights(
+    plan,
+    weights,
+    scale_scratch,
+    *,
+    allocate=None,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+):
     """Compress native expert block scales losslessly, then prepare them as CSF.
 
     The GPU encoder writes the slab checkpoint encoding, so the experts follow
@@ -349,5 +367,10 @@ def prepare_online_csf_weights(plan, weights, scale_scratch, *, allocate=None):
         compressed = Mxfp4CsfWeights(
             weights.w13, weights.w2, sources[0], sources[1], *scale_scratch
         )
-    prepared = prepare_csf_block_weights(inner, compressed, allocate=allocate)
+    prepared = prepare_csf_block_weights(
+        inner,
+        compressed,
+        allocate=allocate,
+        w4a8_weight_pack=w4a8_weight_pack,
+    )
     return replace(prepared, plan=replace(prepared.plan, scale_compression="csf"))

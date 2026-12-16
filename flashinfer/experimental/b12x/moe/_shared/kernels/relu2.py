@@ -6,6 +6,7 @@ from typing import Tuple
 
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 
 
 class MoEMicroKernelRelu2(MoEMicroKernelBackend):
@@ -81,6 +82,7 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
         direct_routing: bool = False,
         external_route_plan: bool = False,
         work_source: str = "materialized_queue",
@@ -115,6 +117,7 @@ class MoEDynamicKernelRelu2(MoEDynamicKernelBackend):
             w4a8_repacked=w4a8_repacked,
             w4a8_n64_repacked=w4a8_n64_repacked,
             w4a8_n64_tail=w4a8_n64_tail,
+            w4a8_weight_pack=w4a8_weight_pack,
             direct_routing=direct_routing,
             external_route_plan=external_route_plan,
             work_source=work_source,

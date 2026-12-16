@@ -53,9 +53,19 @@ from b12x._lib.intrinsics.dot import fp4_dot4_sum_f32acc
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u32,
+    ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
 )
+from b12x._lib.intrinsics.mma import e2m1x8_unsplit_nibbles
 from b12x._lib.intrinsics.reduction import warp_reduce
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+    get_compiled_w4a8_weight_pack,
+    normalize_w4a8_weight_pack,
+    require_compiled_w4a8_weight_pack,
+    require_matching_w4a8_weight_pack,
+)
 
 _BLOCK_THREADS = 256
 _FC1_KT_PER_TASK = 4
@@ -72,6 +82,7 @@ class MoETinyDecodeKernelBackend:
         w13_layout: str = "w31",
         compile_time_phase: int = 1,
         swiglu_limit: float | None = None,
+        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         if activation != "silu":
             raise ValueError(f"tiny_decode supports silu only, got {activation!r}")
@@ -86,6 +97,10 @@ class MoETinyDecodeKernelBackend:
                 raise ValueError(
                     f"swiglu_limit must be positive and finite, got {swiglu_limit}"
                 )
+        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
+        self.canonical_presplit = (
+            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        )
         self.compile_time_phase = int(compile_time_phase)
         self.activation = activation
         self.w13_layout = w13_layout
@@ -168,6 +183,7 @@ class MoETinyDecodeKernelBackend:
             self._cfg_key,
             self.grid_x,
             self.swiglu_limit,
+            self.weight_pack,
         )
 
     @cute.jit
@@ -222,7 +238,12 @@ class MoETinyDecodeKernelBackend:
             for k32 in cutlass.range_constexpr(4):
                 words = ld_global_nc_v4_u32(tile_word + Int64(k32 * 4096) + word_off)
                 x0, x1, x2, x3 = xq[k32]
-                accv += sk[k32] * fp4_dot4_sum_f32acc(words[v], x0, x1, x2, x3)
+                w_word = (
+                    e2m1x8_unsplit_nibbles(words[v])
+                    if cutlass.const_expr(self.canonical_presplit)
+                    else words[v]
+                )
+                accv += sk[k32] * fp4_dot4_sum_f32acc(w_word, x0, x1, x2, x3)
             acc[v] += accv
         return acc[0], acc[1], acc[2], acc[3]
 
@@ -286,18 +307,33 @@ class MoETinyDecodeKernelBackend:
                 srow = srow_base + Int64(col_tile) * Int64(1024)
                 xs = []
                 for k32 in cutlass.range_constexpr(4):
-                    ax = xt_base + (
-                        Int64(kt * Int32(128) + cgrp * Int32(8)) + Int64(k32 * 32)
-                    ) * Int64(2)
-                    bq = ld_global_nc_v4_u32(ax)
-                    xs.append(
-                        (
-                            cvt_bf16x2_to_f16x2(bq[0]),
-                            cvt_bf16x2_to_f16x2(bq[1]),
-                            cvt_bf16x2_to_f16x2(bq[2]),
-                            cvt_bf16x2_to_f16x2(bq[3]),
+                    if cutlass.const_expr(self.canonical_presplit):
+                        ax_lo = xt_base + (
+                            Int64(kt * Int32(128) + cgrp * Int32(4)) + Int64(k32 * 32)
+                        ) * Int64(2)
+                        b0, b1 = ld_global_nc_v2_u32(ax_lo)
+                        b2, b3 = ld_global_nc_v2_u32(ax_lo + Int64(32))
+                        xs.append(
+                            (
+                                cvt_bf16x2_to_f16x2(b0),
+                                cvt_bf16x2_to_f16x2(b1),
+                                cvt_bf16x2_to_f16x2(b2),
+                                cvt_bf16x2_to_f16x2(b3),
+                            )
                         )
-                    )
+                    else:
+                        ax = xt_base + (
+                            Int64(kt * Int32(128) + cgrp * Int32(8)) + Int64(k32 * 32)
+                        ) * Int64(2)
+                        bq = ld_global_nc_v4_u32(ax)
+                        xs.append(
+                            (
+                                cvt_bf16x2_to_f16x2(bq[0]),
+                                cvt_bf16x2_to_f16x2(bq[1]),
+                                cvt_bf16x2_to_f16x2(bq[2]),
+                                cvt_bf16x2_to_f16x2(bq[3]),
+                            )
+                        )
                 d0, d1, d2, d3 = self._row_block_dot(
                     tile_word,
                     srow,
@@ -394,18 +430,29 @@ class MoETinyDecodeKernelBackend:
                         kt_valid_g32 = Int32(c["k2_tail_g32"])
                     for k32 in cutlass.range_constexpr(4):
                         ich = (
-                            ibase + kt * Int32(128) + cgrp * Int32(8) + Int32(k32 * 32)
+                            ibase
+                            + kt * Int32(128)
+                            + cgrp
+                            * Int32(
+                                4 if cutlass.const_expr(self.canonical_presplit) else 8
+                            )
+                            + Int32(k32 * 32)
                         )
                         quads = []
                         for jp in cutlass.range_constexpr(4):
+                            jp_off = (
+                                (2 * jp if jp < 2 else 16 + 2 * (jp - 2))
+                                if cutlass.const_expr(self.canonical_presplit)
+                                else (2 * jp)
+                            )
                             a0 = Float32(0.0)
                             a1 = Float32(0.0)
                             if Int32(k32) < kt_valid_g32:
-                                g0 = Float32(inter[ich + Int32(2 * jp)])
-                                g1 = Float32(inter[ich + Int32(2 * jp + 1)])
-                                u0 = Float32(inter[ich + Int32(c["n"]) + Int32(2 * jp)])
+                                g0 = Float32(inter[ich + Int32(jp_off)])
+                                g1 = Float32(inter[ich + Int32(jp_off + 1)])
+                                u0 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off)])
                                 u1 = Float32(
-                                    inter[ich + Int32(c["n"]) + Int32(2 * jp + 1)]
+                                    inter[ich + Int32(c["n"]) + Int32(jp_off + 1)]
                                 )
                                 if cutlass.const_expr(self.swiglu_limit is not None):
                                     g0, u0 = self._clamp_gate_up(g0, u0)
@@ -423,14 +470,25 @@ class MoETinyDecodeKernelBackend:
                 else:
                     for k32 in cutlass.range_constexpr(4):
                         ich = (
-                            ibase + kt * Int32(128) + cgrp * Int32(8) + Int32(k32 * 32)
+                            ibase
+                            + kt * Int32(128)
+                            + cgrp
+                            * Int32(
+                                4 if cutlass.const_expr(self.canonical_presplit) else 8
+                            )
+                            + Int32(k32 * 32)
                         )
                         quads = []
                         for jp in cutlass.range_constexpr(4):
-                            g0 = Float32(inter[ich + Int32(2 * jp)])
-                            g1 = Float32(inter[ich + Int32(2 * jp + 1)])
-                            u0 = Float32(inter[ich + Int32(c["n"]) + Int32(2 * jp)])
-                            u1 = Float32(inter[ich + Int32(c["n"]) + Int32(2 * jp + 1)])
+                            jp_off = (
+                                (2 * jp if jp < 2 else 16 + 2 * (jp - 2))
+                                if cutlass.const_expr(self.canonical_presplit)
+                                else (2 * jp)
+                            )
+                            g0 = Float32(inter[ich + Int32(jp_off)])
+                            g1 = Float32(inter[ich + Int32(jp_off + 1)])
+                            u0 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off)])
+                            u1 = Float32(inter[ich + Int32(c["n"]) + Int32(jp_off + 1)])
                             if cutlass.const_expr(self.swiglu_limit is not None):
                                 g0, u0 = self._clamp_gate_up(g0, u0)
                                 g1, u1 = self._clamp_gate_up(g1, u1)
@@ -556,7 +614,41 @@ class MoETinyDecodeKernelBackend:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         out: torch.Tensor,
+        weight_pack: str | None = None,
     ):
+        if weight_pack is not None:
+            require_compiled_w4a8_weight_pack(
+                compiled_fc1,
+                weight_pack,
+                context="MoETinyDecodeKernelBackend.launch(fc1)",
+            )
+            require_compiled_w4a8_weight_pack(
+                compiled_fc2,
+                weight_pack,
+                context="MoETinyDecodeKernelBackend.launch(fc2)",
+            )
+        else:
+            fc1_pack = get_compiled_w4a8_weight_pack(compiled_fc1)
+            fc2_pack = get_compiled_w4a8_weight_pack(compiled_fc2)
+            if fc1_pack is None:
+                require_compiled_w4a8_weight_pack(
+                    compiled_fc1,
+                    W4A8_DEFAULT_WEIGHT_PACK,
+                    context="MoETinyDecodeKernelBackend.launch(fc1)",
+                )
+            if fc2_pack is None:
+                require_compiled_w4a8_weight_pack(
+                    compiled_fc2,
+                    W4A8_DEFAULT_WEIGHT_PACK,
+                    context="MoETinyDecodeKernelBackend.launch(fc2)",
+                )
+            if fc1_pack is not None and fc2_pack is not None:
+                require_matching_w4a8_weight_pack(
+                    fc1_pack,
+                    fc2_pack,
+                    context="MoETinyDecodeKernelBackend.launch(fc1 vs fc2)",
+                )
+
         def ptr(dt, t, align=16):
             return make_ptr(
                 dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
@@ -588,11 +680,18 @@ class MoETinyDecodeKernelBackend:
 class MoETinyDecodeKernelBackendPhase1(MoETinyDecodeKernelBackend):
     """Phase-1 compile identity for exact launch/resource attribution."""
 
-    def __init__(self, *, activation: str = "silu", w13_layout: str = "w31"):
+    def __init__(
+        self,
+        *,
+        activation: str = "silu",
+        w13_layout: str = "w31",
+        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    ):
         super().__init__(
             activation=activation,
             w13_layout=w13_layout,
             compile_time_phase=1,
+            weight_pack=weight_pack,
         )
 
 
@@ -605,10 +704,12 @@ class MoETinyDecodeKernelBackendPhase2(MoETinyDecodeKernelBackend):
         activation: str = "silu",
         w13_layout: str = "w31",
         swiglu_limit: float | None = None,
+        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         super().__init__(
             activation=activation,
             w13_layout=w13_layout,
             compile_time_phase=2,
             swiglu_limit=swiglu_limit,
+            weight_pack=weight_pack,
         )

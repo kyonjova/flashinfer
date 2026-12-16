@@ -690,10 +690,13 @@ def test_weight_neutral_and_zero_env_var_hygiene():
         root / "fused_moe/_tuning.py",
         root / "fused_moe/_preparation.py",
     ]
+    from b12x.moe._shared.kernels.w4a8.weights import (
+        W4A8_DEFAULT_WEIGHT_PACK,
+        W4A8_WEIGHT_PACK_STANDARD,
+    )
+
+    assert W4A8_DEFAULT_WEIGHT_PACK == W4A8_WEIGHT_PACK_STANDARD
     forbidden_tokens = (
-        "apply_w4a8_canonical_lane_u32",
-        "apply_w4a8_nibble_split_u32",
-        "e2m1x8_to_qmma_e2m1x8_presplit",
         "CANONICAL_B_PREPACK",
         "B12X_W4A8_P1_SINGLE_FENCE",
         "B12X_W4A8_P2_TMA_SFB",
@@ -707,6 +710,13 @@ def test_weight_neutral_and_zero_env_var_hygiene():
         text = path.read_text(encoding="utf-8")
         for tok in forbidden_tokens:
             assert tok not in text, f"forbidden symbol {tok!r} found in {path}"
+        lines = text.splitlines()
+        for lineno, line in enumerate(lines):
+            if "e2m1x8_to_qmma_e2m1x8_presplit(" in line:
+                window = "\n".join(lines[max(0, lineno - 6) : lineno + 1])
+                assert "canonical_presplit" in window, (
+                    f"unguarded e2m1x8_to_qmma_e2m1x8_presplit() at {path}:{lineno + 1}"
+                )
 
 
 def test_w4a8_moe_materialized_phase_cluster_budgets() -> None:

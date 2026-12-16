@@ -48,9 +48,15 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import (
     e2m1x8_to_qmma_e2m1x8,
+    e2m1x8_to_qmma_e2m1x8_presplit,
     mxfp8_mma_m16n8k32_f32_e2m1,
     mxfp8_mma_m16n8k32_f32_e2m1_e4m3,
     mxfp8_mma_m16n8k32_f32_e4m3,
+)
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+    normalize_w4a8_weight_pack,
 )
 from b12x.moe._shared.kernels._w4a8_mma import (
     mxfp8_mma_m16n16k32_gate_up_e2m1,
@@ -228,11 +234,23 @@ class W4A8MaterializedPhase1Kernel:
         p1_break_mov_storm: int = 1,
         use_pdl: bool = False,
         pdl_consumer_only: bool = False,
+        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         if type(cta_budget) is not int or cta_budget not in (2, 3, 4):
             raise ValueError("materialized FC1 CTA budget must be two, three, or four")
         self.cta_budget = cta_budget
         self.fast_math = bool(fast_math)
+        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
+        if (
+            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+            and trellis_bits is not None
+        ):
+            raise ValueError(
+                "weight_pack='canonical_presplit' is not supported with trellis_bits"
+            )
+        self.canonical_presplit = (
+            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        )
         self.csf_inline = False
         self.has_swiglu_limit = swiglu_limit is not None
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
@@ -585,7 +603,14 @@ class W4A8MaterializedPhase1Kernel:
             self.epi_row_stride,
             self.use_pdl,
             self.pdl_consumer_only,
+            self.weight_pack,
         )
+
+    @cute.jit
+    def _unpack_e2m1x8(self, word: Uint32):
+        if cutlass.const_expr(self.canonical_presplit):
+            return e2m1x8_to_qmma_e2m1x8_presplit(word)
+        return e2m1x8_to_qmma_e2m1x8(word)
 
     @property
     def _use_tma_sfb(self) -> bool:
@@ -2664,7 +2689,10 @@ class W4A8MaterializedPhase1Kernel:
                             up_b0 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
                             up_b1 = cute.make_rmem_tensor((b_words_per_warp,), Uint32)
                             if cutlass.const_expr(self.tile_n == 64):
-                                if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                if cutlass.const_expr(
+                                    self.ldmatrix_fused_mma
+                                    and not self.canonical_presplit
+                                ):
                                     b_off_lo = (
                                         (
                                             (Int32(kb * 2) + (warp_n >> Int32(1)))
@@ -2700,12 +2728,15 @@ class W4A8MaterializedPhase1Kernel:
                                     ) + ((warp_n & Int32(1)) << Int32(3))
                                     gw0, gw1 = ld_shared_v2_u32(gate_b_base + b_off)
                                     uw0, uw1 = ld_shared_v2_u32(up_b_base + b_off)
-                                gate_b0[0], gate_b1[0] = e2m1x8_to_qmma_e2m1x8(gw0)
-                                gate_b0[1], gate_b1[1] = e2m1x8_to_qmma_e2m1x8(gw1)
-                                up_b0[0], up_b1[0] = e2m1x8_to_qmma_e2m1x8(uw0)
-                                up_b0[1], up_b1[1] = e2m1x8_to_qmma_e2m1x8(uw1)
+                                gate_b0[0], gate_b1[0] = self._unpack_e2m1x8(gw0)
+                                gate_b0[1], gate_b1[1] = self._unpack_e2m1x8(gw1)
+                                up_b0[0], up_b1[0] = self._unpack_e2m1x8(uw0)
+                                up_b0[1], up_b1[1] = self._unpack_e2m1x8(uw1)
                             else:
-                                if cutlass.const_expr(self.ldmatrix_fused_mma):
+                                if cutlass.const_expr(
+                                    self.ldmatrix_fused_mma
+                                    and not self.canonical_presplit
+                                ):
                                     b_off_lo = (
                                         (Int32(kb * 4) + warp_n) * Int32(32)
                                         + b_src_lane_lo
@@ -2762,10 +2793,10 @@ class W4A8MaterializedPhase1Kernel:
                                 up_words[2] = uw2
                                 up_words[3] = uw3
                                 for nt in cutlass.range_constexpr(b_words_per_warp):
-                                    gate_b0[nt], gate_b1[nt] = e2m1x8_to_qmma_e2m1x8(
+                                    gate_b0[nt], gate_b1[nt] = self._unpack_e2m1x8(
                                         gate_words[nt]
                                     )
-                                    up_b0[nt], up_b1[nt] = e2m1x8_to_qmma_e2m1x8(
+                                    up_b0[nt], up_b1[nt] = self._unpack_e2m1x8(
                                         up_words[nt]
                                     )
 
@@ -3315,15 +3346,43 @@ class W4A8MaterializedPhase1Kernel:
                                             w4a8_warp_sched_fence()
                             else:
                                 for blk in cutlass.range_constexpr(m_blocks):
-                                    a_lo = (
-                                        a_base
-                                        + (warp_row_base + Int32(blk * 16)) * Int32(64)
-                                        + (q << Int32(6))
-                                        + (u_phys << Int32(4))
-                                        + ((c & Int32(1)) << Int32(3))
-                                    )
-                                    a0, a2 = ld_shared_v2_u32(a_lo)
-                                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
+                                    if cutlass.const_expr(self.canonical_presplit):
+                                        u_phys0 = Int32(kb * 2) ^ (q >> Int32(1))
+                                        u_phys1 = Int32(kb * 2 + 1) ^ (q >> Int32(1))
+                                        a_row = (
+                                            a_base
+                                            + (warp_row_base + Int32(blk * 16))
+                                            * Int32(64)
+                                            + (q << Int32(6))
+                                            + (c << Int32(2))
+                                        )
+                                        a0 = ld_shared_u32(
+                                            a_row + (u_phys0 << Int32(4))
+                                        )
+                                        a2 = ld_shared_u32(
+                                            a_row + (u_phys1 << Int32(4))
+                                        )
+                                        a1 = ld_shared_u32(
+                                            a_row
+                                            + Int32(8 * 64)
+                                            + (u_phys0 << Int32(4))
+                                        )
+                                        a3 = ld_shared_u32(
+                                            a_row
+                                            + Int32(8 * 64)
+                                            + (u_phys1 << Int32(4))
+                                        )
+                                    else:
+                                        a_lo = (
+                                            a_base
+                                            + (warp_row_base + Int32(blk * 16))
+                                            * Int32(64)
+                                            + (q << Int32(6))
+                                            + (u_phys << Int32(4))
+                                            + ((c & Int32(1)) << Int32(3))
+                                        )
+                                        a0, a2 = ld_shared_v2_u32(a_lo)
+                                        a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
                                     for nt in cutlass.range_constexpr(n_fragments):
                                         gate_fragment = gate_acc[blk][nt]
                                         g0, g1, g2, g3 = mxfp8_mma_m16n8k32_f32_e2m1(
@@ -3649,7 +3708,9 @@ class W4A8MaterializedPhase1Kernel:
                                 up_b0[th * 2 + 1] = u_hi0
                                 up_b1[th * 2 + 1] = u_hi1
                         elif cutlass.const_expr(self.tile_n == 64):
-                            if cutlass.const_expr(self.ldmatrix_fused_mma):
+                            if cutlass.const_expr(
+                                self.ldmatrix_fused_mma and not self.canonical_presplit
+                            ):
                                 b_off_lo = (
                                     (
                                         (Int32(kb * 2) + (warp_n >> Int32(1)))
@@ -3683,12 +3744,14 @@ class W4A8MaterializedPhase1Kernel:
                                 ) + ((warp_n & Int32(1)) << Int32(3))
                                 gw0, gw1 = ld_shared_v2_u32(gate_b_base + b_off)
                                 uw0, uw1 = ld_shared_v2_u32(up_b_base + b_off)
-                            gate_b0[0], gate_b1[0] = e2m1x8_to_qmma_e2m1x8(gw0)
-                            gate_b0[1], gate_b1[1] = e2m1x8_to_qmma_e2m1x8(gw1)
-                            up_b0[0], up_b1[0] = e2m1x8_to_qmma_e2m1x8(uw0)
-                            up_b0[1], up_b1[1] = e2m1x8_to_qmma_e2m1x8(uw1)
+                            gate_b0[0], gate_b1[0] = self._unpack_e2m1x8(gw0)
+                            gate_b0[1], gate_b1[1] = self._unpack_e2m1x8(gw1)
+                            up_b0[0], up_b1[0] = self._unpack_e2m1x8(uw0)
+                            up_b0[1], up_b1[1] = self._unpack_e2m1x8(uw1)
                         else:
-                            if cutlass.const_expr(self.ldmatrix_fused_mma):
+                            if cutlass.const_expr(
+                                self.ldmatrix_fused_mma and not self.canonical_presplit
+                            ):
                                 b_off_lo = (
                                     (Int32(kb * 4) + warp_n) * Int32(32) + b_src_lane_lo
                                 ) << Int32(4)
@@ -3738,12 +3801,10 @@ class W4A8MaterializedPhase1Kernel:
                             up_words[2] = uw2
                             up_words[3] = uw3
                             for nt in cutlass.range_constexpr(b_words_per_warp):
-                                gate_b0[nt], gate_b1[nt] = e2m1x8_to_qmma_e2m1x8(
+                                gate_b0[nt], gate_b1[nt] = self._unpack_e2m1x8(
                                     gate_words[nt]
                                 )
-                                up_b0[nt], up_b1[nt] = e2m1x8_to_qmma_e2m1x8(
-                                    up_words[nt]
-                                )
+                                up_b0[nt], up_b1[nt] = self._unpack_e2m1x8(up_words[nt])
 
                         if cutlass.const_expr(is_m128_n64):
                             # Stream one M16 A-fragment at a time so only 4 A regs
@@ -4300,15 +4361,43 @@ class W4A8MaterializedPhase1Kernel:
                                             w4a8_warp_sched_fence()
                             else:
                                 for blk in cutlass.range_constexpr(m_blocks):
-                                    a_lo = (
-                                        a_base
-                                        + (warp_row_base + Int32(blk * 16)) * Int32(64)
-                                        + (q << Int32(6))
-                                        + (u_phys << Int32(4))
-                                        + ((c & Int32(1)) << Int32(3))
-                                    )
-                                    a0, a2 = ld_shared_v2_u32(a_lo)
-                                    a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
+                                    if cutlass.const_expr(self.canonical_presplit):
+                                        u_phys0 = Int32(kb * 2) ^ (q >> Int32(1))
+                                        u_phys1 = Int32(kb * 2 + 1) ^ (q >> Int32(1))
+                                        a_row = (
+                                            a_base
+                                            + (warp_row_base + Int32(blk * 16))
+                                            * Int32(64)
+                                            + (q << Int32(6))
+                                            + (c << Int32(2))
+                                        )
+                                        a0 = ld_shared_u32(
+                                            a_row + (u_phys0 << Int32(4))
+                                        )
+                                        a2 = ld_shared_u32(
+                                            a_row + (u_phys1 << Int32(4))
+                                        )
+                                        a1 = ld_shared_u32(
+                                            a_row
+                                            + Int32(8 * 64)
+                                            + (u_phys0 << Int32(4))
+                                        )
+                                        a3 = ld_shared_u32(
+                                            a_row
+                                            + Int32(8 * 64)
+                                            + (u_phys1 << Int32(4))
+                                        )
+                                    else:
+                                        a_lo = (
+                                            a_base
+                                            + (warp_row_base + Int32(blk * 16))
+                                            * Int32(64)
+                                            + (q << Int32(6))
+                                            + (u_phys << Int32(4))
+                                            + ((c & Int32(1)) << Int32(3))
+                                        )
+                                        a0, a2 = ld_shared_v2_u32(a_lo)
+                                        a1, a3 = ld_shared_v2_u32(a_lo + Int32(8 * 64))
                                     asc_val = asc[blk] >> scale_shift
                                     for nt in cutlass.range_constexpr(n_fragments):
                                         gate_sfb = gate_scale_words[nt] >> scale_shift
@@ -4358,25 +4447,64 @@ class W4A8MaterializedPhase1Kernel:
                         else:
                             a_frag = cute.make_rmem_tensor((m_blocks, 4), Uint32)
                             for blk in cutlass.range_constexpr(m_blocks):
-                                a_lo = (
-                                    a_base
-                                    + (warp_row_base + Int32(blk * 16))
-                                    * Int32(self.a_row_stride)
-                                    + (
-                                        (q << Int32(6))
+                                if cutlass.const_expr(self.canonical_presplit):
+                                    xor_q = (
+                                        (q >> Int32(1))
                                         if cutlass.const_expr(self.a_row_stride == 64)
-                                        else (q << Int32(7))
+                                        else q
                                     )
-                                    + (u_phys << Int32(4))
-                                    + ((c & Int32(1)) << Int32(3))
-                                )
-                                a0, a2 = ld_shared_v2_u32(a_lo)
-                                if cutlass.const_expr(transpose_grouped):
-                                    a1, a3 = a0, a2
+                                    u_phys0 = Int32(kb * 2) ^ xor_q
+                                    u_phys1 = Int32(kb * 2 + 1) ^ xor_q
+                                    a_row = (
+                                        a_base
+                                        + (warp_row_base + Int32(blk * 16))
+                                        * Int32(self.a_row_stride)
+                                        + (
+                                            (q << Int32(6))
+                                            if cutlass.const_expr(
+                                                self.a_row_stride == 64
+                                            )
+                                            else (q << Int32(7))
+                                        )
+                                        + (c << Int32(2))
+                                    )
+                                    a0 = ld_shared_u32(a_row + (u_phys0 << Int32(4)))
+                                    a2 = ld_shared_u32(a_row + (u_phys1 << Int32(4)))
+                                    if cutlass.const_expr(transpose_grouped):
+                                        a1, a3 = a0, a2
+                                    else:
+                                        a1 = ld_shared_u32(
+                                            a_row
+                                            + Int32(8 * self.a_row_stride)
+                                            + (u_phys0 << Int32(4))
+                                        )
+                                        a3 = ld_shared_u32(
+                                            a_row
+                                            + Int32(8 * self.a_row_stride)
+                                            + (u_phys1 << Int32(4))
+                                        )
                                 else:
-                                    a1, a3 = ld_shared_v2_u32(
-                                        a_lo + Int32(8 * self.a_row_stride)
+                                    a_lo = (
+                                        a_base
+                                        + (warp_row_base + Int32(blk * 16))
+                                        * Int32(self.a_row_stride)
+                                        + (
+                                            (q << Int32(6))
+                                            if cutlass.const_expr(
+                                                self.a_row_stride == 64
+                                            )
+                                            else (q << Int32(7))
+                                        )
+                                        + (u_phys << Int32(4))
+                                        + ((c & Int32(1)) << Int32(3))
                                     )
+                                    a0, a2 = ld_shared_v2_u32(a_lo)
+                                    if cutlass.const_expr(transpose_grouped):
+                                        a1, a3 = a0, a2
+                                    else:
+                                        a1, a3 = ld_shared_v2_u32(
+                                            a_lo + Int32(8 * self.a_row_stride)
+                                        )
                                 a_frag[blk, 0] = a0
                                 a_frag[blk, 1] = a1
                                 a_frag[blk, 2] = a2

@@ -71,12 +71,18 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import (
     bf16_mma_m16n8k16_f32,
     e2m1x8_to_qmma_e2m1x8,
+    e2m1x8_to_qmma_e2m1x8_presplit,
     mxfp8_mma_m16n8k32_f32_e2m1_e4m3,
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
+from b12x.moe._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+    normalize_w4a8_weight_pack,
+)
 
 from .persistent_layer._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from .persistent_layer._layout import (
@@ -545,6 +551,8 @@ def _swiglu_and_quant_32_gmem_clear(
     sub: Int32,
     lane: Int32,
     swiglu_limit: Float32,
+    *,
+    b12x_order: cutlass.Constexpr = True,
 ):
     """Direct-register clamped SwiGLU + MXFP8 quant for 1 K32 block straight from FP32 hacc (clears in-place!)."""
     k128_slice = half_tile >> Int32(1)
@@ -574,10 +582,20 @@ def _swiglu_and_quant_32_gmem_clear(
     q3 = cute.arch.shuffle_sync_down(q0, offset=3)
     if (lane & Int32(3)) == Int32(0):
         p4 = q0 | (q1 << Uint32(8)) | (q2 << Uint32(16)) | (q3 << Uint32(24))
-        c_dst = lane >> Int32(3)
-        w_dst = (lane >> Int32(2)) & Int32(1)
-        word_idx = (k128_slice * Int32(4) + c_dst) * Int32(8) + s_idx * Int32(2) + w_dst
-        st_global_u32(dst_fp8_base + Int64(word_idx) * Int64(4), p4)
+        if cutlass.const_expr(b12x_order):
+            c_dst = lane >> Int32(3)
+            w_dst = (lane >> Int32(2)) & Int32(1)
+            word_idx = (
+                (k128_slice * Int32(4) + c_dst) * Int32(8) + s_idx * Int32(2) + w_dst
+            )
+            st_global_u32(dst_fp8_base + Int64(word_idx) * Int64(4), p4)
+        else:
+            q_dst = (lane & Int32(15)) >> Int32(2)
+            hi_dst = lane >> Int32(4)
+            word_idx = (
+                (k128_slice * Int32(4) + q_dst) * Int32(8) + s_idx * Int32(2) + hi_dst
+            )
+            st_global_u32(dst_fp8_base + Int64(word_idx) * Int64(4), p4)
     if lane == Int32(0):
         st_global_u8(
             dst_sf_base + Int64(k128_slice * Int32(4) + s_idx),
@@ -637,6 +655,7 @@ class W4A8PersistentFFNMegakernel:
         fuse_post_mhc: bool = False,
         two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
         inbox_max_rows: int | None = None,
+        weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         num_experts = int(num_experts)
         top_k = int(top_k)
@@ -776,6 +795,10 @@ class W4A8PersistentFFNMegakernel:
         self.use_pdl = bool(use_pdl)
         self.score_func = score_func
         self.csf_inline = bool(csf_inline)
+        self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
+        self.canonical_presplit = (
+            self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        )
 
         # SMEM layout:
         #   [0 .. union_bytes): union (4096 B for r8, 8192 B for r16, 16384 B for r96)
@@ -832,6 +855,12 @@ class W4A8PersistentFFNMegakernel:
                 f"grid_ctas={self.grid_ctas} must be >= {min_grid} for "
                 f"num_experts={num_experts}"
             )
+
+    @cute.jit
+    def _unpack_e2m1x8(self, word: Uint32) -> Tuple[Uint32, Uint32]:
+        if cutlass.const_expr(self.canonical_presplit):
+            return e2m1x8_to_qmma_e2m1x8_presplit(word)
+        return e2m1x8_to_qmma_e2m1x8(word)
 
     @cute.jit
     def __call__(
@@ -2439,19 +2468,20 @@ class W4A8PersistentFFNMegakernel:
                                         | (q2 << Uint32(16))
                                         | (q3 << Uint32(24))
                                     )
-                                    c_dst = lane >> Int32(3)
-                                    w_dst = (lane >> Int32(2)) & Int32(1)
-                                    b12x_word = (
-                                        (m_kb_base + c_dst) * Int32(8)
-                                        + Int32(s * 2)
-                                        + w_dst
-                                    )
-                                    st_global_u32(
-                                        ws_base
-                                        + Int64(self._ws_off_y_fp8_b12x)
-                                        + Int64(b12x_word) * Int64(4),
-                                        p4,
-                                    )
+                                    if cutlass.const_expr(not self.canonical_presplit):
+                                        c_dst = lane >> Int32(3)
+                                        w_dst = (lane >> Int32(2)) & Int32(1)
+                                        b12x_word = (
+                                            (m_kb_base + c_dst) * Int32(8)
+                                            + Int32(s * 2)
+                                            + w_dst
+                                        )
+                                        st_global_u32(
+                                            ws_base
+                                            + Int64(self._ws_off_y_fp8_b12x)
+                                            + Int64(b12x_word) * Int64(4),
+                                            p4,
+                                        )
                                     q_dst = (lane & Int32(15)) >> Int32(2)
                                     hi_dst = lane >> Int32(4)
                                     ptx_word = (
@@ -4369,7 +4399,11 @@ class W4A8PersistentFFNMegakernel:
                                 )
                                 b0, b1, b2, b3, b4, b5, b6, b7 = ld_global_ca_v8_u32(
                                     ws_base
-                                    + Int64(self._ws_off_y_fp8_b12x)
+                                    + Int64(
+                                        self._ws_off_y_fp8_ptx
+                                        if cutlass.const_expr(self.canonical_presplit)
+                                        else self._ws_off_y_fp8_b12x
+                                    )
                                     + Int64((y_kb_idx * Int32(4) + q) * Int32(8))
                                     * Int64(4)
                                 )
@@ -4405,8 +4439,8 @@ class W4A8PersistentFFNMegakernel:
                                         bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                             w_k_ptr + Int64(s) * w_kb_stride_bytes
                                         )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                    w0, w2 = self._unpack_e2m1x8(bw0)
+                                    w1, w3 = self._unpack_e2m1x8(bw1)
                                     a00, a01, a02, a03 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a00,
@@ -4425,8 +4459,8 @@ class W4A8PersistentFFNMegakernel:
                                             s,
                                         )
                                     )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                    w0, w2 = self._unpack_e2m1x8(bw2)
+                                    w1, w3 = self._unpack_e2m1x8(bw3)
                                     a10, a11, a12, a13 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a10,
@@ -4572,7 +4606,11 @@ class W4A8PersistentFFNMegakernel:
                                 )
                                 b0, b1, b2, b3, b4, b5, b6, b7 = ld_global_ca_v8_u32(
                                     ws_base
-                                    + Int64(self._ws_off_y_fp8_b12x)
+                                    + Int64(
+                                        self._ws_off_y_fp8_ptx
+                                        if cutlass.const_expr(self.canonical_presplit)
+                                        else self._ws_off_y_fp8_b12x
+                                    )
                                     + Int64((y_kb_idx * Int32(4) + q) * Int32(8))
                                     * Int64(4)
                                 )
@@ -4608,8 +4646,8 @@ class W4A8PersistentFFNMegakernel:
                                         bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                             w_k_ptr + Int64(s) * w_kb_stride_bytes
                                         )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                    w0, w2 = self._unpack_e2m1x8(bw0)
+                                    w1, w3 = self._unpack_e2m1x8(bw1)
                                     a00, a01, a02, a03 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a00,
@@ -4628,8 +4666,8 @@ class W4A8PersistentFFNMegakernel:
                                             s,
                                         )
                                     )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                    w0, w2 = self._unpack_e2m1x8(bw2)
+                                    w1, w3 = self._unpack_e2m1x8(bw3)
                                     a10, a11, a12, a13 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a10,
@@ -4668,7 +4706,11 @@ class W4A8PersistentFFNMegakernel:
                         )
                         b_k_ptr = (
                             ws_base
-                            + Int64(self._ws_off_y_fp8_b12x)
+                            + Int64(
+                                self._ws_off_y_fp8_ptx
+                                if cutlass.const_expr(self.canonical_presplit)
+                                else self._ws_off_y_fp8_b12x
+                            )
                             + Int64((y_kb_idx * Int32(4) + q) * Int32(8)) * Int64(4)
                         )
                         for half_s in cutlass.range_constexpr(2):
@@ -4681,8 +4723,8 @@ class W4A8PersistentFFNMegakernel:
                                 bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                     w_k_ptr + Int64(s) * w_kb_stride_bytes
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                w0, w2 = self._unpack_e2m1x8(bw0)
+                                w1, w3 = self._unpack_e2m1x8(bw1)
                                 a00, a01, a02, a03 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a00,
                                     a01,
@@ -4699,8 +4741,8 @@ class W4A8PersistentFFNMegakernel:
                                     s,
                                     s,
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                w0, w2 = self._unpack_e2m1x8(bw2)
+                                w1, w3 = self._unpack_e2m1x8(bw3)
                                 a10, a11, a12, a13 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a10,
                                     a11,
@@ -4791,6 +4833,7 @@ class W4A8PersistentFFNMegakernel:
                                 sub_i,
                                 lane,
                                 swiglu_limit,
+                                b12x_order=(not self.canonical_presplit),
                             )
                             item = item + Int32(PERSISTENT_FFN_WARPS)
                         cute.arch.sync_threads()
@@ -5024,7 +5067,7 @@ class W4A8PersistentFFNMegakernel:
                                     half_tile,
                                     lane,
                                     swiglu_limit,
-                                    b12x_order=True,
+                                    b12x_order=(not self.canonical_presplit),
                                     fast_rcp=self.full_tail,
                                 )
                             r_pass = r_pass + Int32(PERSISTENT_FFN_WARPS)
@@ -5507,8 +5550,8 @@ class W4A8PersistentFFNMegakernel:
                                                         w_sl_ptr + Int64(s * 1024 * 4)
                                                     )
                                                 )
-                                            w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                            w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                            w0, w2 = self._unpack_e2m1x8(bw0)
+                                            w1, w3 = self._unpack_e2m1x8(bw1)
                                             a00, a01, a02, a03 = (
                                                 mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                                     a00,
@@ -5527,8 +5570,8 @@ class W4A8PersistentFFNMegakernel:
                                                     s,
                                                 )
                                             )
-                                            w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                            w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                            w0, w2 = self._unpack_e2m1x8(bw2)
+                                            w1, w3 = self._unpack_e2m1x8(bw3)
                                             a10, a11, a12, a13 = (
                                                 mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                                     a10,
@@ -5621,8 +5664,8 @@ class W4A8PersistentFFNMegakernel:
                                                         w_sl_ptr + Int64(s * 1024 * 4)
                                                     )
                                                 )
-                                            w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                            w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                            w0, w2 = self._unpack_e2m1x8(bw0)
+                                            w1, w3 = self._unpack_e2m1x8(bw1)
                                             a00, a01, a02, a03 = (
                                                 mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                                     a00,
@@ -5641,8 +5684,8 @@ class W4A8PersistentFFNMegakernel:
                                                     s,
                                                 )
                                             )
-                                            w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                            w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                            w0, w2 = self._unpack_e2m1x8(bw2)
+                                            w1, w3 = self._unpack_e2m1x8(bw3)
                                             a10, a11, a12, a13 = (
                                                 mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                                     a10,
@@ -5705,8 +5748,8 @@ class W4A8PersistentFFNMegakernel:
                                             bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                                 w_sl_ptr + Int64(s * 1024 * 4)
                                             )
-                                        w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                        w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                        w0, w2 = self._unpack_e2m1x8(bw0)
+                                        w1, w3 = self._unpack_e2m1x8(bw1)
                                         a00, a01, a02, a03 = (
                                             mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                                 a00,
@@ -5725,8 +5768,8 @@ class W4A8PersistentFFNMegakernel:
                                                 s,
                                             )
                                         )
-                                        w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                        w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                        w0, w2 = self._unpack_e2m1x8(bw2)
+                                        w1, w3 = self._unpack_e2m1x8(bw3)
                                         a10, a11, a12, a13 = (
                                             mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                                 a10,
@@ -5803,8 +5846,8 @@ class W4A8PersistentFFNMegakernel:
                                         bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                             w_sl_ptr + Int64(s * 1024 * 4)
                                         )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                    w0, w2 = self._unpack_e2m1x8(bw0)
+                                    w1, w3 = self._unpack_e2m1x8(bw1)
                                     a00, a01, a02, a03 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a00,
@@ -5823,8 +5866,8 @@ class W4A8PersistentFFNMegakernel:
                                             s,
                                         )
                                     )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                    w0, w2 = self._unpack_e2m1x8(bw2)
+                                    w1, w3 = self._unpack_e2m1x8(bw3)
                                     a10, a11, a12, a13 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a10,
@@ -5887,8 +5930,8 @@ class W4A8PersistentFFNMegakernel:
                                     bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                         w_sl_ptr + Int64(s * 512 * 4)
                                     )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                    w0, w2 = self._unpack_e2m1x8(bw0)
+                                    w1, w3 = self._unpack_e2m1x8(bw1)
                                     a00, a01, a02, a03 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a00,
@@ -5907,8 +5950,8 @@ class W4A8PersistentFFNMegakernel:
                                             s,
                                         )
                                     )
-                                    w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                    w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                    w0, w2 = self._unpack_e2m1x8(bw2)
+                                    w1, w3 = self._unpack_e2m1x8(bw3)
                                     a10, a11, a12, a13 = (
                                         mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                             a10,
@@ -5959,8 +6002,8 @@ class W4A8PersistentFFNMegakernel:
                                 bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                     w2_tile_ptr + Int64(2 * 2048 * 4)
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                w0, w2 = self._unpack_e2m1x8(bw0)
+                                w1, w3 = self._unpack_e2m1x8(bw1)
                                 a00, a01, a02, a03 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a00,
                                     a01,
@@ -5977,8 +6020,8 @@ class W4A8PersistentFFNMegakernel:
                                     0,
                                     0,
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                w0, w2 = self._unpack_e2m1x8(bw2)
+                                w1, w3 = self._unpack_e2m1x8(bw3)
                                 a10, a11, a12, a13 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a10,
                                     a11,
@@ -6030,8 +6073,8 @@ class W4A8PersistentFFNMegakernel:
                                 bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                     w_sl_ptr + Int64(s * 512 * 4)
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                w0, w2 = self._unpack_e2m1x8(bw0)
+                                w1, w3 = self._unpack_e2m1x8(bw1)
                                 a00, a01, a02, a03 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a00,
                                     a01,
@@ -6048,8 +6091,8 @@ class W4A8PersistentFFNMegakernel:
                                     s,
                                     s,
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                w0, w2 = self._unpack_e2m1x8(bw2)
+                                w1, w3 = self._unpack_e2m1x8(bw3)
                                 a10, a11, a12, a13 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a10,
                                     a11,
@@ -6099,8 +6142,8 @@ class W4A8PersistentFFNMegakernel:
                                 bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                     w_sl_ptr + Int64(s * 512 * 4)
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                w0, w2 = self._unpack_e2m1x8(bw0)
+                                w1, w3 = self._unpack_e2m1x8(bw1)
                                 a00, a01, a02, a03 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a00,
                                     a01,
@@ -6117,8 +6160,8 @@ class W4A8PersistentFFNMegakernel:
                                     s,
                                     s,
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                w0, w2 = self._unpack_e2m1x8(bw2)
+                                w1, w3 = self._unpack_e2m1x8(bw3)
                                 a10, a11, a12, a13 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a10,
                                     a11,
@@ -6170,8 +6213,8 @@ class W4A8PersistentFFNMegakernel:
                                 bw0, bw1, bw2, bw3 = ld_global_cs_v4_u32_ro(
                                     w_sl_ptr + Int64(s * 512 * 4)
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw0)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw1)
+                                w0, w2 = self._unpack_e2m1x8(bw0)
+                                w1, w3 = self._unpack_e2m1x8(bw1)
                                 a00, a01, a02, a03 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a00,
                                     a01,
@@ -6188,8 +6231,8 @@ class W4A8PersistentFFNMegakernel:
                                     s,
                                     s,
                                 )
-                                w0, w2 = e2m1x8_to_qmma_e2m1x8(bw2)
-                                w1, w3 = e2m1x8_to_qmma_e2m1x8(bw3)
+                                w0, w2 = self._unpack_e2m1x8(bw2)
+                                w1, w3 = self._unpack_e2m1x8(bw3)
                                 a10, a11, a12, a13 = mxfp8_mma_m16n8k32_f32_e2m1_e4m3(
                                     a10,
                                     a11,
@@ -6734,8 +6777,10 @@ def _compile_w4a8_persistent_ffn_cached(
     fuse_post_mhc: bool,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
+    resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     kernel = W4A8PersistentFFNMegakernel(
         num_experts=num_experts,
         top_k=top_k,
@@ -6751,6 +6796,7 @@ def _compile_w4a8_persistent_ffn_cached(
         fuse_post_mhc=fuse_post_mhc,
         two_shot_w1_min=two_shot_w1_min,
         inbox_max_rows=resolved_inbox_rows,
+        weight_pack=resolved_pack,
     )
     key = (
         int(num_experts),
@@ -6768,6 +6814,7 @@ def _compile_w4a8_persistent_ffn_cached(
         bool(fuse_post_mhc),
         int(two_shot_w1_min),
         int(resolved_inbox_rows),
+        str(resolved_pack),
     )
 
     def dummy(align: int = 16):
@@ -6820,7 +6867,7 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 34, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 35, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
@@ -6845,6 +6892,7 @@ def _compile_w4a8_persistent_ffn_cached(
             "fuse_post_mhc": bool(fuse_post_mhc),
             "two_shot_w1_min": int(two_shot_w1_min),
             "inbox_max_rows": int(resolved_inbox_rows),
+            "weight_pack": str(resolved_pack),
         },
     )
 
@@ -6866,6 +6914,7 @@ def compile_w4a8_persistent_ffn(
     fuse_post_mhc: bool = False,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
 ):
     """Compile (or fetch cached) native CuTe DSL persistent FFN megakernel."""
     device_index = resolve_cuda_device_index(device)
@@ -6873,6 +6922,7 @@ def compile_w4a8_persistent_ffn(
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
+    resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     return _compile_w4a8_persistent_ffn_cached(
         device_index,
         int(num_experts),
@@ -6889,6 +6939,7 @@ def compile_w4a8_persistent_ffn(
         bool(fuse_post_mhc),
         int(two_shot_w1_min),
         resolved_inbox_rows,
+        resolved_pack,
     )
 
 
@@ -6928,6 +6979,7 @@ def launch_w4a8_persistent_ffn(
     post_mhc: dict[str, Any] | None = None,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     compiled: Any | None = None,
 ) -> torch.Tensor:
     """Launch the native CuTe DSL persistent FFN megakernel (M = 1..96)."""
@@ -7077,6 +7129,7 @@ def launch_w4a8_persistent_ffn(
         else workspace
     )
 
+    resolved_pack = normalize_w4a8_weight_pack(weight_pack)
     if compiled is None:
         compiled = compile_w4a8_persistent_ffn(
             device_index,
@@ -7094,6 +7147,7 @@ def launch_w4a8_persistent_ffn(
             fuse_post_mhc=fuse_post,
             two_shot_w1_min=two_shot_w1_min,
             inbox_max_rows=inbox_max_rows,
+            weight_pack=resolved_pack,
         )
     else:
         expected_meta = {
@@ -7110,6 +7164,7 @@ def launch_w4a8_persistent_ffn(
             "world_size": int(world_size),
             "fuse_post_mhc": bool(fuse_post),
             "two_shot_w1_min": int(two_shot_w1_min),
+            "weight_pack": str(resolved_pack),
         }
         if sm_count is not None:
             expected_meta["sm_count"] = int(sm_count)

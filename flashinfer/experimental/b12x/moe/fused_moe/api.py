@@ -11,6 +11,7 @@ import torch
 from ..._lib.gating import default_is_supported
 from ..._lib.scratch import scratch_tensor
 from ...preparation.types import FrozenMapping, Plan, _CompositePlan, require_prepared
+from .._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 from . import META
 from ._binding_ops import (
     clear_pre_phase2_events,
@@ -198,6 +199,7 @@ def _canonical_prepare_weights(
     device: torch.device | str | None = None,
     staging: TrellisStaging | None = None,
     scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     allocate=None,
 ) -> PreparedExperts:
     """Prepare the canonical weight representation owned by this layer."""
@@ -207,6 +209,7 @@ def _canonical_prepare_weights(
         device=device,
         staging=staging,
         scale_scratch=scale_scratch,
+        w4a8_weight_pack=w4a8_weight_pack,
         allocate=allocate,
     )
 

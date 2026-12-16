@@ -11,6 +11,7 @@ from typing import Tuple
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 
 
 class MoEMicroKernelGeglu(MoEMicroKernelBackend):
@@ -87,6 +88,7 @@ class MoEDynamicKernelGeglu(MoEDynamicKernelBackend):
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
         w4a8_n64_tail: bool = False,
+        w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         direct_routing: bool = False,
@@ -118,6 +120,7 @@ class MoEDynamicKernelGeglu(MoEDynamicKernelBackend):
             w4a8_repacked=w4a8_repacked,
             w4a8_n64_repacked=w4a8_n64_repacked,
             w4a8_n64_tail=w4a8_n64_tail,
+            w4a8_weight_pack=w4a8_weight_pack,
             trellis_bits=trellis_bits,
             trellis_intermediate_hadamard=trellis_intermediate_hadamard,
             direct_routing=direct_routing,

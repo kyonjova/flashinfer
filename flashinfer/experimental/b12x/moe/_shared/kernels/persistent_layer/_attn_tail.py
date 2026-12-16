@@ -2113,6 +2113,7 @@ def run_xnorm_and_quant_task(
     ws_off_y_sf_u32: cutlass.Constexpr,
     ws_off_phase0_arrive: cutlass.Constexpr,
     ws_off_phase0_ready: cutlass.Constexpr,
+    emit_y_fp8_b12x: cutlass.Constexpr = True,
 ) -> None:
     """Vectorized 128-bit 2-token/CTA Pre-FFN RMSNorm + BF16 y_norm + dual-layout MXFP8 quant."""
     tok_pair = p0_idx // Int32(5)
@@ -2210,14 +2211,17 @@ def run_xnorm_and_quant_task(
         kb = (chunk << Int32(3)) + (blk32 >> Int32(2))
         s_in_kb = blk32 & Int32(3)
         m_kb_base = (tok * Int32(LAYER_HIDDEN_K128) + kb) * Int32(4)
-        b12x_base = (m_kb_base + u_in_blk) * Int32(8) + s_in_kb * Int32(2)
-        st_global_u32(
-            ws_base + Int64(ws_off_y_fp8_b12x) + Int64(b12x_base) * Int64(4), p_lo
-        )
-        st_global_u32(
-            ws_base + Int64(ws_off_y_fp8_b12x) + Int64(b12x_base + Int32(1)) * Int64(4),
-            p_hi,
-        )
+        if cutlass.const_expr(emit_y_fp8_b12x):
+            b12x_base = (m_kb_base + u_in_blk) * Int32(8) + s_in_kb * Int32(2)
+            st_global_u32(
+                ws_base + Int64(ws_off_y_fp8_b12x) + Int64(b12x_base) * Int64(4), p_lo
+            )
+            st_global_u32(
+                ws_base
+                + Int64(ws_off_y_fp8_b12x)
+                + Int64(b12x_base + Int32(1)) * Int64(4),
+                p_hi,
+            )
         q_dst0 = (u_in_blk & Int32(1)) << Int32(1)
         hi_dst = u_in_blk >> Int32(1)
         ptx_lo = (m_kb_base + q_dst0) * Int32(8) + s_in_kb * Int32(2) + hi_dst
@@ -2279,6 +2283,7 @@ def run_gate_tile_full_tail(
     ws_off_phase0_ready: cutlass.Constexpr,
     ws_off_router_logits: cutlass.Constexpr,
     ws_off_router_arrive: cutlass.Constexpr,
+    emit_y_fp8_b12x: cutlass.Constexpr = True,
 ) -> None:
     """64-row BF16 Router GEMV with fused inline RMSNorm+MXFP8 (rb==0) on r8/r16 and 1-slot red4.
 
@@ -2402,19 +2407,22 @@ def run_gate_tile_full_tail(
                         | (cvt_f32_to_e4m3(y7 * inv_s) << Uint32(24))
                     )
                     m_kb_base = (tok * Int32(LAYER_HIDDEN_K128) + kb) * Int32(4)
-                    b12x_base = (m_kb_base + u_in_blk) * Int32(8) + s_in_kb * Int32(2)
-                    st_global_u32(
-                        ws_base
-                        + Int64(ws_off_y_fp8_b12x)
-                        + Int64(b12x_base) * Int64(4),
-                        p_lo,
-                    )
-                    st_global_u32(
-                        ws_base
-                        + Int64(ws_off_y_fp8_b12x)
-                        + Int64(b12x_base + Int32(1)) * Int64(4),
-                        p_hi,
-                    )
+                    if cutlass.const_expr(emit_y_fp8_b12x):
+                        b12x_base = (m_kb_base + u_in_blk) * Int32(8) + s_in_kb * Int32(
+                            2
+                        )
+                        st_global_u32(
+                            ws_base
+                            + Int64(ws_off_y_fp8_b12x)
+                            + Int64(b12x_base) * Int64(4),
+                            p_lo,
+                        )
+                        st_global_u32(
+                            ws_base
+                            + Int64(ws_off_y_fp8_b12x)
+                            + Int64(b12x_base + Int32(1)) * Int64(4),
+                            p_hi,
+                        )
                     ptx_lo = (
                         (m_kb_base + q_dst0) * Int32(8) + s_in_kb * Int32(2) + hi_dst
                     )

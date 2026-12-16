@@ -278,7 +278,10 @@ def test_tiny_decode_compile_key_specializes_swiglu_limit():
     assert plain.swiglu_limit is None
     assert limited.swiglu_limit == _LIMIT
     assert plain.__cache_key__ != limited.__cache_key__
-    assert plain.__cache_key__[:-1] == limited.__cache_key__[:-1]
+    assert plain.__cache_key__[:-2] == limited.__cache_key__[:-2]
+    assert plain.__cache_key__[-2] is None
+    assert limited.__cache_key__[-2] == _LIMIT
+    assert plain.__cache_key__[-1] == limited.__cache_key__[-1]
     assert phase2(int(_LIMIT)).__cache_key__ == limited.__cache_key__
     # FC1 is activation-free and keeps a single compile identity.
     phase1 = MoETinyDecodeKernelBackendPhase1()

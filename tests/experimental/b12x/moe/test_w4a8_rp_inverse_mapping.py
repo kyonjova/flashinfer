@@ -89,6 +89,7 @@ def test_rp_weight_inverse(rows: int, kdim: int, rot: int, half: int) -> None:
         size_n=rows,
         row_rotation=(rot or None),
         gated_half_rows=(half or None),
+        weight_pack="standard",
     )
     rp_flat = rp.reshape(-1).view(torch.int32)
     k_tiles = -(-kdim // 128)

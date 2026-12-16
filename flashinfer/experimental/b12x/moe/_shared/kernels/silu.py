@@ -6,6 +6,7 @@ from typing import Tuple
 
 from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
 from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.kernels.activations import (
     SWIGLUOAI_UNINTERLEAVE,
@@ -96,6 +97,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         w4a8_pdl: bool = False,
         w4a8_pdl_split: bool = False,
         w4a8_packed_m32: bool = False,
+        w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_exact_hadamard: bool = False,
@@ -146,6 +148,7 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             w4a8_pdl=w4a8_pdl,
             w4a8_pdl_split=w4a8_pdl_split,
             w4a8_packed_m32=w4a8_packed_m32,
+            w4a8_weight_pack=w4a8_weight_pack,
             trellis_bits=trellis_bits,
             trellis_intermediate_hadamard=trellis_intermediate_hadamard,
             trellis_exact_hadamard=trellis_exact_hadamard,
@@ -243,6 +246,7 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
         separate_w13_halves: bool = False,
         quant_recipe: str = "nvfp4",
         w4a8_repacked: bool = False,
+        w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
         direct_routing: bool = False,
         work_source: str = "materialized_queue",
         materialize_intermediate: bool = False,
@@ -268,6 +272,7 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
             separate_w13_halves=separate_w13_halves,
             quant_recipe=quant_recipe,
             w4a8_repacked=w4a8_repacked,
+            w4a8_weight_pack=w4a8_weight_pack,
             direct_routing=direct_routing,
             work_source=work_source,
             materialize_intermediate=materialize_intermediate,

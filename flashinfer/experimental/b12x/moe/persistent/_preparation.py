@@ -39,6 +39,7 @@ from .._shared.kernels.trellismx_persistent_layer import (
     launch_trellismx_pre_ffn,
     trellismx_persistent_layer_workspace_nbytes,
 )
+from .._shared.kernels.w4a8.weights import require_matching_w4a8_weight_pack
 from .._shared.kernels.w4a8_persistent_ffn import (
     compile_w4a8_persistent_ffn,
     launch_w4a8_persistent_ffn,
@@ -138,6 +139,7 @@ def compile_persistent(
                 fuse_post_mhc=query.fuse_post_mhc,
                 two_shot_w1_min=query.two_shot_w1_min,
                 inbox_max_rows=query.inbox_max_rows,
+                weight_pack=query.weight_pack,
             )
         elif query.kind == "w4a8_layer":
             compiled = compile_w4a8_persistent_layer(
@@ -158,6 +160,7 @@ def compile_persistent(
                 two_shot_w0_min=query.two_shot_w0_min,
                 two_shot_w1_min=query.two_shot_w1_min,
                 inbox_max_rows=query.inbox_max_rows,
+                weight_pack=query.weight_pack,
                 device=dev_idx,
             )
         elif query.kind == "trellismx_pre_ffn":
@@ -270,6 +273,13 @@ class _PersistentState:
         cfg = self.config
 
         if q.kind == "w4a8_ffn":
+            caller_pack = kwargs.pop("weight_pack", None)
+            if caller_pack is not None:
+                require_matching_w4a8_weight_pack(
+                    q.weight_pack,
+                    caller_pack,
+                    context="moe.persistent(w4a8_ffn)",
+                )
             return launch_w4a8_persistent_ffn(
                 **kwargs,
                 workspace=ws,
@@ -284,9 +294,17 @@ class _PersistentState:
                 allreduce_world_size=q.world_size,
                 two_shot_w1_min=q.two_shot_w1_min,
                 inbox_max_rows=q.inbox_max_rows,
+                weight_pack=q.weight_pack,
                 compiled=self.compiled,
             )
         if q.kind == "w4a8_layer":
+            caller_pack = kwargs.pop("weight_pack", None)
+            if caller_pack is not None:
+                require_matching_w4a8_weight_pack(
+                    q.weight_pack,
+                    caller_pack,
+                    context="moe.persistent(w4a8_layer)",
+                )
             return launch_w4a8_persistent_layer(
                 **kwargs,
                 mode=q.mode,
@@ -304,6 +322,7 @@ class _PersistentState:
                 two_shot_w0_min=q.two_shot_w0_min,
                 two_shot_w1_min=q.two_shot_w1_min,
                 inbox_max_rows=q.inbox_max_rows,
+                weight_pack=q.weight_pack,
                 compiled=self.compiled,
             )
         if q.kind == "trellismx_pre_ffn":

@@ -15,6 +15,10 @@ if TYPE_CHECKING:
 
 from .._shared.execution import MoEWeightPreparationPlan
 from .._shared.kernels.activations import is_gated_moe_activation
+from .._shared.kernels.w4a8.weights import (
+    W4A8_DEFAULT_WEIGHT_PACK,
+    normalize_w4a8_weight_pack,
+)
 from ._impl import (
     plan_b12x_fp4_moe_weights,
     prepare_b12x_fp4_moe_weights,
@@ -626,6 +630,7 @@ def prepare_weights(
     device: torch.device | str | None = None,
     staging: TrellisStaging | None = None,
     scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     allocate=None,
 ) -> PreparedExperts:
     """Materialize the in-memory representation selected by ``plan_weights``.
@@ -641,6 +646,7 @@ def prepare_weights(
         device=device,
         staging=staging,
         scale_scratch=scale_scratch,
+        w4a8_weight_pack=w4a8_weight_pack,
         allocate=allocate,
         scale_allocate=allocate,
     )
@@ -653,11 +659,13 @@ def _prepare_weights(
     device=None,
     staging=None,
     scale_scratch=None,
+    w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     allocate=None,
     scale_allocate=None,
 ):
     if not isinstance(plan, WeightPlan):
         raise TypeError("plan must be a WeightPlan")
+    resolved_w4a8_weight_pack = normalize_w4a8_weight_pack(w4a8_weight_pack)
     if (device is not None or staging is not None) and not isinstance(
         plan.source, TrellisSource
     ):
@@ -668,7 +676,11 @@ def _prepare_weights(
         from ._csf_preparation import prepare_online_csf_weights
 
         return prepare_online_csf_weights(
-            plan, weights, scale_scratch, allocate=allocate
+            plan,
+            weights,
+            scale_scratch,
+            allocate=allocate,
+            w4a8_weight_pack=resolved_w4a8_weight_pack,
         )
     if scale_scratch is not None:
         raise ValueError("scale_scratch requires a scale_compression plan")
@@ -682,8 +694,18 @@ def _prepare_weights(
             raise TypeError("Compressed expert weights require CSF checkpoint sources")
         from ._csf_preparation import prepare_csf_block_weights
 
-        return prepare_csf_block_weights(plan, weights, allocate=allocate)
+        return prepare_csf_block_weights(
+            plan,
+            weights,
+            allocate=allocate,
+            w4a8_weight_pack=resolved_w4a8_weight_pack,
+        )
     if isinstance(plan.source, PackedSource) and plan.source.format.value == "nrv1":
+        if resolved_w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                f"w4a8_weight_pack={resolved_w4a8_weight_pack!r} is only supported "
+                "for W4A8 QMMA-repacked expert weights"
+            )
         if not isinstance(weights, NRV1Weights):
             raise TypeError("NRV1 preparation requires NRV1Weights")
         prepared = prepare_b12x_nrv1_weights(
@@ -693,6 +715,11 @@ def _prepare_weights(
             allocate=allocate,
         )
     elif isinstance(plan.source, PackedSource) and plan.source.format.value == "nrv2":
+        if resolved_w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                f"w4a8_weight_pack={resolved_w4a8_weight_pack!r} is only supported "
+                "for W4A8 QMMA-repacked expert weights"
+            )
         if not isinstance(weights, NRV2Weights):
             raise TypeError("NRV2 preparation requires NRV2Weights")
         prepared = prepare_b12x_nrv2_weights(
@@ -705,6 +732,11 @@ def _prepare_weights(
         isinstance(plan.source, PackedSource)
         and plan.source.format.value in BLOCK_CODECS
     ):
+        if resolved_w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                f"w4a8_weight_pack={resolved_w4a8_weight_pack!r} is only supported "
+                "for W4A8 QMMA-repacked expert weights"
+            )
         if (
             not isinstance(weights, IQ2XSWeights)
             or weights.codec != plan.source.format.value
@@ -716,6 +748,11 @@ def _prepare_weights(
             plan=plan._impl, weights=weights, allocate=allocate
         )
     elif isinstance(plan.source, TrellisSource):
+        if resolved_w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
+            raise ValueError(
+                f"w4a8_weight_pack={resolved_w4a8_weight_pack!r} is only supported "
+                "for W4A8 QMMA-repacked expert weights"
+            )
         if plan.source.source_format == "trellismx":
             from .trellismx import TrellisMxPerExpertWeights, TrellisMxWeights
 
@@ -870,6 +907,7 @@ def _prepare_weights(
             immutable_input_scales=weights.immutable_input_scales,
             a1_gscale=input_scale,
             a2_gscale=intermediate_scale,
+            w4a8_weight_pack=resolved_w4a8_weight_pack,
             allocate=allocate,
             scale_allocate=scale_allocate,
         )
