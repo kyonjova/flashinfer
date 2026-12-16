@@ -649,3 +649,119 @@ def mxfp8_mm_bases(
         plan.handle,
     )
     return out_base
+
+
+@torch.library.custom_op(
+    "b12x::nvfp4_mm_bases_prepared", mutates_args=("out_base", "workspace_base")
+)
+def _nvfp4_mm_bases_prepared(
+    a_values_base: torch.Tensor,
+    a_scale_mma_base: torch.Tensor,
+    b_values_base: torch.Tensor,
+    b_scale_mma_base: torch.Tensor,
+    alpha: torch.Tensor,
+    out_base: torch.Tensor,
+    workspace_base: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    from b12x._lib.intrinsics.reference import as_grouped_scale_view
+
+    state = require_prepared(
+        plan_from_handle(plan_handle), "gemm.mm", a_values_base.device
+    )
+    query = state.query
+    if (
+        query.recipe != "nvfp4"
+        or query.output_mode != "provided"
+        or query.alpha_mode != "tensor"
+        or query.workspace_form != "provided"
+    ):
+        raise ValueError(
+            "NVFP4 physical-base launch requires a prepared tensor-alpha output plan"
+        )
+    if (
+        a_values_base.ndim != 2
+        or a_values_base.dtype != torch.uint8
+        or not a_values_base.is_contiguous()
+        or b_values_base.ndim != 2
+        or b_values_base.dtype != torch.uint8
+        or not b_values_base.is_contiguous()
+        or alpha.dtype != torch.float32
+        or alpha.numel() != 1
+        or out_base.shape != (a_values_base.shape[0], b_values_base.shape[0])
+        or out_base.dtype != torch.bfloat16
+        or not out_base.is_contiguous()
+        or workspace_base.dtype != torch.uint8
+        or workspace_base.ndim != 1
+        or not workspace_base.is_contiguous()
+        or workspace_base.numel() % 4
+    ):
+        raise ValueError(
+            "NVFP4 physical-base operands differ from the prepared dense layout"
+        )
+    m, half_k = (int(size) for size in a_values_base.shape)
+    n = int(b_values_base.shape[0])
+    if int(b_values_base.shape[1]) != half_k:
+        raise ValueError("NVFP4 physical-base operands require matching K")
+    k = half_k * 2
+    sfa = as_grouped_scale_view(a_scale_mma_base.view(torch.uint8).reshape(1, -1), m, k)
+    sfb = as_grouped_scale_view(b_scale_mma_base.view(torch.uint8).reshape(1, -1), n, k)
+    state.run(
+        a_values_base.view(m, half_k, 1),
+        sfa,
+        b_values_base.view(n, half_k, 1),
+        sfb,
+        alpha.reshape(1),
+        out_base.view(m, n, 1),
+        workspace_base.view(torch.float32),
+        torch.bfloat16,
+        None,
+    )
+
+
+@_nvfp4_mm_bases_prepared.register_fake
+def _nvfp4_mm_bases_prepared_fake(
+    a_values_base,
+    a_scale_mma_base,
+    b_values_base,
+    b_scale_mma_base,
+    alpha,
+    out_base,
+    workspace_base,
+    plan_handle,
+) -> None:
+    del (
+        a_values_base,
+        a_scale_mma_base,
+        b_values_base,
+        b_scale_mma_base,
+        alpha,
+        out_base,
+        workspace_base,
+        plan_handle,
+    )
+
+
+def nvfp4_mm_bases(
+    a_values_base: torch.Tensor,
+    a_scale_mma_base: torch.Tensor,
+    b_values_base: torch.Tensor,
+    b_scale_mma_base: torch.Tensor,
+    alpha: torch.Tensor,
+    out_base: torch.Tensor,
+    workspace_base: torch.Tensor,
+    *,
+    plan: Plan,
+) -> torch.Tensor:
+    """Execute a prepared CuTe NVFP4 GEMM from caller-owned physical bases."""
+    _nvfp4_mm_bases_prepared(
+        a_values_base,
+        a_scale_mma_base,
+        b_values_base,
+        b_scale_mma_base,
+        alpha,
+        out_base,
+        workspace_base,
+        plan.handle,
+    )
+    return out_base

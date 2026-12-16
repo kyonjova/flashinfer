@@ -10,6 +10,19 @@ from b12x.preparation.types import require_prepared
 
 from ..._lib.gating import default_is_supported
 from . import META
+from ._fused_act_nvfp4 import (
+    FusedActNvfp4Kernel,
+    clear_fused_act_nvfp4_cache,
+    compile_fused_act_nvfp4,
+    fused_act_nvfp4_scale_shape,
+    launch_fused_act_nvfp4,
+)
+from ._fused_act_prep import (
+    FusedActCaps,
+    FusedActNvfp4Query,
+    plan_fused_act,
+    run_fused_act,
+)
 from ._impl import (
     BF16ToFP4TMAOutputs as Outputs,
 )
@@ -18,6 +31,8 @@ from ._impl import (
 )
 from ._preparation import plan
 from ._tuning import TUNING, Nvfp4QuantizationConfig, Nvfp4QuantizationQuery
+
+SUPPORTS_FUSED_ACT_NVFP4 = True
 
 
 def allocate_outputs(plan: Plan, *, device: torch.device | str = "cuda") -> Outputs:
@@ -39,18 +54,14 @@ def run(
     state.run(x, global_scale, outputs)
 
 
+def clear_caches() -> None:
+    """Clear compiled fused activation + NVFP4 caches."""
+    clear_fused_act_nvfp4_cache()
+
+
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
     return default_is_supported(device, requires=META.requires)
 
 
-__all__ = [
-    "Outputs",
-    "Plan",
-    "Nvfp4QuantizationConfig",
-    "Nvfp4QuantizationQuery",
-    "plan",
-    "allocate_outputs",
-    "run",
-    "is_supported",
-]
+__all__ = list(META.entry_points)

@@ -31,6 +31,7 @@ _OP_MODULES = (
     "paged_decode",
     "paged_kv_write",
     "paged_nvfp4",
+    "fused_rope_nvfp4_kv",
     "dense_mla",
     "sparse_mla",
     "compressed_sparse_mla",

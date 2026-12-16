@@ -17,6 +17,21 @@ from ...gemm._shared.wo_mxfp8 import (
     quantize_mxfp8_rows_torch,
 )
 from . import META
+from ._fused_act_mxfp8 import (
+    FusedActMxfp8Kernel,
+    clear_fused_act_mxfp8_cache,
+    compile_fused_act_mxfp8,
+    fused_act_mxfp8_input_width,
+    fused_act_mxfp8_scale_shape,
+    fused_act_mxfp8_supported,
+    launch_fused_act_mxfp8,
+)
+from ._fused_act_prep import (
+    FusedActCaps,
+    FusedActMxfp8Query,
+    plan_fused_act,
+    run_fused_act,
+)
 from ._preparation import (
     Mxfp8Config,
     Mxfp8Query,
@@ -25,6 +40,8 @@ from ._preparation import (
     quantize_dense_rows,
     quantize_rows,
 )
+
+SUPPORTS_FUSED_ACT_MXFP8 = True
 
 
 def dense_rows_storage_shapes(
@@ -118,27 +135,14 @@ def dense_scale_view_from_storage(
     return scale_mma_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
 
 
+def clear_caches() -> None:
+    """Clear compiled fused activation + MXFP8 caches."""
+    clear_fused_act_mxfp8_cache()
+
+
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
     return default_is_supported(device, requires=META.requires)
 
 
-__all__ = [
-    "Mxfp8Config",
-    "Mxfp8Query",
-    "MXFP8Rows",
-    "dense_rows_storage_shapes",
-    "dense_rows_from_bases",
-    "dense_scale_storage",
-    "dense_scale_view_from_storage",
-    "dequantize_mxfp8_rows_torch",
-    "materialize_mxfp8_scale_rows",
-    "plan",
-    "query_from_call",
-    "quantize_mxfp8_rows_cute",
-    "quantize_mxfp8_rows_torch",
-    "quantize_rows",
-    "quantize_dense_rows",
-    "swiglu_quantize_rows",
-    "is_supported",
-]
+__all__ = list(META.entry_points)

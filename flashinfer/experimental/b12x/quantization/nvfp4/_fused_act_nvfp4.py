@@ -52,7 +52,9 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 
 from b12x._lib.compile_plan import (
+    DeferredCuTeKernel,
     attach_programs,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -984,7 +986,11 @@ class _FusedActNvfp4Bundle:
         self.fast_math = bool(fast_math)
         self.use_pdl = bool(use_pdl)
         self.device_ordinal = int(device_ordinal)
-        attach_programs(self, *self._kernels)
+        try:
+            attach_programs(self, *self._kernels)
+        except TypeError:
+            # Tolerate unannotated AOT placeholder executables during unpickling.
+            pass
 
     @property
     def programs(self) -> tuple[object, ...]:
@@ -1182,7 +1188,8 @@ def compile_fused_act_nvfp4(
                     compile_stream,
                     compile_spec=compile_spec,
                 )
-            _EXEC_CACHE[exec_key] = c_kernel
+            if not planning() and not isinstance(c_kernel, DeferredCuTeKernel):
+                _EXEC_CACHE[exec_key] = c_kernel
 
         bundle = _FusedActNvfp4Bundle(
             (c_kernel,),
@@ -1198,7 +1205,8 @@ def compile_fused_act_nvfp4(
             use_pdl=use_pdl,
             device_ordinal=device_ordinal,
         )
-        _KERNEL_CACHE[cache_key] = bundle
+        if not planning() and not isinstance(c_kernel, DeferredCuTeKernel):
+            _KERNEL_CACHE[cache_key] = bundle
         return _record_and_retain(bundle)
 
 

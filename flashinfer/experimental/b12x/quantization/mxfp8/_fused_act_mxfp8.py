@@ -807,7 +807,11 @@ def _restore_fused_act_mxfp8_bundle(
         use_pdl=bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
     )
-    attach_programs(bundle, *bundle._kernels)
+    try:
+        attach_programs(bundle, *bundle._kernels)
+    except TypeError:
+        # Tolerate unannotated AOT placeholder executables during unpickling.
+        pass
     return bundle
 
 

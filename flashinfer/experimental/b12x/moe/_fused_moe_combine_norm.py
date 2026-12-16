@@ -45,6 +45,13 @@ def is_supported(device=None) -> bool:
     return default_is_supported(device)
 
 
+def clear_fused_moe_combine_norm_cache() -> None:
+    """Clear in-process compiled executable and warm-state caches."""
+    with _LOCK:
+        _CACHE.clear()
+        _WARMED.clear()
+
+
 class _FusedMoeExit:
     def __init__(
         self,

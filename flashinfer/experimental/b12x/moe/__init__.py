@@ -17,7 +17,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("fused_moe", "ep_moe", "situ_moe", "persistent")
+_OP_MODULES = ("fused_moe", "combine_norm", "ep_moe", "situ_moe", "persistent")
 _SUBMODULES = _OP_MODULES
 
 

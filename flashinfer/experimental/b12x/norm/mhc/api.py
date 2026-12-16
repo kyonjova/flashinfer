@@ -84,7 +84,23 @@ from ._split_lagged import (
     supports_cluster_allreduce_post_y_norm,
     supports_split_lagged,
 )
+from ._combine_norm_prep import (
+    FusedMhcCombineNormMxfp8Caps,
+    FusedMhcCombineNormMxfp8Query,
+    plan_combine_norm_mxfp8,
+    run_combine_norm_mxfp8,
+)
+from ._fused_mhc_combine_norm_mxfp8 import (
+    FusedMhcCombineNormMxfp8Kernel,
+    clear_fused_mhc_combine_norm_mxfp8_cache,
+    compile_fused_mhc_combine_norm_mxfp8,
+    fused_mhc_combine_norm_mxfp8_supported,
+    launch_fused_mhc_combine_norm_mxfp8,
+    mxfp8_scale_nbytes,
+)
 from . import META
+
+SUPPORTS_FUSED_MHC_COMBINE_NORM_MXFP8 = True
 
 _PREPARED_IMPL_DISPATCH = {
     "pre": _b12x_mhc_pre_impl,
@@ -107,61 +123,14 @@ def bind(plan: Plan, **kwargs) -> Binding:
     return state.bind(plan=plan, **kwargs)
 
 
+def clear_caches() -> None:
+    """Clear compiled fused mHC combine+norm+MXFP8 caches."""
+    clear_fused_mhc_combine_norm_mxfp8_cache()
+
+
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
     return default_is_supported(device, requires=META.requires)
 
 
-__all__ = [
-    "Caps",
-    "Plan",
-    "Binding",
-    "MhcConfig",
-    "MhcQuery",
-    "plan",
-    "bind",
-    "run_pre",
-    "run_post",
-    "run_post_pre",
-    "run_collapse",
-    "MIXES",
-    "MULT",
-    "PARTIALS",
-    "DEFAULT_SPLIT_K",
-    "DEFAULT_BLOCK_K",
-    "DEFAULT_BLOCK_H",
-    "CLUSTER_AR_MHC_MAX_TOKENS",
-    "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18",
-    "NONLAGGED_AR_MHC_MAX_TOKENS",
-    "NONLAGGED_AR_MHC_PARTIAL_COLS",
-    "ReadOnlyFnFusedM18",
-    "SPLIT_LAGGED_FUSED_MAX_TOKENS",
-    "SPLIT_LAGGED_MAX_TOKENS",
-    "bound_op",
-    "bound_mxfp8_op",
-    "cluster_allreduce_cluster_size",
-    "cluster_allreduce_transport",
-    "compile_cluster_allreduce_post_y_norm",
-    "compile_cluster_post_y_norm",
-    "compile_nonlagged_allreduce_mhc",
-    "compile_readonly_fn_sinkhorn",
-    "mhc_posty_early_pdl_enabled",
-    "mhc_ro_k_steps",
-    "nonlagged_ar_mhc_partials_shape",
-    "nonlagged_ar_mhc_tile_and_splits",
-    "oneshot_channel_sentinel_params",
-    "post_op",
-    "post_pre_inplace",
-    "post_pre_lagged_inplace",
-    "post_pre_lagged_inplace_mxfp8",
-    "readonly_fn_fused_m18_grid_ctas",
-    "run_prepared",
-    "split_lagged_cluster_size",
-    "split_lagged_partials_shape",
-    "supports_cluster_allreduce_post_y_norm",
-    "supports_fused_finalize_mxfp8",
-    "supports_inplace_post_pre",
-    "supports_nonlagged_allreduce_mhc",
-    "supports_split_lagged",
-    "is_supported",
-]
+__all__ = list(META.entry_points)

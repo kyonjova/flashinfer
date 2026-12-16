@@ -66,6 +66,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
     attach_programs,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -1275,7 +1276,11 @@ class _FusedMhcCombineNormMxfp8Bundle:
     device_ordinal: int
 
     def __post_init__(self) -> None:
-        attach_programs(self, *self._kernels)
+        try:
+            attach_programs(self, *self._kernels)
+        except TypeError:
+            # Tolerate unannotated AOT placeholder executables during unpickling.
+            pass
 
     @property
     def programs(self) -> tuple[object, ...]:
@@ -1540,7 +1545,8 @@ def compile_fused_mhc_combine_norm_mxfp8(
                     else cuda.CUstream(0),
                     compile_spec=compile_spec,
                 )
-            _EXEC_CACHE[exec_key] = c_kernel
+            if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+                _EXEC_CACHE[exec_key] = c_kernel
 
         bundle = _FusedMhcCombineNormMxfp8Bundle(
             _kernels=(c_kernel,),
@@ -1559,7 +1565,8 @@ def compile_fused_mhc_combine_norm_mxfp8(
             use_pdl=kernel.use_pdl,
             device_ordinal=device_ordinal,
         )
-        _KERNEL_CACHE[bundle_key] = bundle
+        if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+            _KERNEL_CACHE[bundle_key] = bundle
         _record_and_retain(bundle)
         return bundle
 

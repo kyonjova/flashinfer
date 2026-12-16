@@ -82,6 +82,14 @@ and **8 B for `D in (128, 256, 512)`**) for vectorized `cp.async` / coalesced lo
   existing 2-tensor `b12x::paged_kv_write` schema untouched for BF16/FP8) and
   `paged_decode.write_kv()` support both `nvfp4_4o6k` and `nvfp4_4o6kv`
   end-to-end.
+- **Fused QK-Norm + RoPE + NVFP4 KV write (`b12x.attention.fused_rope_nvfp4_kv`):**
+  Single-launch SM120/SM121 producer (`FusedQKNormRopeNvfp4KvWriteKernel`,
+  dispatching through `@torch.library.custom_op("b12x::fused_rope_nvfp4_kv_write",
+  mutates_args=("q_out", "k_cache", "k_scales", "v_cache", "v_scales"))`) for
+  symmetric `head_dim in (64, 128, 256)` and `page_size in (16, 32, 64, 128)`.
+  Applies optional headwise Q/K RMSNorm and half-split or interleaved RoPE,
+  writes BF16 `q_out`, and writes the identical 4-tensor `nvfp4_4o6k` /
+  `nvfp4_4o6kv` paged KV layout consumed by `paged_decode` and `paged_nvfp4`.
 - **Decode / verify (`b12x.attention.paged_decode`):**
   Shared `PagedDecodeKernel` (`paged_decode/_kernel.py`) specialized via
   `const_expr` for `Caps(kv_dtype="nvfp4_4o6k" | "nvfp4_4o6kv", ...)` across
