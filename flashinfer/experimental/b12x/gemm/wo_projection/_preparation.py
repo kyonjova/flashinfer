@@ -10,7 +10,11 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.dsmem import _is_no_compile_phase, sm120_dsmem_context_key
+from b12x._lib.utils.dsmem import (
+    _is_no_compile_phase,
+    get_active_sm_count,
+    sm120_dsmem_context_key,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
@@ -21,8 +25,10 @@ from .._shared.wo_mxfp8 import (
 from ._tuning import TUNING, WoProjectionQuery
 
 
-def _wo_a16_context_key(ordinal, *, pdl_env_var):
+def _wo_a16_context_key(ordinal, *, pdl_env_var, explicit_dsmem: bool = False):
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+    if explicit_dsmem and not dsmem_key[0]:
+        dsmem_key = (True, get_active_sm_count(ordinal))
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
         dsmem_key,
@@ -30,9 +36,13 @@ def _wo_a16_context_key(ordinal, *, pdl_env_var):
     )
 
 
-def _wo_a16_woa_context_key(ordinal, *args):
-    del args
-    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_WO_TC_GEMV_PDL")
+def _wo_a16_woa_context_key(ordinal, *args, **kwargs):
+    use_dsmem = kwargs.get("use_dsmem", args[11] if len(args) > 11 else None)
+    return _wo_a16_context_key(
+        ordinal,
+        pdl_env_var="B12X_WO_TC_GEMV_PDL",
+        explicit_dsmem=use_dsmem is True,
+    )
 
 
 @program_cache(scope="preparation", context_key=_wo_a16_woa_context_key)
@@ -71,9 +81,13 @@ def compile_a16_wo_a(
     )
 
 
-def _wo_a16_wob_context_key(ordinal, *args):
-    del args
-    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_MXFP8_TC_GEMV_PDL")
+def _wo_a16_wob_context_key(ordinal, *args, **kwargs):
+    use_dsmem = kwargs.get("use_dsmem", args[7] if len(args) > 7 else None)
+    return _wo_a16_context_key(
+        ordinal,
+        pdl_env_var="B12X_MXFP8_TC_GEMV_PDL",
+        explicit_dsmem=use_dsmem is True,
+    )
 
 
 @program_cache(scope="preparation", context_key=_wo_a16_wob_context_key)
@@ -295,6 +309,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         return fused[key]
 
     ordinary = {}
+    planned_a16_bytes = {}
 
     def ordinary_states(config, device):
         key = (
@@ -455,46 +470,52 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             ordinary[key] = (a_lowering, b_lowering)
         return ordinary[key]
 
+    def _a16_planned_dsmem(config, ordinal):
+        from b12x.gemm.blockscaled._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
+        from ._tc_gemv import grouped_woa_auto_dsmem
+
+        woa_uses_dsmem = config.wo_a_split_k > 1 and (
+            bool(config.wo_a_dsmem)
+            if config.wo_a_dsmem is not None
+            else grouped_woa_auto_dsmem(
+                ordinal,
+                caps.groups,
+                caps.rank,
+                caps.group_width,
+                caps.max_tokens,
+                config.wo_a_split_k,
+                config.wo_a_warps,
+            )
+        )
+        k_b = caps.groups * caps.rank
+        wob_uses_dsmem = config.wo_b_split_k > 1 and (
+            bool(config.wo_b_dsmem)
+            if config.wo_b_dsmem is not None
+            else _mxfp8_tc_gemv_auto_dsmem(
+                ordinal,
+                caps.hidden,
+                config.wo_b_split_k,
+                config.decode_tile_n,
+                max_rows=caps.max_tokens,
+                warps=config.wo_b_warps,
+                in_features=k_b,
+                padded_k=k_b,
+            )
+        )
+        return woa_uses_dsmem, wob_uses_dsmem
+
     def memory(config, device):
         if config.backend == "a16_tc_gemv":
             from b12x._lib.scratch import scratch_buffer_spec
-            from b12x.gemm.blockscaled._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
-            from ._tc_gemv import grouped_woa_auto_dsmem
 
-            woa_uses_dsmem = config.wo_a_split_k > 1 and (
-                bool(config.wo_a_dsmem)
-                if config.wo_a_dsmem is not None
-                else grouped_woa_auto_dsmem(
-                    device.ordinal,
-                    caps.groups,
-                    caps.rank,
-                    caps.group_width,
-                    caps.max_tokens,
-                    config.wo_a_split_k,
-                    config.wo_a_warps,
-                )
-            )
-            k_b = caps.groups * caps.rank
-            wob_uses_dsmem = config.wo_b_split_k > 1 and (
-                bool(config.wo_b_dsmem)
-                if config.wo_b_dsmem is not None
-                else _mxfp8_tc_gemv_auto_dsmem(
-                    device.ordinal,
-                    caps.hidden,
-                    config.wo_b_split_k,
-                    config.decode_tile_n,
-                    max_rows=caps.max_tokens,
-                    warps=config.wo_b_warps,
-                    in_features=k_b,
-                    padded_k=k_b,
-                )
-            )
+            woa_uses_dsmem, wob_uses_dsmem = _a16_planned_dsmem(config, device.ordinal)
             layout = _a16_wo_scratch_layout(
                 caps,
                 config,
                 woa_use_dsmem=woa_uses_dsmem,
                 wob_use_dsmem=wob_uses_dsmem,
             )
+            planned_a16_bytes[(config, device.ordinal)] = layout.total_bytes
             scratch = (
                 scratch_buffer_spec(
                     "wo_projection.a16_scratch",
@@ -627,6 +648,35 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             wob_uses_dsmem = bool(
                 config.wo_b_split_k > 1 and getattr(b_fn, "use_dsmem", False)
             )
+            actual_layout = _a16_wo_scratch_layout(
+                caps,
+                config,
+                woa_use_dsmem=woa_uses_dsmem,
+                wob_use_dsmem=wob_uses_dsmem,
+            )
+            planned_budget = planned_a16_bytes.get((config, device.ordinal))
+            if planned_budget is None and (
+                config.wo_a_split_k > 1 or config.wo_b_split_k > 1
+            ):
+                planned_woa_dsmem, planned_wob_dsmem = _a16_planned_dsmem(
+                    config, device.ordinal
+                )
+                planned_budget = _a16_wo_scratch_layout(
+                    caps,
+                    config,
+                    woa_use_dsmem=planned_woa_dsmem,
+                    wob_use_dsmem=planned_wob_dsmem,
+                ).total_bytes
+            if (
+                planned_budget is not None
+                and actual_layout.total_bytes > planned_budget
+            ):
+                raise RuntimeError(
+                    "WO A16 TC-GEMV DSMEM cluster launch failed live occupancy "
+                    f"validation and requires {actual_layout.total_bytes} scratch bytes "
+                    f"after planning {planned_budget}; retry with "
+                    "B12X_TC_GEMV_DSMEM_SPLIT=0"
+                )
             return _PreparedWO(
                 _A16WOScratchState(
                     caps,

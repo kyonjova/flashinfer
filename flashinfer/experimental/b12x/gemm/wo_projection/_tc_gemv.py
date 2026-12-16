@@ -1390,7 +1390,9 @@ def compile_grouped_woa_tc_gemv(
                     resolved_pdl,
                     False,
                 )
-            raise RuntimeError(
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
                 f"Compiled GroupedWoaTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
             )
     return launcher

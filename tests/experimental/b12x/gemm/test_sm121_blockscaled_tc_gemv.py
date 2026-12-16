@@ -1033,3 +1033,84 @@ def test_mxfp8_tc_gemv_single_wave_dsmem_validation_uses_actual_smem_gpu(
         assert fn_woa.use_dsmem is True
         assert fn_woa.dynamic_smem_bytes == expected_smem
         assert observed == [(expected_smem, expected_smem, n_blocks, True)]
+
+
+def test_sm121_audit_dsmem_true_sm_count_gating_and_candidate_ineligible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit DSMEM True candidates respect sm_count >= split_k and occupancy failures raise CandidateResourceIneligibleError."""
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+    from b12x.preparation import DeviceIdentity
+    from b12x.preparation.types import CandidateResourceIneligibleError
+
+    q = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=1152,
+        source_contiguous=True,
+        autotune_effort="audit",
+    )
+    sm121_2sm = DeviceIdentity("nvidia", (12, 1), 2, "Synthetic SM121 2SM")
+    choices_2sm = {c for _, c in TUNING.choices(q, sm121_2sm)}
+    assert any(
+        c.a16_backend == "tc_gemv" and c.split_k == 2 and c.tc_gemv_dsmem is True
+        for c in choices_2sm
+    )
+    assert not any(
+        c.a16_backend == "tc_gemv" and c.split_k == 4 and c.tc_gemv_dsmem is True
+        for c in choices_2sm
+    )
+    sm121_1sm = DeviceIdentity("nvidia", (12, 1), 1, "Synthetic SM121 1SM")
+    choices_1sm = {c for _, c in TUNING.choices(q, sm121_1sm)}
+    assert not any(
+        c.a16_backend == "tc_gemv" and c.tc_gemv_dsmem is True for c in choices_1sm
+    )
+
+    dummy = SimpleNamespace(use_dsmem=True, dynamic_smem_bytes=2048)
+    monkeypatch.setattr(bs_tc, "sm120_dsmem_cluster_feasible", lambda *_a, **_kw: True)
+    monkeypatch.setattr(wo_tc, "sm120_dsmem_cluster_feasible", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        bs_tc, "_compile_mxfp8_tc_gemv_cached", lambda *_a, **_kw: dummy
+    )
+    monkeypatch.setattr(
+        bs_tc, "_compile_mxfp8_tc_gemv_rope_cached", lambda *_a, **_kw: dummy
+    )
+    monkeypatch.setattr(
+        wo_tc, "_compile_grouped_woa_tc_gemv_cached", lambda *_a, **_kw: dummy
+    )
+    monkeypatch.setattr(
+        bs_tc, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(
+        wo_tc, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+
+    with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+        bs_tc.compile_mxfp8_tc_gemv(
+            0, 1152, 5120, 5120, 8, 4, 4, 16, use_pdl=False, use_dsmem=True
+        )
+    with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+        bs_tc.compile_mxfp8_tc_gemv_rope(
+            0,
+            1024,
+            5120,
+            5120,
+            8,
+            4,
+            4,
+            16,
+            head_dim=128,
+            rope_dim=64,
+            use_pdl=False,
+            use_dsmem=True,
+        )
+    with pytest.raises(CandidateResourceIneligibleError, match="cannot launch"):
+        wo_tc.compile_grouped_woa_tc_gemv(
+            0, 2, 1024, 4096, 8, 4, 4, use_pdl=False, use_dsmem=True
+        )

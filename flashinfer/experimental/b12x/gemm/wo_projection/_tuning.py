@@ -450,6 +450,8 @@ def _validate(query, config, device):
             or type(config.wo_a_split_k) is not int
             or config.wo_a_split_k not in (1, 2, 4)
             or (query.group_width // 64) % config.wo_a_split_k != 0
+            # Explicit overrides permit wo_b_split_k=2 / wo_*_dsmem across legal
+            # decode_tile_n and non-SM121 devices, broader than SM121 candidate search.
             or type(config.wo_b_split_k) is not int
             or config.wo_b_split_k not in (1, 2)
             or ((query.groups * query.rank) // 64) % config.wo_b_split_k != 0
@@ -829,8 +831,10 @@ def _default(query, device):
     if use_inv_rope_a16 or _sm121_plain_a16_default_eligible(query, device):
         if _is_sm121(device):
             # On 48-SM SM121 (GB10), decode_tile_n=16 avoids halving WO-B CTA count
-            # at M >= 25, wo_b_split_k=2 (auto-DSMEM) keeps WO-B split-K enabled
-            # for K_b >= 2048, and keeping wo_a_warps=8 up to M=24 (or when WO-A has
+            # at M >= 25, wo_b_split_k=2 enables split-K for K_b >= 2048 (auto-DSMEM
+            # on full-device SM121, falling back to non-DSMEM split_k=2 via the
+            # aliased scratch tail under B12X_TC_GEMV_DSMEM_SPLIT=0 or partitioned
+            # green contexts), and keeping wo_a_warps=8 up to M=24 (or when WO-A has
             # <= 64 CTAs and cannot fill 2 CTAs/SM across 48 SMs) hides LPDDR5x latency.
             wo_a_ctas = query.groups * (query.rank // 16)
             k_b = query.groups * query.rank
@@ -920,7 +924,8 @@ def _parameters(query, device):
     from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
 
     race_wo_variants = dense_geo is not None
-    sm_c = _device_sm_count(device) or 188
+    raw_sm_count = _device_sm_count(device)
+    sm_c = raw_sm_count or 188
     a_has_sk = (
         race_wo_variants
         and (128, 256) in dense_geo["a_tiles"]
@@ -1073,12 +1078,20 @@ def _parameters(query, device):
             if choice["wo_a_split_k"] == 1:
                 if choice["wo_a_dsmem"] is not None:
                     return False
-            elif choice["wo_a_dsmem"] not in (None, False, True):
+            elif (
+                choice["wo_a_dsmem"] is True
+                and raw_sm_count > 0
+                and raw_sm_count < choice["wo_a_split_k"]
+            ):
                 return False
             if choice["wo_b_split_k"] == 1:
                 if choice["wo_b_dsmem"] is not None:
                     return False
-            elif choice["wo_b_dsmem"] not in (None, False, True):
+            elif (
+                choice["wo_b_dsmem"] is True
+                and raw_sm_count > 0
+                and raw_sm_count < choice["wo_b_split_k"]
+            ):
                 return False
         elif choice["wo_a_dsmem"] is not None or choice["wo_b_dsmem"] is not None:
             return False

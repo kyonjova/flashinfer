@@ -564,6 +564,7 @@ def test_mxfp8_tc_gemv_no_global_loads_before_pdl_wait_ast() -> None:
 
     global_load_names = {
         "_load_weight_v8_u32",
+        "_load_weight_v8_u32_checked",
         "_load_weight_v4_u32",
         "_load_u8",
         "_load_v4_u32",

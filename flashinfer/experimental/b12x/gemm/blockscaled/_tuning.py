@@ -1319,6 +1319,8 @@ def _validate_config(query, config, device):
                 else config.mma_warps not in valid_kwarp_warps
             )
             or config.dense_config is not None
+            # Explicit overrides allow tc_gemv_dsmem across MXFP8 split_k in (2, 4)
+            # (including tile_n=32 or non-SM121), broader than SM121 candidate search.
             or (
                 config.tc_gemv_dsmem is not None
                 and (
@@ -1734,7 +1736,16 @@ def _tuning_parameters(query, device):
                     return parameters["mma_warps"] in (4, 8)
                 sm121_n16 = _is_sm121_device(device) and parameters["tile_n"] == 16
                 if sm121_n16 and parameters["split_k"] in (2, 4):
-                    if parameters["tc_gemv_dsmem"] not in (None, False, True):
+                    dev_sm_count = (
+                        int(device.sm_count)
+                        if device is not None and device.sm_count
+                        else 0
+                    )
+                    if (
+                        parameters["tc_gemv_dsmem"] is True
+                        and dev_sm_count > 0
+                        and dev_sm_count < parameters["split_k"]
+                    ):
                         return False
                 elif parameters["tc_gemv_dsmem"] is not None:
                     return False

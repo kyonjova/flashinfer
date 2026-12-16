@@ -421,6 +421,8 @@ def sm120_dsmem_auto_enabled(
         stream=stream,
     ):
         return False
+    # Conservative upper bound shared across all four TC-GEMV families; actual
+    # per-kernel SharedStorage bytes are validated in validate_launcher_dsmem_cluster.
     smem_bytes = dsmem_partials_smem_bytes(warps, max_rows, n_tiles)
     ctas_per_sm = estimate_dsmem_ctas_per_sm(
         device,

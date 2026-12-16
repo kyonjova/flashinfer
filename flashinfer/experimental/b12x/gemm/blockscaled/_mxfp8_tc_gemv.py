@@ -1879,7 +1879,9 @@ def compile_mxfp8_tc_gemv(
                     resolved_pdl,
                     False,
                 )
-            raise RuntimeError(
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
                 f"Compiled MXFP8MultiRowTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
             )
     return launcher
@@ -2153,7 +2155,9 @@ def compile_mxfp8_tc_gemv_rope(
                     resolved_pdl,
                     False,
                 )
-            raise RuntimeError(
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
                 f"Compiled MXFP8MultiRowTCGemvKernel (rope) cannot launch cluster_size={split_k} on device {ordinal}"
             )
     return launcher
