@@ -121,29 +121,194 @@ def _is_literal_false(expr: ast.AST) -> bool:
     return isinstance(expr, ast.Constant) and expr.value is False
 
 
+def _extract_class_init_attr_classes(
+    cls: ast.ClassDef, known_classes: set[str]
+) -> dict[str, str]:
+    """Map ``self.<attr>`` assigned from ``ClassName(...)`` in ``__init__``."""
+    init_fn = next(
+        (
+            item
+            for item in cls.body
+            if isinstance(item, ast.FunctionDef) and item.name == "__init__"
+        ),
+        None,
+    )
+    if init_fn is None:
+        return {}
+    attr_classes: dict[str, str] = {}
+    for node in ast.walk(init_fn):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        callee = _call_attr_name(node.value)
+        if callee not in known_classes:
+            continue
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+            ):
+                attr_classes[target.attr] = callee
+    return attr_classes
+
+
+def _collect_self_attr_refs(expr: ast.AST) -> set[str]:
+    if (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "self"
+    ):
+        return {expr.attr}
+    if isinstance(expr, ast.IfExp):
+        return _collect_self_attr_refs(expr.body) | _collect_self_attr_refs(expr.orelse)
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        refs: set[str] = set()
+        for elt in expr.elts:
+            refs |= _collect_self_attr_refs(elt)
+        return refs
+    return set()
+
+
+def _collect_local_attr_class_aliases(
+    fn: ast.FunctionDef, attr_classes: dict[str, str]
+) -> dict[str, set[str]]:
+    """Map local names assigned from ``self.<attr>`` to their helper class names."""
+    if not attr_classes:
+        return {}
+    aliases: dict[str, set[str]] = {}
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Assign):
+            continue
+        cls_names = {
+            attr_classes[attr]
+            for attr in _collect_self_attr_refs(node.value)
+            if attr in attr_classes
+        }
+        if not cls_names:
+            continue
+        for lhs in node.targets:
+            if isinstance(lhs, ast.Name):
+                aliases.setdefault(lhs.id, set()).update(cls_names)
+    return aliases
+
+
+def _build_class_index(
+    trees: list[ast.AST],
+) -> tuple[dict[str, dict[str, ast.FunctionDef]], dict[str, dict[str, str]]]:
+    """Index unambiguous class method tables and ``__init__`` helper-class attributes."""
+    counts: dict[str, int] = {}
+    classes: list[ast.ClassDef] = []
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                counts[node.name] = counts.get(node.name, 0) + 1
+                classes.append(node)
+    class_methods: dict[str, dict[str, ast.FunctionDef]] = {}
+    for cls in classes:
+        if counts[cls.name] != 1:
+            continue
+        class_methods[cls.name] = {
+            item.name: item for item in cls.body if isinstance(item, ast.FunctionDef)
+        }
+    known_classes = set(class_methods)
+    class_attr_classes = {
+        cls.name: _extract_class_init_attr_classes(cls, known_classes)
+        for cls in classes
+        if counts[cls.name] == 1
+    }
+    return class_methods, class_attr_classes
+
+
+def _resolve_helper_calls(
+    call: ast.Call,
+    *,
+    owner_name: str,
+    methods: dict[str, ast.FunctionDef],
+    attr_classes: dict[str, str],
+    local_aliases: dict[str, set[str]],
+    class_methods: dict[str, dict[str, ast.FunctionDef]],
+    class_attr_classes: dict[str, dict[str, str]],
+) -> list[tuple[str, ast.FunctionDef, dict[str, ast.FunctionDef], dict[str, str]]]:
+    if not isinstance(call.func, ast.Attribute):
+        return []
+    method_name = call.func.attr
+    recv = call.func.value
+    if isinstance(recv, ast.Name) and recv.id == "self":
+        helper = methods.get(method_name)
+        if helper is not None:
+            return [(owner_name, helper, methods, attr_classes)]
+        return []
+    target_classes: set[str] = set()
+    if (
+        isinstance(recv, ast.Attribute)
+        and isinstance(recv.value, ast.Name)
+        and recv.value.id == "self"
+    ):
+        target = attr_classes.get(recv.attr)
+        if target is not None:
+            target_classes.add(target)
+    elif isinstance(recv, ast.Name):
+        target_classes.update(local_aliases.get(recv.id, ()))
+    resolved: list[
+        tuple[str, ast.FunctionDef, dict[str, ast.FunctionDef], dict[str, str]]
+    ] = []
+    for cls_name in sorted(target_classes):
+        cls_table = class_methods.get(cls_name)
+        if cls_table is None:
+            continue
+        helper = cls_table.get(method_name)
+        if helper is not None:
+            resolved.append(
+                (cls_name, helper, cls_table, class_attr_classes.get(cls_name, {}))
+            )
+    return resolved
+
+
 def _find_waits_transitive(
     fn: ast.FunctionDef,
     methods: dict[str, ast.FunctionDef],
-    seen: set[str] | None = None,
+    seen: set[tuple[str, str]] | None = None,
+    *,
+    owner_name: str = "",
+    attr_classes: dict[str, str] | None = None,
+    class_methods: dict[str, dict[str, ast.FunctionDef]] | None = None,
+    class_attr_classes: dict[str, dict[str, str]] | None = None,
 ) -> list[int]:
     if seen is None:
         seen = set()
-    if fn.name in seen:
+    key = (owner_name, fn.name)
+    if key in seen:
         return []
-    seen.add(fn.name)
+    seen.add(key)
+    attrs = attr_classes or {}
+    all_methods = class_methods or {}
+    all_attrs = class_attr_classes or {}
+    local_aliases = _collect_local_attr_class_aliases(fn, attrs)
     waits: list[int] = []
     for node in ast.walk(fn):
         if _is_wait_call(node):
             waits.append(node.lineno)
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "self"
-        ):
-            helper = methods.get(node.func.attr)
-            if helper is not None:
-                waits.extend(_find_waits_transitive(helper, methods, seen))
+        elif isinstance(node, ast.Call):
+            for next_owner, helper, next_methods, next_attrs in _resolve_helper_calls(
+                node,
+                owner_name=owner_name,
+                methods=methods,
+                attr_classes=attrs,
+                local_aliases=local_aliases,
+                class_methods=all_methods,
+                class_attr_classes=all_attrs,
+            ):
+                waits.extend(
+                    _find_waits_transitive(
+                        helper,
+                        next_methods,
+                        seen,
+                        owner_name=next_owner,
+                        attr_classes=next_attrs,
+                        class_methods=all_methods,
+                        class_attr_classes=all_attrs,
+                    )
+                )
     return waits
 
 
@@ -158,6 +323,12 @@ def _scan_stmts_before_wait(
     stmts: list[ast.stmt],
     param_names: set[str],
     methods: dict[str, ast.FunctionDef] | None = None,
+    *,
+    owner_name: str = "",
+    attr_classes: dict[str, str] | None = None,
+    local_aliases: dict[str, set[str]] | None = None,
+    class_methods: dict[str, dict[str, ast.FunctionDef]] | None = None,
+    class_attr_classes: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[tuple[int, str]], list[tuple[int, str]], bool]:
     """Walk statements in execution order until a PDL wait is reached.
 
@@ -166,21 +337,39 @@ def _scan_stmts_before_wait(
     early_stores: list[tuple[int, str]] = []
     early_launches: list[tuple[int, str]] = []
     reached_wait = False
+    attrs = attr_classes or {}
+    aliases = local_aliases or {}
+    all_methods = class_methods or {}
+    all_attrs = class_attr_classes or {}
 
     def _stmt_has_wait(st: ast.AST) -> bool:
         for sub in ast.walk(st):
             if _is_wait_call(sub):
                 return True
-            if (
-                methods is not None
-                and isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Attribute)
-                and isinstance(sub.func.value, ast.Name)
-                and sub.func.value.id == "self"
-            ):
-                helper = methods.get(sub.func.attr)
-                if helper is not None and _find_waits_transitive(helper, methods):
-                    return True
+            if methods is not None and isinstance(sub, ast.Call):
+                for (
+                    next_owner,
+                    helper,
+                    next_methods,
+                    next_attrs,
+                ) in _resolve_helper_calls(
+                    sub,
+                    owner_name=owner_name,
+                    methods=methods,
+                    attr_classes=attrs,
+                    local_aliases=aliases,
+                    class_methods=all_methods,
+                    class_attr_classes=all_attrs,
+                ):
+                    if _find_waits_transitive(
+                        helper,
+                        next_methods,
+                        owner_name=next_owner,
+                        attr_classes=next_attrs,
+                        class_methods=all_methods,
+                        class_attr_classes=all_attrs,
+                    ):
+                        return True
         return False
 
     def _record_non_wait_stmt(st: ast.stmt) -> None:
@@ -222,14 +411,32 @@ def _scan_stmts_before_wait(
         if isinstance(st, ast.If):
             # Recurse into the guarded branch so ordering inside e.g.
             # `if const_expr(self.use_pdl): wait(); launch_dependents()` is checked.
-            s1, l1, w1 = _scan_stmts_before_wait(st.body, param_names, methods)
+            s1, l1, w1 = _scan_stmts_before_wait(
+                st.body,
+                param_names,
+                methods,
+                owner_name=owner_name,
+                attr_classes=attrs,
+                local_aliases=aliases,
+                class_methods=all_methods,
+                class_attr_classes=all_attrs,
+            )
             early_stores.extend(s1)
             early_launches.extend(l1)
             if w1 and (_is_pdl_guard_expr(st.test) or not st.orelse):
                 reached_wait = True
                 break
             if st.orelse:
-                s2, l2, w2 = _scan_stmts_before_wait(st.orelse, param_names, methods)
+                s2, l2, w2 = _scan_stmts_before_wait(
+                    st.orelse,
+                    param_names,
+                    methods,
+                    owner_name=owner_name,
+                    attr_classes=attrs,
+                    local_aliases=aliases,
+                    class_methods=all_methods,
+                    class_attr_classes=all_attrs,
+                )
                 early_stores.extend(s2)
                 if not w1:
                     early_launches.extend(l2)
@@ -239,7 +446,16 @@ def _scan_stmts_before_wait(
             continue
 
         if isinstance(st, (ast.For, ast.While)):
-            s1, l1, w1 = _scan_stmts_before_wait(st.body, param_names, methods)
+            s1, l1, w1 = _scan_stmts_before_wait(
+                st.body,
+                param_names,
+                methods,
+                owner_name=owner_name,
+                attr_classes=attrs,
+                local_aliases=aliases,
+                class_methods=all_methods,
+                class_attr_classes=all_attrs,
+            )
             early_stores.extend(s1)
             early_launches.extend(l1)
             if w1:
@@ -248,7 +464,16 @@ def _scan_stmts_before_wait(
             continue
 
         if isinstance(st, ast.With):
-            s1, l1, w1 = _scan_stmts_before_wait(st.body, param_names, methods)
+            s1, l1, w1 = _scan_stmts_before_wait(
+                st.body,
+                param_names,
+                methods,
+                owner_name=owner_name,
+                attr_classes=attrs,
+                local_aliases=aliases,
+                class_methods=all_methods,
+                class_attr_classes=all_attrs,
+            )
             early_stores.extend(s1)
             early_launches.extend(l1)
             if w1:
@@ -257,14 +482,32 @@ def _scan_stmts_before_wait(
             continue
 
         if isinstance(st, ast.Try):
-            s1, l1, w1 = _scan_stmts_before_wait(st.body, param_names, methods)
+            s1, l1, w1 = _scan_stmts_before_wait(
+                st.body,
+                param_names,
+                methods,
+                owner_name=owner_name,
+                attr_classes=attrs,
+                local_aliases=aliases,
+                class_methods=all_methods,
+                class_attr_classes=all_attrs,
+            )
             early_stores.extend(s1)
             early_launches.extend(l1)
             if w1:
                 reached_wait = True
                 break
             if st.finalbody:
-                s2, l2, w2 = _scan_stmts_before_wait(st.finalbody, param_names, methods)
+                s2, l2, w2 = _scan_stmts_before_wait(
+                    st.finalbody,
+                    param_names,
+                    methods,
+                    owner_name=owner_name,
+                    attr_classes=attrs,
+                    local_aliases=aliases,
+                    class_methods=all_methods,
+                    class_attr_classes=all_attrs,
+                )
                 early_stores.extend(s2)
                 early_launches.extend(l2)
                 if w2:
@@ -342,6 +585,8 @@ def scan_source_for_pdl_wait_violations(
     allow_store_before_wait: frozenset[tuple[str, str]] = frozenset(),
     extra_launched_triton_pdl: frozenset[str] = frozenset(),
     _tree: ast.AST | None = None,
+    _class_methods: dict[str, dict[str, ast.FunctionDef]] | None = None,
+    _class_attr_classes: dict[str, dict[str, str]] | None = None,
 ) -> tuple[int, list[tuple[str, str, str]]]:
     """Scan Python source for PDL wait contract violations.
 
@@ -349,6 +594,11 @@ def scan_source_for_pdl_wait_violations(
     ``(filename, symbol_name, message)``.
     """
     tree = ast.parse(source, filename=filename) if _tree is None else _tree
+    if _class_methods is None or _class_attr_classes is None:
+        class_methods, class_attr_classes = _build_class_index([tree])
+    else:
+        class_methods = _class_methods
+        class_attr_classes = _class_attr_classes
     checked = 0
     violations: list[tuple[str, str, str]] = []
 
@@ -359,6 +609,9 @@ def scan_source_for_pdl_wait_violations(
         methods = {
             item.name: item for item in node.body if isinstance(item, ast.FunctionDef)
         }
+        attr_classes = class_attr_classes.get(
+            node.name, _extract_class_init_attr_classes(node, set(class_methods))
+        )
         seen_kernels: set[str] = set()
         for item in methods.values():
             for sub in ast.walk(item):
@@ -382,7 +635,14 @@ def scan_source_for_pdl_wait_violations(
                 seen_kernels.add(kname)
                 checked += 1
                 symbol = f"{node.name}.{kname}"
-                waits = _find_waits_transitive(knode, methods)
+                waits = _find_waits_transitive(
+                    knode,
+                    methods,
+                    owner_name=node.name,
+                    attr_classes=attr_classes,
+                    class_methods=class_methods,
+                    class_attr_classes=class_attr_classes,
+                )
                 if not waits:
                     violations.append(
                         (
@@ -395,8 +655,16 @@ def scan_source_for_pdl_wait_violations(
                     )
                     continue
                 params = {a.arg for a in knode.args.args if a.arg != "self"}
+                local_aliases = _collect_local_attr_class_aliases(knode, attr_classes)
                 early_stores, early_launches, _ = _scan_stmts_before_wait(
-                    knode.body, params, methods
+                    knode.body,
+                    params,
+                    methods,
+                    owner_name=node.name,
+                    attr_classes=attr_classes,
+                    local_aliases=local_aliases,
+                    class_methods=class_methods,
+                    class_attr_classes=class_attr_classes,
                 )
                 if early_launches:
                     ln, lname = early_launches[0]
@@ -467,11 +735,12 @@ def scan_sources_for_pdl_wait_violations(
     *,
     allow_store_before_wait: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[int, list[tuple[str, str, str]]]:
-    """Scan multiple Python sources with cross-file Triton ``launch_pdl`` linking."""
+    """Scan multiple Python sources with cross-file Triton and delegated helper linking."""
     parsed = {
         filename: ast.parse(source, filename=filename)
         for filename, source in sources.items()
     }
+    class_methods, class_attr_classes = _build_class_index(list(parsed.values()))
     repo_launched_triton_pdl: set[str] = set()
     for tree in parsed.values():
         repo_launched_triton_pdl.update(_extract_triton_pdl_targets(tree))
@@ -486,6 +755,8 @@ def scan_sources_for_pdl_wait_violations(
             allow_store_before_wait=allow_store_before_wait,
             extra_launched_triton_pdl=extra_triton,
             _tree=parsed[filename],
+            _class_methods=class_methods,
+            _class_attr_classes=class_attr_classes,
         )
         total_checked += checked
         all_violations.extend(errs)
@@ -688,3 +959,64 @@ def test_pdl_wait_scanner_catches_regressions_and_allows_valid_patterns() -> Non
     for src in good_samples:
         _, errs = scan_source_for_pdl_wait_violations(src)
         assert not errs, f"Unexpected violation(s) {errs} for:\n{src}"
+
+    # Cross-file delegated helper wait (mirrors W4A16FusedMoeKernel -> W4A16GemmKernel).
+    delegated_ok_checked, delegated_ok_errs = scan_sources_for_pdl_wait_violations(
+        {
+            "helper.py": (
+                "class DelegatedHelper:\n"
+                "    def _prefetch(self):\n"
+                "        if cutlass.const_expr(self.pdl_consumer):\n"
+                "            cute.arch.griddepcontrol_wait()\n"
+                "    def _run_tile(self, out):\n"
+                "        self._prefetch()\n"
+                "        out[0] = 1\n"
+            ),
+            "caller.py": (
+                "class DelegatingKernel:\n"
+                "    def __init__(self):\n"
+                "        self.fc1 = DelegatedHelper()\n"
+                "        self.fc2 = DelegatedHelper()\n"
+                "    def __call__(self, out, stream):\n"
+                "        for phase in range(2):\n"
+                "            phase_gemm = self.fc1 if phase == 0 else self.fc2\n"
+                "            self.phase_kernel(out, phase).launch(\n"
+                "                grid=(1, 1, 1), block=(32, 1, 1), use_pdl=phase_gemm.pdl_consumer, stream=stream\n"
+                "            )\n"
+                "    @cute.kernel\n"
+                "    def phase_kernel(self, out, phase):\n"
+                "        gemm = self.fc1 if cutlass.const_expr(phase == 0) else self.fc2\n"
+                "        gemm._run_tile(out)\n"
+            ),
+        }
+    )
+    assert delegated_ok_checked == 1
+    assert not delegated_ok_errs
+
+    # Delegated helper missing griddepcontrol_wait() must still be rejected.
+    delegated_bad_checked, delegated_bad_errs = scan_sources_for_pdl_wait_violations(
+        {
+            "helper.py": (
+                "class MissingWaitHelper:\n"
+                "    def _run_tile(self, out):\n"
+                "        out[0] = 1\n"
+            ),
+            "caller.py": (
+                "class BadDelegatingKernel:\n"
+                "    def __init__(self):\n"
+                "        self.fc2 = MissingWaitHelper()\n"
+                "    def __call__(self, out, stream):\n"
+                "        self.phase_kernel(out).launch(\n"
+                "            grid=(1, 1, 1), block=(32, 1, 1), use_pdl=self.fc2.pdl_consumer, stream=stream\n"
+                "        )\n"
+                "    @cute.kernel\n"
+                "    def phase_kernel(self, out):\n"
+                "        gemm = self.fc2\n"
+                "        gemm._run_tile(out)\n"
+            ),
+        }
+    )
+    assert delegated_bad_checked == 1
+    assert any(
+        "emits no griddepcontrol.wait" in msg for _, _, msg in delegated_bad_errs
+    )

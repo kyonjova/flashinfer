@@ -1956,3 +1956,69 @@ def test_nvfp4_decode_route_group_and_zero_pdl_wait_precedes_global_access(
     finally:
         clear_compile_cache()
         nvfp4_decode_tc_mod._COMPILED_CACHE.clear()
+
+
+@pytest.mark.parametrize("weight_layout", ["nrv1", "nrv2"])
+@pytest.mark.parametrize("split_fused_sum", [False, True])
+def test_w4a16_split_phase_pdl_consumer_gating(
+    weight_layout: str, split_fused_sum: bool
+) -> None:
+    """Split-phase PDL must mark FC1 producer-only and FC2 consumer on NRV1/NRV2."""
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+
+    common = dict(
+        size_m=8,
+        hidden_size=1024,
+        intermediate_size=1024,
+        num_experts=16,
+        top_k=4,
+        activation="relu2",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=128,
+        fc2_tile_n=128,
+        fc2_tile_k=128,
+        moe_block_size=8,
+        max_m_blocks=32,
+        weight_layout=weight_layout,
+        scale_format=f"{weight_layout}_g128",
+        w13_layout="w13",
+    )
+    split_pdl = W4A16FusedMoeKernel(
+        **common,
+        split_projections=True,
+        split_fused_sum=split_fused_sum,
+        use_pdl=True,
+    )
+    split_no_pdl = W4A16FusedMoeKernel(
+        **common,
+        split_projections=True,
+        split_fused_sum=split_fused_sum,
+        use_pdl=False,
+    )
+    assert split_pdl.use_pdl is True
+    assert split_pdl.fc1.pdl_producer is True
+    assert split_pdl.fc1.pdl_consumer is False
+    assert split_pdl.fc2.pdl_consumer is True
+    assert split_pdl.fc2.pdl_producer is split_fused_sum
+    assert split_no_pdl.use_pdl is False
+    assert split_no_pdl.fc1.pdl_producer is False
+    assert split_no_pdl.fc1.pdl_consumer is False
+    assert split_no_pdl.fc2.pdl_producer is False
+    assert split_no_pdl.fc2.pdl_consumer is False
+    assert split_pdl.__cache_key__ != split_no_pdl.__cache_key__
+
+    if not split_fused_sum:
+        fused_pdl_ignored = W4A16FusedMoeKernel(
+            **common, split_projections=False, use_pdl=True
+        )
+        fused_no_pdl = W4A16FusedMoeKernel(
+            **common, split_projections=False, use_pdl=False
+        )
+        assert fused_pdl_ignored.use_pdl is False
+        assert fused_pdl_ignored.fc1.pdl_producer is False
+        assert fused_pdl_ignored.fc1.pdl_consumer is False
+        assert fused_pdl_ignored.fc2.pdl_producer is False
+        assert fused_pdl_ignored.fc2.pdl_consumer is False
+        assert fused_pdl_ignored.__cache_key__ == fused_no_pdl.__cache_key__

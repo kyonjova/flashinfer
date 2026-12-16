@@ -237,7 +237,7 @@ def _build_kv_caches(
             extra_bind=dict(k_descale=k_descale, v_descale=v_descale),
         )
 
-    assert kv_dtype == "nvfp4_4o6k"
+    assert kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv")
     k_cache = torch.empty(
         (num_pages, page_size, num_kv_heads, head_dim // 2),
         dtype=torch.uint8,
@@ -293,7 +293,9 @@ def _scratch_for(plan: paged_decode.Plan, device: torch.device):
     ]
 
 
-@pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k"])
+@pytest.mark.parametrize(
+    "kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv"]
+)
 @pytest.mark.parametrize("split_kv", [False, True], ids=["unsplit", "split_kv"])
 def test_paged_decode_tree_mask_ragged_nemotron_geometry(kv_dtype, split_kv):
     """Ragged/packed draft-tree attention parity across BF16, FP8, and NVFP4 KV.
@@ -407,13 +409,15 @@ def test_paged_decode_tree_mask_ragged_nemotron_geometry(kv_dtype, split_kv):
             tree_mask=tree_masks,
         )
         assert torch.isfinite(out).all()
-        atol = 3e-2 if kv_dtype == "nvfp4_4o6k" else 2e-2
+        atol = 3e-2 if kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv") else 2e-2
         torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=atol)
     finally:
         session.close()
 
 
-@pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k"])
+@pytest.mark.parametrize(
+    "kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv"]
+)
 @pytest.mark.parametrize("prefix_len", [0, 7, 13, 64, 513, 4097])
 @pytest.mark.parametrize("topology", ["chain", "star", "random"])
 def test_paged_decode_tree_mask_prefix_lengths_and_topologies(
@@ -502,13 +506,15 @@ def test_paged_decode_tree_mask_prefix_lengths_and_topologies(
             tree_mask=tree_mask,
         )
         assert torch.isfinite(out).all()
-        atol = 3e-2 if kv_dtype == "nvfp4_4o6k" else 2e-2
+        atol = 3e-2 if kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv") else 2e-2
         torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=atol)
     finally:
         session.close()
 
 
-@pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k"])
+@pytest.mark.parametrize(
+    "kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv"]
+)
 def test_paged_decode_tree_mask_chain_matches_non_tree(kv_dtype):
     """A causal chain tree_mask must match has_tree_mask=False."""
     require_b12x()
@@ -694,7 +700,9 @@ def test_paged_decode_tree_mask_sliding_window():
         session.close()
 
 
-@pytest.mark.parametrize("kv_dtype", ["float8_e4m3fn", "nvfp4_4o6k"])
+@pytest.mark.parametrize(
+    "kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv"]
+)
 def test_paged_decode_tree_mask_cuda_graph_replay(kv_dtype):
     """Capture paged_decode with tree_mask in a CUDA graph and mutate inputs across replays."""
     require_b12x()
@@ -792,7 +800,7 @@ def test_paged_decode_tree_mask_cuda_graph_replay(kv_dtype):
             cu_seqlens_q=cu_buf,
             tree_mask=tm_buf[:14],
         )
-        atol = 3e-2 if kv_dtype == "nvfp4_4o6k" else 2e-2
+        atol = 3e-2 if kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv") else 2e-2
         torch.testing.assert_close(
             out_buf[:14].float(), ref1.float(), rtol=2e-2, atol=atol
         )
@@ -850,6 +858,15 @@ def test_paged_decode_tree_mask_contract_and_compile_keys():
         head_dim_vo=128,
         page_size=128,
         kv_dtype="nvfp4_4o6k",
+        has_tree_mask=True,
+    )
+    assert paged_decode.supports(
+        num_q_heads=32,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        kv_dtype="nvfp4_4o6kv",
         has_tree_mask=True,
     )
     assert not paged_decode.supports(

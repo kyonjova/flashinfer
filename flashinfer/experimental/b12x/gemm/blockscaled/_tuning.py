@@ -445,7 +445,7 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     # tile_n=64 to amortize activation reads and CTA launch overhead.
     sm121_n64 = False
     if sm121 and 1024 <= n <= 65536 and 512 <= k <= 7680 and k % 256 == 0 and m <= 16:
-        sk64 = nvfp4_a16_tc_gemv_splits(query, 64)[0]
+        sk64 = nvfp4_a16_tc_gemv_splits(query, 64, device=device)[0]
         if (
             k % 1024 != 0
             and k % (256 * sk64) == 0
@@ -466,7 +466,7 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
         n_per_cta = 32
     else:
         n_per_cta = 16
-    splits = nvfp4_a16_tc_gemv_splits(query, n_per_cta)
+    splits = nvfp4_a16_tc_gemv_splits(query, n_per_cta, device=device)
     # Prefer split_k=2 on medium-N (e.g. N=5120 -> 320 N16 CTAs, ~1.8 waves)
     # when K is moderate (4096..8192) or preserves chunk_k=256 so occupancy
     # saturates SM120 GDDR7 without dropping to narrower weight loads.
@@ -995,6 +995,9 @@ def nvfp4_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             64 <= n_blocks * sk <= 512
             or (sk == 2 and n_blocks <= 384)
             or (sk == 7 and query.num_tokens >= 17 and n_blocks <= 224)
+            # Unpartitioned SM121 allows multi-wave DSMEM clusters (see
+            # sm120_dsmem_auto_requires_single_wave), so vocab-scale projections
+            # intentionally bypass the 512-CTA cap for split_k in (2, 4).
             or (sm121_dsmem_lm and sk in (2, 4))
         ):
             cands.append(sk)
@@ -1560,9 +1563,13 @@ def _tuning_parameters(query, device):
         else:
             tc_splits_16 = nvfp4_a16_tc_gemv_splits(query, 16, device=device)
             tc_n32_ok = query.out_features >= 512
-            tc_splits_32 = nvfp4_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
+            tc_splits_32 = (
+                nvfp4_a16_tc_gemv_splits(query, 32, device=device) if tc_n32_ok else ()
+            )
         tc_n64_ok = query.out_features >= 1024
-        tc_splits_64 = nvfp4_a16_tc_gemv_splits(query, 64) if tc_n64_ok else ()
+        tc_splits_64 = (
+            nvfp4_a16_tc_gemv_splits(query, 64, device=device) if tc_n64_ok else ()
+        )
         tc_active_k = query.padded_in_features
     else:
         tc_splits_16 = ()

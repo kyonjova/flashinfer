@@ -98,6 +98,7 @@ MSA_TOPK = 16
 MSA_DECODE_MAX_Q = 16
 MSA_DECODE_MAX_UNION = MSA_DECODE_MAX_Q * MSA_TOPK  # 256
 MSA_SMEM_BYTES = (2 * MSA_DECODE_MAX_UNION + 4) * 4
+TREE_MASK_BITS = 32
 
 
 @cute.jit
@@ -129,8 +130,8 @@ def _mask_subtile(
         if const_expr(use_tree_mask):
             in_suffix = key_abs >= context_len
             rel = cutlass.select_(in_suffix, key_abs - context_len, Int32(0))
-            rel_safe = cutlass.select_(rel < Int32(32), rel, Int32(0))
-            tree_bit_ok = (rel < Int32(32)) and (
+            rel_safe = cutlass.select_(rel < Int32(TREE_MASK_BITS), rel, Int32(0))
+            tree_bit_ok = (rel < Int32(TREE_MASK_BITS)) and (
                 ((row_tree_mask[row_slot] >> Uint32(rel_safe)) & Uint32(1)) != Uint32(0)
             )
             valid = valid and ((not in_suffix) or tree_bit_ok)

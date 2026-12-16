@@ -165,14 +165,7 @@ template <int NPREDICTED, bool TREE_MASK = false, typename SmemT>
 __device__ __forceinline__ void compute_cumAdt_pw(SmemT& smem, int h, int lane, float A_val,
                                                   TreeScanPlan<NPREDICTED> const& tree_plan) {
   float val = (lane < NPREDICTED) ? A_val * smem.dt[h][lane] : 0.f;
-  if constexpr (TREE_MASK) {
-    val = tree_path_scan<NPREDICTED>(val, tree_plan, lane);
-  } else {
-    for (int offset = 1; offset < NPREDICTED; offset *= 2) {
-      float other = __shfl_up_sync(constants::MASK_ALL_LANES, val, offset);
-      if (lane >= offset) val += other;
-    }
-  }
+  val = scan_cumAdt<NPREDICTED, TREE_MASK>(val, tree_plan, lane);
   if (lane < NPREDICTED) {
     smem.cumAdt[h][lane] = val;
   }

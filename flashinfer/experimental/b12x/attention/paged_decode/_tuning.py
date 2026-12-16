@@ -23,6 +23,7 @@ from ._kernel import (
     MSA_SMEM_BYTES,
     MSA_TOPK,
     SMEM_LIMIT,
+    TREE_MASK_BITS,
     default_max_splits,
 )
 
@@ -148,8 +149,13 @@ def validate_query(query: PagedDecodeQuery) -> None:
             raise ValueError(
                 "NVFP4 decode uses block-16 scales, not FP8 descale_layout"
             )
-    if query.has_tree_mask and not query.causal:
-        raise ValueError("has_tree_mask requires causal=True")
+    if query.has_tree_mask:
+        if not query.causal:
+            raise ValueError("has_tree_mask requires causal=True")
+        if query.max_q_per_req > TREE_MASK_BITS:
+            raise ValueError(
+                f"has_tree_mask requires max_q_per_req <= {TREE_MASK_BITS}"
+            )
     if query.msa_block_sparse:
         if query.has_tree_mask:
             raise ValueError("msa_block_sparse does not support tree_mask")

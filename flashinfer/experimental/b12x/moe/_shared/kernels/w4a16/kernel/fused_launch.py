@@ -586,7 +586,7 @@ def compile_w4a16_fused_moe(
         compile_key += ("split_projections",)
     if split_fused_sum:
         compile_key += ("split_fused_sum",)
-    if use_pdl:
+    if kernel.use_pdl:
         compile_key += ("use_pdl",)
     cache_key = (device, compile_key)
     cached = _FUSED_CACHE.get(cache_key)

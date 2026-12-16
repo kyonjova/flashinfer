@@ -1432,6 +1432,8 @@ class W4A16FusedMoeKernel:
         vec8_idx = Int64(cta) * Int64(32) + Int64(tid)
         cols_v8 = Int64(self.hidden_size // 8)
         total_v8 = Int64(active_m) * cols_v8
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         if vec8_idx < total_v8:
             token = vec8_idx // cols_v8
             col8 = (vec8_idx - token * cols_v8) * Int64(8)
@@ -1444,8 +1446,6 @@ class W4A16FusedMoeKernel:
             s6 = cutlass.Float32(0.0)
             s7 = cutlass.Float32(0.0)
             base_route = token * Int64(self.top_k)
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
             apply_fp32_w = (
                 _FP32_TOPK_WEIGHTS
                 and not self.apply_router_weight_on_input

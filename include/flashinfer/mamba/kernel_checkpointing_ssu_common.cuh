@@ -607,22 +607,34 @@ __device__ __forceinline__ float tree_path_scan(float val, TreeScanPlan<NPREDICT
   return val;
 }
 
-// TREE_MASK (default false = chain): scan along each row's root path in the draft
-// tree instead; `tree_mask_row` is this lane's row mask (load_tree_mask_row).
-template <int NPREDICTED, bool TREE_MASK = false, typename SmemT>
-__device__ __forceinline__ void compute_cumAdt(SmemT& smem, int lane, float A_val,
-                                               uint32_t tree_mask_row = 0) {
-  float val = (lane < NPREDICTED) ? A_val * smem.dt_proc[lane] : 0.f;
+// Shared cumAdt warp scan: TREE_MASK uses pointer-jumping along each row's root
+// path, otherwise Hillis-Steele inclusive prefix sum across the causal chain.
+template <int NPREDICTED, bool TREE_MASK>
+__device__ __forceinline__ float scan_cumAdt(float val, TreeScanPlan<NPREDICTED> const& plan,
+                                             int lane) {
   if constexpr (TREE_MASK) {
-    val =
-        tree_path_scan<NPREDICTED>(val, make_tree_scan_plan<NPREDICTED>(tree_mask_row, lane), lane);
+    return tree_path_scan<NPREDICTED>(val, plan, lane);
   } else {
     // Inclusive prefix sum (Hillis-Steele)
     for (int offset = 1; offset < NPREDICTED; offset *= 2) {
       float other = __shfl_up_sync(constants::MASK_ALL_LANES, val, offset);
       if (lane >= offset) val += other;
     }
+    return val;
   }
+}
+
+// TREE_MASK (default false = chain): scan along each row's root path in the draft
+// tree instead; `tree_mask_row` is this lane's row mask (load_tree_mask_row).
+template <int NPREDICTED, bool TREE_MASK = false, typename SmemT>
+__device__ __forceinline__ void compute_cumAdt(SmemT& smem, int lane, float A_val,
+                                               uint32_t tree_mask_row = 0) {
+  float val = (lane < NPREDICTED) ? A_val * smem.dt_proc[lane] : 0.f;
+  TreeScanPlan<NPREDICTED> plan{};
+  if constexpr (TREE_MASK) {
+    plan = make_tree_scan_plan<NPREDICTED>(tree_mask_row, lane);
+  }
+  val = scan_cumAdt<NPREDICTED, TREE_MASK>(val, plan, lane);
   if (lane < NPREDICTED) {
     smem.cumAdt[lane] = val;
     if constexpr (detail::has_decay<SmemT>::value) {

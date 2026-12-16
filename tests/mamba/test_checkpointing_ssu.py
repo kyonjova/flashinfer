@@ -6092,6 +6092,7 @@ def _chain_tree_mask(batch, T):
     return torch.tensor(rows, dtype=torch.int32).repeat(batch, 1)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("flush", [False, True], ids=["no_flush", "flush"])
 @pytest.mark.parametrize(
     "T,state_dtype,algorithm,tree,mode",
@@ -6342,6 +6343,7 @@ def test_checkpointing_ssu_tree_mask(T, state_dtype, algorithm, tree, mode, flus
             )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("algorithm", ["monolith", "two-kernel"])
 def test_checkpointing_ssu_tree_mask_multistep(algorithm):
     """The ``tree_mask`` caller contract over 12 tree steps, flushes included.
@@ -6445,6 +6447,7 @@ def test_checkpointing_ssu_tree_mask_multistep(algorithm):
     assert flushes >= 2, "the steps must include flushes"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "algorithm,state_dtype,mask_2d,paged",
     [
@@ -6688,6 +6691,7 @@ def test_checkpointing_ssu_tree_mask_varlen(algorithm, state_dtype, mask_2d, pag
             )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "case", ["dtype", "shape", "device", "non_contiguous", "varlen_shape"]
 )

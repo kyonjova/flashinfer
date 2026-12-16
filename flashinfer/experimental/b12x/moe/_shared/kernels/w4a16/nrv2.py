@@ -146,31 +146,18 @@ def _prepare_nrv_global_scale(
     name: str,
     allocate=None,
 ) -> torch.Tensor:
-    alloc = torch.empty if allocate is None else allocate
-    with torch.inference_mode(False):
-        out = alloc((num_experts,), dtype=torch.float32, device=device)
-        if tensor is None:
-            return out.fill_(1.0)
-        if not isinstance(tensor, torch.Tensor):
-            raise TypeError(f"{family} {name} must be a torch.Tensor or None")
-        if tensor.device != device:
-            raise ValueError(f"{family} {name} must share the weight device")
-        if tensor.dtype != torch.float32:
-            raise TypeError(f"{family} {name} must have dtype torch.float32")
-        if tensor.ndim > 1:
-            raise ValueError(f"{family} {name} must be 0-D or 1-D")
-        flat = tensor.reshape(-1)
-        if flat.numel() not in (1, num_experts):
-            raise ValueError(
-                f"{family} {name} must have 1 or {num_experts} elements, got {flat.numel()}"
-            )
-        if not bool((torch.isfinite(flat) & (flat > 0)).all().item()):
-            raise ValueError(f"{family} {name} must be finite and strictly positive")
-        if flat.numel() == 1:
-            out.copy_(flat.expand(num_experts))
-        else:
-            out.copy_(flat)
-        return out
+    from b12x._lib.quant.global_scale import prepare_fp32_global_scale
+
+    out = prepare_fp32_global_scale(
+        tensor,
+        num_elements=num_experts,
+        device=device,
+        label=f"{family} {name}",
+        allow_none_as_ones=True,
+        allocate=allocate,
+    )
+    assert out is not None
+    return out
 
 
 def prepare_nrv1_moe_weights(

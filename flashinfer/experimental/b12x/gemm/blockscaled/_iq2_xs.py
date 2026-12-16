@@ -146,24 +146,16 @@ def _prepare_prq_global_scale(
     *,
     allocate=None,
 ) -> torch.Tensor | None:
-    if global_scale is None:
-        return None
-    if not isinstance(global_scale, torch.Tensor) or global_scale.device != device:
-        raise ValueError(f"{family} global_scale must be a tensor on {device}")
-    if global_scale.dtype != torch.float32:
-        raise ValueError(
-            f"{family} global_scale must have dtype torch.float32, got {global_scale.dtype}"
-        )
-    if global_scale.ndim > 1 or global_scale.numel() != 1:
-        raise ValueError(f"{family} global_scale must be a scalar or 1-element tensor")
-    flat = global_scale.reshape(1)
-    if not bool((torch.isfinite(flat) & (flat > 0)).all().item()):
-        raise ValueError(f"{family} global_scale must be finite and strictly positive")
-    if allocate is None:
-        return flat.clone(memory_format=torch.contiguous_format)
-    out = allocate((1,), dtype=torch.float32, device=device)
-    out.copy_(flat)
-    return out
+    from b12x._lib.quant.global_scale import prepare_fp32_global_scale
+
+    return prepare_fp32_global_scale(
+        global_scale,
+        num_elements=1,
+        device=device,
+        label=f"{family} global_scale",
+        dtype_error=ValueError,
+        allocate=allocate,
+    )
 
 
 def pack_nrv2_weight(

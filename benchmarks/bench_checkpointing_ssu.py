@@ -1984,7 +1984,13 @@ def _parse_args() -> argparse.Namespace:
         "verification).  Forces the CUDA rows only: the Triton/dump/baseline impls "
         "take no tree mask.  Incompatible with --varlen.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.varlen and args.tree:
+        parser.error("--tree is incompatible with --varlen")
+    if (args.varlen or args.tree) and args.baseline is not None:
+        flag = "--varlen" if args.varlen else "--tree"
+        parser.error(f"{flag} is incompatible with --baseline (got {args.baseline!r})")
+    return args
 
 
 class _Tee:
@@ -2031,7 +2037,6 @@ def _spec_tag(args) -> str:
 if __name__ == "__main__":
     _args = _parse_args()
 
-    assert not (_args.varlen and _args.tree), "--tree is incompatible with --varlen"
     if _args.varlen or _args.tree:
         _flag, _input = (
             ("--varlen", "cu_seqlens") if _args.varlen else ("--tree", "tree mask")
@@ -2052,9 +2057,6 @@ if __name__ == "__main__":
                 file=sys.stderr,
             )
         _args.triton_replay = _args.triton_replay_pm = _args.flashinfer_dump = False
-        assert _args.baseline is None, (
-            f"{_flag} is incompatible with --baseline (got {_args.baseline!r})"
-        )
 
     _out_path = None
     if _args.output != "-":

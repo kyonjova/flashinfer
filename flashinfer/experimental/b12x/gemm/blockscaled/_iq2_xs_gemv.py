@@ -272,6 +272,8 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
         )
 
     def run(source, values, lut, metadata, output, alpha, stream):
+        if has_gs and alpha is None:
+            raise ValueError("IQ2XS SIMT GEMV requires a global_scale tensor")
         tensors = (source, values, metadata, lut, output)
         pointers = tuple(
             make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
