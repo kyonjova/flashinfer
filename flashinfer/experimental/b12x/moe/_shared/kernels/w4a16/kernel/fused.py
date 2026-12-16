@@ -1130,7 +1130,7 @@ class W4A16FusedMoeKernel:
                             cooperative=False,
                             preferred_smem_carveout=self.smem_carveout,
                             stream=stream,
-                            use_pdl=self.use_pdl,
+                            use_pdl=phase_gemm.pdl_consumer,
                         )
                         vec8_total = active_m * Int32(self.hidden_size // 8)
                         red_blocks = (vec8_total + Int32(31)) // Int32(32)
@@ -1253,7 +1253,7 @@ class W4A16FusedMoeKernel:
                                 cooperative=False,
                                 preferred_smem_carveout=self.smem_carveout,
                                 stream=stream,
-                                use_pdl=self.use_pdl,
+                                use_pdl=phase_gemm.pdl_consumer,
                             )
                     else:
                         phase_grid = (
@@ -1282,7 +1282,7 @@ class W4A16FusedMoeKernel:
                             cooperative=False,
                             preferred_smem_carveout=self.smem_carveout,
                             stream=stream,
-                            use_pdl=self.use_pdl,
+                            use_pdl=phase_gemm.pdl_consumer,
                         )
                 else:
                     self.projection_phase(
