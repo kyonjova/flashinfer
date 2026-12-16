@@ -1229,6 +1229,7 @@ def _residency_rejection_worker(rank: int, world_size: int, port: int) -> None:
                 total_heads=TOTAL_HEADS,
                 head_dim=HEAD_DIM,
                 query_head_dim=QUERY_HEAD_DIM,
+                block_limit=pcie_dcp_a2a.DCP_A2A_REQUIRED_SMS,
             )
         dist.barrier()
     finally:

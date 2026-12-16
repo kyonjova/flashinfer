@@ -182,6 +182,7 @@ from .persistent_layer._layout import (
     LAYER_WOA_UNEVEN_PARTS,
     attach_compiled_meta,
     materialize_default_executor,
+    require_persistent_min_compute_sms,
     resolve_cuda_device_index,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
@@ -4252,7 +4253,7 @@ def compile_trellismx_pre_ffn(
     resolved_sms = (
         get_active_sm_count(torch.device(f"cuda:{device_index}"))
         if sm_count is None
-        else int(sm_count)
+        else resolve_persistent_sm_count(sm_count)
     )
     oa_dim = (
         default_trellismx_oa_for_intermediate(intermediate) if oa is None else int(oa)
@@ -4527,11 +4528,20 @@ def launch_trellismx_pre_ffn(
             "two_shot_w0_min": int(two_shot_w0_min),
         }
         if sm_count is not None:
-            expected_meta["sm_count"] = int(sm_count)
+            expected_meta["sm_count"] = resolve_persistent_sm_count(sm_count)
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
         validate_compiled_meta(compiled, "trellismx_pre_ffn", expected_meta)
 
+    stream = current_cuda_stream()
+    require_persistent_min_compute_sms(
+        compiled,
+        "trellismx_pre_ffn",
+        device=shared_out.device,
+        stream=stream,
+        sm_count=sm_count,
+        owner="TrellisMXPreFFNMegakernel",
+    )
     run_compiled(
         compiled,
         (
@@ -4587,7 +4597,7 @@ def launch_trellismx_pre_ffn(
             Float32(hc_eps),
             Float32(routed_scaling_factor),
             Float32(swiglu_limit),
-            current_cuda_stream(),
+            stream,
         ),
     )
     return topk_ids_out, topk_weights_out, shared_out
@@ -4719,7 +4729,7 @@ def compile_trellismx_post_ffn(
     resolved_sms = (
         get_active_sm_count(torch.device(f"cuda:{device_index}"))
         if sm_count is None
-        else int(sm_count)
+        else resolve_persistent_sm_count(sm_count)
     )
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
     return _compile_trellismx_post_ffn_cached(
@@ -4928,11 +4938,20 @@ def launch_trellismx_post_ffn(
             "use_pdl": bool(use_pdl),
         }
         if sm_count is not None:
-            expected_meta["sm_count"] = int(sm_count)
+            expected_meta["sm_count"] = resolve_persistent_sm_count(sm_count)
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
         validate_compiled_meta(compiled, "trellismx_post_ffn", expected_meta)
 
+    stream = current_cuda_stream()
+    require_persistent_min_compute_sms(
+        compiled,
+        "trellismx_post_ffn",
+        device=combined_out.device,
+        stream=stream,
+        sm_count=sm_count,
+        owner="TrellisMXPostFFNMegakernel",
+    )
     run_compiled(
         compiled,
         (
@@ -4969,7 +4988,7 @@ def launch_trellismx_post_ffn(
             Int32(ws_layout["post_h512_ready"][0]),
             Int32(ws_layout["post_ysq"][0]),
             Int32(ws_layout["post_ctrl"][0]),
-            current_cuda_stream(),
+            stream,
         ),
     )
     return combined_out

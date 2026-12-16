@@ -247,13 +247,27 @@ def test_pool_overlap_residency_scales_with_declared_concurrency(monkeypatch) ->
     )
     dcp_pool._closed = True
 
+    dcp_pool_pinned = dcp.PCIeDCPA2APool(
+        rank=0,
+        world_size=2,
+        device=torch.device("cuda:0"),
+        max_batch_size=8,
+        total_heads=16,
+        head_dim=64,
+        exchange_group=object(),
+        max_concurrent_channels=2,
+        block_limit=16,
+    )
+    dcp_pool_pinned._closed = True
+
     assert ("oneshot_sms", oneshot.ONESHOT_REQUIRED_SMS * 3) in events
     oneshot_contract = next(
         contract for name, contract in events if name == "oneshot_contract"
     )
     assert oneshot_contract[-2] == 3
     assert ("dcp_contract", 2) in events
-    assert ("dcp_sms", dcp.DCP_A2A_REQUIRED_SMS * 2) in events
+    assert ("dcp_sms", 2) in events
+    assert ("dcp_sms", 16 * 2) in events
 
 
 @pytest.mark.parametrize("module_name", ("oneshot", "dcp"))

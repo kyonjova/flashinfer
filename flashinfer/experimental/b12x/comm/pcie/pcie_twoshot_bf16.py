@@ -51,6 +51,7 @@ from .pcie_twoshot import (
     TWOSHOT_REQUIRED_SMS,
     _MAX_BLOCKS,
     _SIGNAL_BYTES,
+    _twoshot_construction_required_sms,
 )
 
 _PACK_ELEMS = 8
@@ -220,6 +221,7 @@ class PCIeTwoShotBF16:
         row_elems: int,
         ipc=None,
         lazy: bool = False,
+        block_limit: Optional[int] = None,
     ) -> "PCIeTwoShotBF16":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -238,16 +240,19 @@ class PCIeTwoShotBF16:
                 raise ValueError("max_rows must be positive")
             if normalized_row_elems <= 0 or normalized_row_elems % _PACK_ELEMS != 0:
                 raise ValueError("row_elems must be a positive multiple of 8")
-            return device_obj, normalized_max_rows, normalized_row_elems
+            required_sms = _twoshot_construction_required_sms(block_limit)
+            return device_obj, normalized_max_rows, normalized_row_elems, required_sms
 
-        device_obj, max_rows, row_elems = _run_collective_preallocation_setup(
-            owner="PCIe twoshot-bf16 argument validation",
-            exchange_group=exchange_group,
-            setup=validate_factory_arguments,
+        device_obj, max_rows, row_elems, required_sms = (
+            _run_collective_preallocation_setup(
+                owner="PCIe twoshot-bf16 argument validation",
+                exchange_group=exchange_group,
+                setup=validate_factory_arguments,
+            )
         )
         _require_full_grid_residency(
             owner="PCIe twoshot-bf16",
-            required_sms=TWOSHOT_REQUIRED_SMS,
+            required_sms=required_sms,
             device=device_obj,
             exchange_group=exchange_group,
         )
@@ -571,14 +576,19 @@ class PCIeTwoShotBF16:
         else:
             total_packs = payload_packs
             shard_packs = (total_packs + self.world_size - 1) // self.world_size
+        effective_block_limit = (
+            state.query.call["block_limit"] if block_limit is None else int(block_limit)
+        )
         if (
             int(threads) != state.query.call["threads"]
-            or int(block_limit) != state.query.call["block_limit"]
+            or effective_block_limit != state.query.call["block_limit"]
         ):
             raise ValueError("two-shot launch controls differ from the prepared plan")
         if shard_packs > self._pack_stride:
             raise ValueError("pcie_twoshot_bf16 staging capacity exceeded")
-        blocks = max(1, min(int(block_limit), (shard_packs + threads - 1) // threads))
+        blocks = max(
+            1, min(effective_block_limit, (shard_packs + threads - 1) // threads)
+        )
         if state.query.call.get("payload_schedule") == "pairwise":
             blocks = PAIRWISE_BLOCKS
         capturing = _is_current_stream_capturing(self.device)
@@ -640,7 +650,7 @@ class PCIeTwoShotBF16:
         *,
         plan: Plan,
         threads: int = 512,
-        block_limit: int = 64,
+        block_limit: Optional[int] = None,
     ) -> torch.Tensor:
         state = require_prepared(plan, "comm.pcie", self.device)
         state.require_runtime(self)
@@ -683,7 +693,7 @@ class PCIeTwoShotBF16:
         *,
         plan: Plan,
         threads: int = 512,
-        block_limit: int = 64,
+        block_limit: Optional[int] = None,
     ) -> torch.Tensor:
         state = require_prepared(plan, "comm.pcie", self.device)
         state.require_runtime(self)
@@ -725,7 +735,7 @@ class PCIeTwoShotBF16:
         plan: Plan,
         addend: Optional[torch.Tensor] = None,
         threads: int = 512,
-        block_limit: int = 64,
+        block_limit: Optional[int] = None,
     ) -> torch.Tensor:
         """FP32-accumulating BF16 all-reduce with one BF16 rounding.
 

@@ -11,7 +11,7 @@ import warnings
 import torch
 
 from b12x._lib.compile_plan import CompiledCuTeProgram, DeferredCuTeKernel, planning
-from b12x._lib.utils.device import get_active_sm_count
+from b12x._lib.utils.device import get_active_sm_count, require_min_compute_sms
 
 from ._push_v2 import (
     PUSH_V2_CHUNKS,
@@ -477,6 +477,43 @@ def resolve_persistent_sm_count(sm_count: int | None) -> int:
     if resolved <= 0:
         raise ValueError(f"sm_count must be positive, got {resolved}")
     return resolved
+
+
+def require_persistent_min_compute_sms(
+    compiled: Any,
+    kind: str,
+    *,
+    device: torch.device | int | str | None,
+    stream: object | None,
+    sm_count: int | None = None,
+    owner: str | None = None,
+) -> int:
+    """Enforce active SM co-residency and record ``min_compute_sms`` for persistent megakernels.
+
+    Persistent W4A8 and TrellisMX megakernels launch ``sm_count * ctas_per_sm``
+    non-cooperative CTAs with ``min_blocks_per_mp=ctas_per_sm`` and software
+    all-CTA spin-wait barriers. Every launched CTA must be simultaneously
+    resident on the active SM partition, so launching requires at least
+    ``sm_count`` compute SMs.
+    """
+    meta = (
+        compiled.__dict__.get(_COMPILED_META_ATTR)
+        if hasattr(compiled, "__dict__")
+        else getattr(compiled, _COMPILED_META_ATTR, None)
+    )
+    if meta is not None and "sm_count" in meta:
+        required_sms = resolve_persistent_sm_count(meta["sm_count"])
+    elif sm_count is not None:
+        required_sms = resolve_persistent_sm_count(sm_count)
+    else:
+        required_sms = int(get_active_sm_count(device, stream=stream))
+    require_min_compute_sms(
+        required_sms,
+        device=device,
+        stream=stream,
+        owner=owner or kind,
+    )
+    return required_sms
 
 
 def persistent_layer_workspace_nbytes(

@@ -849,6 +849,48 @@ def _exchange_setup_failures(
     return tuple(statuses)
 
 
+def _visible_sm_count(device: torch.device) -> int:
+    """Return visible SM count for ``device``, bounded by any test override."""
+    visible_sms = int(get_visible_sm_count(device))
+    test_visible_sms = int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
+    if test_visible_sms > 0:
+        visible_sms = min(visible_sms, test_visible_sms)
+    return visible_sms
+
+
+def _resident_block_capacity(
+    device: torch.device,
+    *,
+    max_blocks: int,
+    max_concurrent_channels: int = 1,
+    owner: str = "PCIe collective",
+) -> int:
+    """Return the maximum resident per-channel CTA count on ``device``.
+
+    PCIe peer-waiting worker kernels use ``__launch_bounds__(512, 1)`` with no
+    dynamic shared memory, so each visible SM hosts at least one resident CTA.
+    The capacity never exceeds ``max_blocks``.
+    """
+    hard_max = int(max_blocks)
+    if device.type != "cuda":
+        return hard_max
+    try:
+        visible_sms = _visible_sm_count(device)
+    except RuntimeError:
+        if not torch.cuda.is_available():
+            return hard_max
+        raise
+    channels = max(1, int(max_concurrent_channels))
+    per_channel = visible_sms // channels
+    if per_channel <= 0:
+        raise RuntimeError(
+            f"{owner} requires at least {channels} visible SMs for "
+            f"{channels} concurrent channel(s); this device/MIG slice exposes "
+            f"{visible_sms}"
+        )
+    return min(hard_max, per_channel)
+
+
 def _require_full_grid_residency(
     *,
     owner: str,
@@ -860,19 +902,16 @@ def _require_full_grid_residency(
 
     The PCIe worker kernels use ``__launch_bounds__(512, 1)`` and zero dynamic
     shared memory, so every visible SM can host at least one worker CTA.  A
-    device with at least the extension's maximum block count can therefore
-    make the complete grid resident regardless of block scheduling order.  We
-    intentionally reject smaller/MIG-like slices instead of assuming CUDA
+    device with at least ``required_sms`` visible SMs can therefore make the
+    complete peer-waiting grid resident regardless of block scheduling order.
+    We intentionally reject smaller/MIG-like slices instead of assuming CUDA
     schedules matching block indices in the same order on every rank.
     """
 
     local_error: BaseException | None = None
     visible_sms = 0
     try:
-        visible_sms = int(get_visible_sm_count(device))
-        test_visible_sms = int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
-        if test_visible_sms > 0:
-            visible_sms = min(visible_sms, test_visible_sms)
+        visible_sms = _visible_sm_count(device)
         if visible_sms < required_sms:
             raise RuntimeError(
                 f"{owner} requires at least {required_sms} visible SMs so every "

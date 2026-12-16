@@ -462,6 +462,335 @@ def test_persistent_megakernels_resolve_sm_count_from_active_device(monkeypatch)
         TrellisMXPreFFNMegakernel(ctas_per_sm=1)
 
 
+def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
+    from contextlib import nullcontext
+
+    from b12x._lib.utils import device as device_utils
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+    from b12x.moe._shared.kernels import (
+        trellismx_persistent_layer as tmx_mod,
+        w4a8_persistent_ffn as ffn_mod,
+        w4a8_persistent_layer as layer_mod,
+    )
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        LAYER_HIDDEN,
+        attach_compiled_meta,
+    )
+
+    active_sms = {"value": 188}
+    launched: list[object] = []
+
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        device_utils,
+        "_normalize_cuda_device",
+        lambda _dev=None: (torch.device("cuda", 0), 0),
+    )
+    monkeypatch.setattr(
+        device_utils,
+        "get_active_sm_count",
+        lambda _dev=None, stream=None, available_sms=None: (
+            int(available_sms) if available_sms is not None else active_sms["value"]
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
+    for mod in (layer_mod, ffn_mod, tmx_mod):
+        monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(mod, "resolve_cuda_device_index", lambda _dev=None: 0)
+        monkeypatch.setattr(
+            mod,
+            "run_compiled",
+            lambda compiled, args: launched.append((compiled, len(args))),
+        )
+
+    class _CompiledHandle:
+        pass
+
+    dummy_u8 = torch.empty((128,), dtype=torch.uint8)
+    y_norm = torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16)
+    out = torch.empty((1, LAYER_HIDDEN), dtype=torch.bfloat16)
+    w_router = torch.empty((128, LAYER_HIDDEN), dtype=torch.bfloat16)
+    sh_gu = torch.empty((1536, LAYER_HIDDEN), dtype=torch.uint8)
+    sh_dn = torch.empty((LAYER_HIDDEN, 768), dtype=torch.uint8)
+    ws_layer = torch.empty(
+        (
+            layer_mod.persistent_layer_workspace_nbytes(
+                768, 8, oa=3072, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    ws_ffn = torch.empty(
+        (ffn_mod.persistent_ffn_workspace_nbytes(768, 8),),
+        dtype=torch.uint8,
+    )
+    ws_tmx = torch.empty(
+        (
+            tmx_mod.trellismx_persistent_layer_workspace_nbytes(
+                1152, 8, full_tail=False
+            ),
+        ),
+        dtype=torch.uint8,
+    )
+    sh_gu_tmx = torch.empty((2304, LAYER_HIDDEN), dtype=torch.uint8)
+    sh_dn_tmx = torch.empty((LAYER_HIDDEN, 1152), dtype=torch.uint8)
+    topk_ids = torch.empty((1, 3), dtype=torch.int32)
+    topk_w = torch.empty((1, 3), dtype=torch.float32)
+
+    def _make_handles(sm_count: int):
+        layer_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "w4a8_persistent_layer",
+            {
+                "device_index": 0,
+                "mode": "ffn_only",
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "intermediate": 768,
+                "oa": 3072,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "csf_inline": False,
+                "world_size": 1,
+                "fuse_post_mhc": False,
+                "score_func": "sqrtsoftplus",
+                "use_pdl": True,
+                "two_shot_w0_min": layer_mod.PUSH_V2_TWO_SHOT_W0_MIN_M,
+                "two_shot_w1_min": layer_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
+                "inbox_max_rows": 8,
+            },
+        )
+        ffn_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "w4a8_persistent_ffn",
+            {
+                "device_index": 0,
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "intermediate": 768,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "use_pdl": True,
+                "score_func": "sqrtsoftplus",
+                "csf_inline": False,
+                "world_size": 1,
+                "fuse_post_mhc": False,
+                "two_shot_w1_min": ffn_mod.PUSH_V2_TWO_SHOT_W1_MIN_M,
+                "inbox_max_rows": 8,
+            },
+        )
+        pre_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "trellismx_pre_ffn",
+            {
+                "device_index": 0,
+                "mode": "ffn_only",
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "intermediate": 1152,
+                "oa": 4096,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "world_size": 1,
+                "p8_input_mode": "1plane",
+                "score_func": "sqrtsoftplus",
+                "use_pdl": True,
+                "two_shot_w0_min": tmx_mod.PUSH_V2_TWO_SHOT_W0_MIN_M,
+                "inbox_max_rows": 8,
+            },
+        )
+        post_h = attach_compiled_meta(
+            _CompiledHandle(),
+            "trellismx_post_ffn",
+            {
+                "device_index": 0,
+                "num_experts": 128,
+                "top_k": 3,
+                "hidden": LAYER_HIDDEN,
+                "max_rows": 8,
+                "ctas_per_sm": 2,
+                "sm_count": sm_count,
+                "world_size": 1,
+                "fp16_route_output": False,
+                "has_shared_out": True,
+                "fuse_post_mhc": False,
+                "use_pdl": True,
+                "inbox_max_rows": 8,
+            },
+        )
+        return layer_h, ffn_h, pre_h, post_h
+
+    def _call_all(sm_count: int, *, explicit_sm_count: int | None = None):
+        layer_h, ffn_h, pre_h, post_h = _make_handles(sm_count)
+        return (
+            (
+                "W4A8PersistentLayerMegakernel",
+                lambda: layer_mod.launch_w4a8_persistent_layer(
+                    mode="ffn_only",
+                    y_norm=y_norm,
+                    w_router=w_router,
+                    correction_bias=dummy_u8,
+                    w13_rp=dummy_u8,
+                    w13_sfb=dummy_u8,
+                    w2_rp=dummy_u8,
+                    w2_sfb=dummy_u8,
+                    sh_gu_vals=sh_gu,
+                    sh_gu_scale_mma=dummy_u8,
+                    sh_dn_vals=sh_dn,
+                    sh_dn_scale_mma=dummy_u8,
+                    ws=ws_layer,
+                    combined_out=out,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=layer_h,
+                ),
+            ),
+            (
+                "W4A8PersistentFFNMegakernel",
+                lambda: ffn_mod.launch_w4a8_persistent_ffn(
+                    y_norm=y_norm,
+                    w_router=w_router,
+                    correction_bias=dummy_u8,
+                    w13_rp=dummy_u8,
+                    w13_sfb=dummy_u8,
+                    w2_rp=dummy_u8,
+                    w2_sfb=dummy_u8,
+                    sh_gu_vals=sh_gu,
+                    sh_gu_scale_mma=dummy_u8,
+                    sh_dn_vals=sh_dn,
+                    sh_dn_scale_mma=dummy_u8,
+                    workspace=ws_ffn,
+                    out=out,
+                    top_k=3,
+                    routed_scaling_factor=1.0,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=ffn_h,
+                ),
+            ),
+            (
+                "TrellisMXPreFFNMegakernel",
+                lambda: tmx_mod.launch_trellismx_pre_ffn(
+                    mode="ffn_only",
+                    y_norm=y_norm,
+                    w_router=w_router,
+                    correction_bias=dummy_u8,
+                    sh_gu_vals=sh_gu_tmx,
+                    sh_gu_scale_mma=dummy_u8,
+                    sh_dn_vals=sh_dn_tmx,
+                    sh_dn_scale_mma=dummy_u8,
+                    gate_up_suh=dummy_u8,
+                    p8_packed_a=dummy_u8,
+                    p8_scale_flat=dummy_u8,
+                    topk_ids_out=topk_ids,
+                    topk_weights_out=topk_w,
+                    shared_out=out,
+                    ws=ws_tmx,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=pre_h,
+                ),
+            ),
+            (
+                "TrellisMXPostFFNMegakernel",
+                lambda: tmx_mod.launch_trellismx_post_ffn(
+                    routes=dummy_u8,
+                    topk_weights=topk_w,
+                    topk_ids=topk_ids,
+                    shared_out=out,
+                    ws=ws_tmx,
+                    combined_out=out,
+                    num_experts=128,
+                    full_tail=False,
+                    max_rows=8,
+                    ctas_per_sm=2,
+                    sm_count=explicit_sm_count,
+                    compiled=post_h,
+                ),
+            ),
+        )
+
+    # 1. 188-SM compiled 376-CTA kernels emit min_compute_sms=188 on a 188-SM host.
+    active_sms["value"] = 188
+    for owner, launch_fn in _call_all(188):
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            launch_fn()
+        assert tracker["min_compute_sms"] == 188, owner
+        assert len(launched) == 1, owner
+
+    # 2. The same 188-SM (376-CTA) kernels must fail closed on a 110-SM RTX PRO 5000
+    #    before run_compiled is invoked and without recording a graph floor.
+    active_sms["value"] = 110
+    for owner, launch_fn in _call_all(188):
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            with pytest.raises(
+                ValueError,
+                match=rf"{owner} requires 188 co-resident SMs.*exposes 110",
+            ):
+                launch_fn()
+        assert tracker["min_compute_sms"] == 0, owner
+        assert launched == [], owner
+
+    # 3. 110-SM compiled 220-CTA kernels run on both 188-SM export hosts and 110-SM GPUs,
+    #    recording min_compute_sms=110, and reject 84-SM partitions.
+    for host_sms in (188, 110):
+        active_sms["value"] = host_sms
+        for owner, launch_fn in _call_all(110, explicit_sm_count=110):
+            launched.clear()
+            with track_capture_min_compute_sms() as tracker:
+                launch_fn()
+            assert tracker["min_compute_sms"] == 110, (owner, host_sms)
+            assert len(launched) == 1, (owner, host_sms)
+
+    active_sms["value"] = 84
+    for owner, launch_fn in _call_all(110, explicit_sm_count=110):
+        launched.clear()
+        with pytest.raises(
+            ValueError,
+            match=rf"{owner} requires 110 co-resident SMs.*exposes 84",
+        ):
+            launch_fn()
+        assert launched == [], owner
+
+    # 4. launch_w4a8_persistent_layer validates sm_count against compiled metadata.
+    active_sms["value"] = 188
+    layer_h_188 = _make_handles(188)[0]
+    with pytest.raises(ValueError, match="sm_count: compiled=188, launch=110"):
+        layer_mod.launch_w4a8_persistent_layer(
+            mode="ffn_only",
+            y_norm=y_norm,
+            w_router=w_router,
+            correction_bias=dummy_u8,
+            w13_rp=dummy_u8,
+            w13_sfb=dummy_u8,
+            w2_rp=dummy_u8,
+            w2_sfb=dummy_u8,
+            sh_gu_vals=sh_gu,
+            sh_gu_scale_mma=dummy_u8,
+            sh_dn_vals=sh_dn,
+            sh_dn_scale_mma=dummy_u8,
+            ws=ws_layer,
+            combined_out=out,
+            max_rows=8,
+            ctas_per_sm=2,
+            sm_count=110,
+            compiled=layer_h_188,
+        )
+
+
 @pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])
 @pytest.mark.parametrize("cps", [1, 2])
 @pytest.mark.parametrize("use_pdl", [False, True])

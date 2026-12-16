@@ -510,11 +510,26 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
         device=torch.device("cuda", 0),
     )
     assert len(residency_calls) == 1
-    assert residency_calls[0]["required_sms"] == pwm.TWOSHOT_REQUIRED_SMS
+    assert residency_calls[0]["required_sms"] == 1
     assert len(contract_calls) == 1
     assert contract_calls[0]["contract"][0] == 2
     assert contract_calls[0]["contract"][-1] == rt_cuda_path.layout.slab_bytes
     rt_cuda_path._coordinated_close_complete = True
+
+    # Explicit grid_x checks the actual resolved CTA count (max_rows // world_size = 8).
+    rt_cuda_explicit = pwm.PCIeWireMxfp8RSAG(
+        rank=0,
+        world_size=2,
+        max_rows=16,
+        row_elems=128,
+        rs_wire="bf16",
+        exchange_group=sentinel_group,
+        device=torch.device("cuda", 0),
+        grid_x=64,
+    )
+    assert len(residency_calls) == 2
+    assert residency_calls[1]["required_sms"] == 8
+    rt_cuda_explicit._coordinated_close_complete = True
 
     # Now exercise full CPU eager + capture + strict close lifecycle.
     rt = pwm.PCIeWireMxfp8RSAG(
@@ -593,7 +608,7 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
         device=torch.device("cuda", 0),
     )
     assert rt_cuda_default_group.exchange_group is sentinel_group
-    assert len(contract_calls) == 2
+    assert len(contract_calls) == 3
     rt_cuda_default_group._coordinated_close_complete = True
 
     # Strict close failure must mark runtime closed (blocking new launches) while

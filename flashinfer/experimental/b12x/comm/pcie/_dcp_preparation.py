@@ -113,14 +113,24 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             ),
         )
     requested_threads = int(call.get("threads", 256))
-    requested_blocks = int(call.get("block_limit", 16))
-    effective_threads, effective_blocks = runtime._resolve_launch_config(
-        threads=requested_threads,
-        block_limit=requested_blocks,
-        max_threads=1024
-        if surface.endswith("all_gather_heads") and runtime.world_size == 2
-        else 512,
+    has_explicit_block_limit = "block_limit" in call and call["block_limit"] is not None
+    requested_blocks = int(call["block_limit"]) if has_explicit_block_limit else 16
+    resolve_fn = runtime._resolve_launch_config
+    resolve_code = getattr(
+        getattr(resolve_fn, "__func__", resolve_fn), "__code__", None
     )
+    resolve_kwargs: dict[str, object] = {
+        "threads": requested_threads,
+        "block_limit": requested_blocks,
+        "max_threads": (
+            1024
+            if surface.endswith("all_gather_heads") and runtime.world_size == 2
+            else 512
+        ),
+    }
+    if resolve_code is not None and "explicit_block_limit" in resolve_code.co_varnames:
+        resolve_kwargs["explicit_block_limit"] = has_explicit_block_limit
+    effective_threads, effective_blocks = resolve_fn(**resolve_kwargs)
     metadata = {"threads": effective_threads, "block_limit": effective_blocks}
     if surface.endswith("lse_reduce_scatter"):
         value = _call_value(call, "partial_output")

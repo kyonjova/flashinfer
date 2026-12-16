@@ -297,6 +297,7 @@ class _PersistentState:
                 oa=q.oa,
                 max_rows=q.max_rows,
                 ctas_per_sm=cfg.ctas_per_sm,
+                sm_count=self.sm_count,
                 use_pdl=q.use_pdl,
                 score_func=q.score_func,
                 csf_inline=q.csf_inline,
