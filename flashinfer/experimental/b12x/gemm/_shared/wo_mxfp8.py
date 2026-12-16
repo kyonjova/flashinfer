@@ -146,6 +146,8 @@ class WOProjectionBinding:
     tmp: torch.Tensor | None
     tmp_q: MXFP8Rows
     output: torch.Tensor
+    wob_scratch: torch.Tensor | None = None
+    wob_flags: torch.Tensor | None = None
     return_3d: bool = False
     # DeepGEMM-style regime hint forwarded to the wo_b up-projection (N=hidden,
     # the n>1536 path). None keeps the M-independent default tile.
@@ -174,6 +176,8 @@ class WOProjectionInvRopeBinding:
     tmp_q: MXFP8Rows
     output: torch.Tensor
     heads_per_group: int
+    wob_scratch: torch.Tensor | None = None
+    wob_flags: torch.Tensor | None = None
     nope_dim: int = 448
     rope_dim: int = 64
     return_3d: bool = False

@@ -1740,8 +1740,7 @@ def _tuning_parameters(query, device):
                     return False
                 if chunks_per_split <= 4:
                     return parameters["mma_warps"] in (2, 4)
-                warps8_div = 16 if sm121_n16 else 8
-                if chunks_per_split % warps8_div == 0 and (
+                if chunks_per_split % 8 == 0 and (
                     query.num_tokens <= 16
                     or (device is not None and device.sm_count <= 64)
                 ):

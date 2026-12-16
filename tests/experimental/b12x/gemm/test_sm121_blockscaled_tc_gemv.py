@@ -588,8 +588,8 @@ def test_sm121_mxfp8_tc_gemv_swiglu_provided_workspace_cuda_graph_parity() -> No
                 graph.reset()
 
 
-def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
-    """SM121 tile_n=16 candidates exclude odd-chunk warps=8 and expose even-chunk warps=2."""
+def test_sm121_mxfp8_tc_gemv_warps2_candidates_and_evict_v4_tail_loads() -> None:
+    """SM121 tile_n=16 retains warps=8 candidates, exposes warps=2 when chunks_per_split%8==4, and uses evict-first v4 loads."""
     import inspect
 
     from b12x.gemm.blockscaled import _mxfp8_tc_gemv
@@ -607,9 +607,8 @@ def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
             if cfg.mode == "a16" and cfg.a16_backend == "tc_gemv" and cfg.tile_n == 16
         }
 
-    # K=5120 (80 chunks): sk=2 gives chunks_per_split=40 (% 16 == 8), so SM121
-    # excludes warps=8 (odd chunks_per_warp=5) while keeping sk=1 warps=8 (10)
-    # and exposing sk=4 warps=2 (even chunks_per_warp=10).
+    # K=5120 (80 chunks): SM121 retains sk=2 warps=8 and warps=4, sk=1 warps=8,
+    # and exposes sk=4 warps=2 (chunks_per_split=20, % 4 == 0 and % 8 != 0).
     for n in (1152, 1792):
         q_5120 = BlockscaledQuery(
             recipe="mxfp8",
@@ -620,15 +619,14 @@ def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
             source_contiguous=True,
         )
         choices_121 = _tc_choices(q_5120, sm121)
-        assert (2, 8) not in choices_121
+        assert (2, 8) in choices_121
         assert (2, 4) in choices_121
         assert (1, 8) in choices_121
         assert (4, 2) in choices_121
-        # SM120 retains odd chunks_per_warp warps=8 candidates.
         assert (2, 8) in _tc_choices(q_5120, sm120)
 
     # K=1280 (20 chunks): sk=1 gives chunks_per_split=20 (% 4 == 0, % 8 != 0),
-    # so SM121 includes warps=2 (even chunks_per_warp=10) alongside warps=4.
+    # so SM121 includes warps=2 alongside warps=4.
     q_1280 = BlockscaledQuery(
         recipe="mxfp8",
         num_tokens=8,
@@ -642,8 +640,7 @@ def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
     assert (1, 4) in choices_1280
     assert (1, 2) not in _tc_choices(q_1280, sm120)
 
-    # K=1536 (24 chunks): sk=1 gives chunks_per_split=24 (% 16 == 8), so SM121
-    # excludes warps=8 (odd chunks_per_warp=3).
+    # K=1536 (24 chunks): SM121 retains warps=8 alongside warps=4.
     q_1536 = BlockscaledQuery(
         recipe="mxfp8",
         num_tokens=8,
@@ -652,7 +649,7 @@ def test_sm121_mxfp8_tc_gemv_candidates_enforce_even_chunks_per_warp() -> None:
         out_features=25600,
         source_contiguous=True,
     )
-    assert (1, 8) not in _tc_choices(q_1536, sm121)
+    assert (1, 8) in _tc_choices(q_1536, sm121)
     assert (1, 4) in _tc_choices(q_1536, sm121)
 
     # Tail and tile_n=32 loads use non-side-effecting evict-first v4 intrinsics.
@@ -915,3 +912,124 @@ def test_sm121_mxfp8_tc_gemv_non_dsmem_splitk_override_gpu(
         torch.cuda.synchronize()
         assert torch.isfinite(out).all()
         assert_close(out, src.float() @ decoded.T)
+
+
+def test_mxfp8_tc_gemv_dynamic_smem_helper_matches_kernels() -> None:
+    """Shared dynamic SMEM helper matches MXFP8 and WO-A kernel allocations."""
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        MXFP8MultiRowTCGemvKernel,
+        mxfp8_tc_gemv_dynamic_smem_bytes,
+    )
+    from b12x.gemm.wo_projection._tc_gemv import GroupedWoaTCGemvKernel
+
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(8, 8, 1) == 2048
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(8, 16, 1) == 8192
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(4, 8, 1) == 1024
+    assert mxfp8_tc_gemv_dynamic_smem_bytes(4, 8, 2) == 4096
+
+    for warps in (2, 4, 8):
+        for max_rows in (1, 8, 16):
+            max_m_tiles = (max_rows + 7) // 8
+            for n_per_cta in (16, 32):
+                n_tiles = n_per_cta // 16
+                kern = MXFP8MultiRowTCGemvKernel(
+                    n=256,
+                    in_features=1024,
+                    padded_k=1024,
+                    max_m_tiles=max_m_tiles,
+                    split_k=1,
+                    warps=warps,
+                    n_per_cta=n_per_cta,
+                )
+                assert kern.dynamic_smem_bytes == mxfp8_tc_gemv_dynamic_smem_bytes(
+                    warps, max_rows, n_tiles
+                )
+            woa = GroupedWoaTCGemvKernel(
+                groups=2,
+                rank=64,
+                group_width=1024,
+                max_m_tiles=max_m_tiles,
+                split_k=1,
+                warps=warps,
+            )
+            assert woa.dynamic_smem_bytes == mxfp8_tc_gemv_dynamic_smem_bytes(
+                warps, max_rows, 1
+            )
+
+
+def test_mxfp8_tc_gemv_single_wave_dsmem_validation_uses_actual_smem_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-wave DSMEM validation queries actual kernel dynamic SMEM for M<=8 and M=16."""
+    from b12x._lib.utils import dsmem as dsmem_mod
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+
+    device = require_b12x()
+    ordinal = int(device.index or 0)
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+    active_sms = dsmem_mod.get_active_sm_count(ordinal)
+    n_blocks = active_sms // 2 + 1
+    n_cols = n_blocks * 16
+
+    observed: list[tuple[str, int, int, bool]] = []
+    real_validate = dsmem_mod.validate_launcher_dsmem_cluster
+
+    def _spy_validate(launcher, **kwargs):
+        ok = real_validate(launcher, **kwargs)
+        observed.append(
+            (
+                kwargs["dynamic_smem_bytes"],
+                getattr(launcher, "dynamic_smem_bytes", -1),
+                kwargs["grid_x"],
+                ok,
+            )
+        )
+        return ok
+
+    monkeypatch.setattr(bs_tc, "validate_launcher_dsmem_cluster", _spy_validate)
+    monkeypatch.setattr(wo_tc, "validate_launcher_dsmem_cluster", _spy_validate)
+
+    for max_rows, expected_smem in ((8, 2048), (16, 8192)):
+        observed.clear()
+        fn = bs_tc.compile_mxfp8_tc_gemv(
+            ordinal, n_cols, 2048, 2048, max_rows, 2, 8, 16, use_pdl=False
+        )
+        assert fn.use_dsmem is True
+        assert fn.dynamic_smem_bytes == expected_smem
+        assert observed == [(expected_smem, expected_smem, n_blocks, True)]
+
+        observed.clear()
+        fn_rope = bs_tc.compile_mxfp8_tc_gemv_rope(
+            ordinal,
+            max(128, ((n_cols + 127) // 128) * 128),
+            2048,
+            2048,
+            max_rows,
+            2,
+            8,
+            16,
+            head_dim=128,
+            rope_dim=64,
+            use_pdl=False,
+        )
+        assert fn_rope.dynamic_smem_bytes == expected_smem
+        if fn_rope.use_dsmem:
+            assert observed and observed[-1][0] == expected_smem
+            assert observed[-1][1] == expected_smem
+
+        observed.clear()
+        fn_woa = wo_tc.compile_grouped_woa_tc_gemv(
+            ordinal,
+            1,
+            n_cols,
+            4096,
+            max_rows,
+            2,
+            8,
+            fuse_inv_rope=True,
+            use_pdl=False,
+        )
+        assert fn_woa.use_dsmem is True
+        assert fn_woa.dynamic_smem_bytes == expected_smem
+        assert observed == [(expected_smem, expected_smem, n_blocks, True)]

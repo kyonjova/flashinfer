@@ -97,10 +97,12 @@ def test_sm121_plain_decode_admits_a16_tc_gemv_default_and_keeps_mxfp8_reachable
         max_tokens=max_tokens,
         operation="plain",
     )
+    k_b = groups * rank
     expected = WoProjectionConfig(
         backend="a16_tc_gemv",
         decode_tile_n=16,
         wo_a_split_k=1,
+        wo_b_split_k=2 if (k_b >= 2048 and (k_b // 64) % 2 == 0) else 1,
         wo_a_warps=expected_wa,
         wo_b_warps=expected_wb,
     )
@@ -1269,8 +1271,8 @@ def test_grouped_woa_alignment_validation_and_inv_rope_parity():
                 torch.testing.assert_close(tmp.float(), ref, rtol=2e-2, atol=2e-2)
 
 
-def test_sm121_wo_projection_exposes_sk1_wob_and_non_dsmem_woa_candidates():
-    """SM121 WO tuning defaults WO-B to split_k=1 and races non-DSMEM and DSMEM split-K."""
+def test_sm121_wo_projection_keeps_sk2_wob_default_and_exposes_sk1_and_non_dsmem_candidates():
+    """SM121 WO tuning keeps WO-B split_k=2 default for K_b>=2048 and races sk=1 and non-DSMEM split-K."""
     from b12x.gemm import wo_projection as wo
 
     q = _query(
@@ -1282,11 +1284,23 @@ def test_sm121_wo_projection_exposes_sk1_wob_and_non_dsmem_woa_candidates():
         operation="inv_rope",
     )
     default_cfg = TUNING.default_config(q, GB10)
-    assert default_cfg.wo_b_split_k == 1
+    assert default_cfg.wo_b_split_k == 2
     assert default_cfg.wo_a_dsmem is None
     assert default_cfg.wo_b_dsmem is None
 
-    # Verify _compile_jobs passes wo_b_split_k=1 for the default SM121 config.
+    # Smaller K_b (< 2048) retains wo_b_split_k=1 as default.
+    q_small_kb = _query(
+        groups=1,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+        max_tokens=8,
+        operation="inv_rope",
+    )
+    assert TUNING.default_config(q_small_kb, GB10).wo_b_split_k == 1
+
+    # Verify _compile_jobs passes wo_b_split_k=2 for the default SM121 config and
+    # supports explicit wo_b_split_k=1 / wo_b_dsmem=False selections.
     caps = wo.Caps(
         device="cuda:0",
         max_tokens=8,
@@ -1306,15 +1320,29 @@ def test_sm121_wo_projection_exposes_sk1_wob_and_non_dsmem_woa_candidates():
         },
     )
     dev_gb10 = SimpleNamespace(identity=GB10, ordinal=0)
-    jobs_sk1 = decl._compile_jobs(default_cfg, dev_gb10)
-    wob_job_sk1 = next(j for j in jobs_sk1 if j.factory.endswith(":compile_a16_wo_b"))
-    # Args: (DEVICE_ORDINAL, hidden, k_b, k_b, max_tokens, sk_b, wo_b_warps, decode_tile_n)
-    assert wob_job_sk1.args[5] == 1
+    jobs_def = decl._compile_jobs(default_cfg, dev_gb10)
+    woa_job_def = next(j for j in jobs_def if j.factory.endswith(":compile_a16_wo_a"))
+    wob_job_def = next(j for j in jobs_def if j.factory.endswith(":compile_a16_wo_b"))
+    # Uniform compile-job arity: explicit use_dsmem at the final position.
+    assert len(woa_job_def.args) == 13
+    assert woa_job_def.args[12] is None
+    assert len(wob_job_def.args) == 9
+    assert wob_job_def.args[5] == 2
+    assert wob_job_def.args[8] is None
 
-    cfg_sk2 = replace(default_cfg, wo_b_split_k=2, wo_b_dsmem=False)
-    TUNING.validate_config(q, cfg_sk2, GB10)
-    jobs_sk2 = decl._compile_jobs(cfg_sk2, dev_gb10)
+    cfg_sk1 = replace(default_cfg, wo_b_split_k=1, wo_b_dsmem=None)
+    TUNING.validate_config(q, cfg_sk1, GB10)
+    jobs_sk1 = decl._compile_jobs(cfg_sk1, dev_gb10)
+    wob_job_sk1 = next(j for j in jobs_sk1 if j.factory.endswith(":compile_a16_wo_b"))
+    assert len(wob_job_sk1.args) == 9
+    assert wob_job_sk1.args[5] == 1
+    assert wob_job_sk1.args[8] is None
+
+    cfg_sk2_nodsmem = replace(default_cfg, wo_b_split_k=2, wo_b_dsmem=False)
+    TUNING.validate_config(q, cfg_sk2_nodsmem, GB10)
+    jobs_sk2 = decl._compile_jobs(cfg_sk2_nodsmem, dev_gb10)
     wob_job_sk2 = next(j for j in jobs_sk2 if j.factory.endswith(":compile_a16_wo_b"))
+    assert len(wob_job_sk2.args) == 9
     assert wob_job_sk2.args[5] == 2
     assert wob_job_sk2.args[8] is False
 
@@ -1381,8 +1409,10 @@ def test_sm121_wo_projection_exposes_sk1_wob_and_non_dsmem_woa_candidates():
             TUNING.validate_config(q, bad, GB10)
 
 
-def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu():
-    """Prepared WO projection runs non-DSMEM split-K on both WO-A and WO-B via shared scratch."""
+def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Prepared WO projection runs non-DSMEM split-K via shared layout for run() and run_wo_b()."""
     import torch
 
     from b12x.gemm import wo_projection as wo
@@ -1390,10 +1420,19 @@ def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu():
         materialize_mxfp8_scale_rows,
         quantize_wo_projection_weights_mxfp8_torch,
     )
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as bs_tc
+    from b12x.gemm.wo_projection import _preparation as wo_prep
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
     from b12x.preparation import PreparationSession, PreparedCall
     from tests.experimental.b12x.conftest import require_b12x
 
     device = require_b12x()
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    wo_prep.compile_a16_wo_a.cache_clear()
+    wo_prep.compile_a16_wo_b.cache_clear()
+    wo_tc.compile_grouped_woa_tc_gemv.cache_clear()
+    bs_tc.compile_mxfp8_tc_gemv.cache_clear()
+
     torch.manual_seed(9500)
     groups, rank, width, hidden, m = 2, 1024, 4096, 5120, 4
     w_a = (torch.randn((groups, rank, width), device=device) * 0.03).bfloat16()
@@ -1428,7 +1467,9 @@ def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu():
         wo_b_dsmem=False,
     )
     plan = wo.plan(caps, override=cfg)
-    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+    src = (torch.randn((m, groups, width), device=device) * 0.2).bfloat16()
+    out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    with PreparationSession(device=device, autotune=True, compile_workers=1) as sess:
         sess.prepare(
             (
                 plan.request(
@@ -1440,13 +1481,13 @@ def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu():
         st = plan.prepared.state
         assert getattr(st.a16_wo_a, "use_dsmem", True) is False
         assert getattr(st.a16_wo_b, "use_dsmem", True) is False
-        src = (torch.randn((m, groups, width), device=device) * 0.2).bfloat16()
         sc = tuple(
             torch.empty(sp.shape, dtype=sp.dtype, device=device)
             for sp in st.scratch_specs()
         )
-        out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=device)
         b = st.bind(scratch=sc, source_tgd=src, weights=weights, out=out)
+        assert b.wob_scratch is not None
+        assert b.wob_flags is not None
         st.run(b)
         torch.cuda.synchronize()
         assert torch.isfinite(out).all()
@@ -1455,3 +1496,10 @@ def test_wo_projection_a16_non_dsmem_splitk_woa_and_wob_gpu():
         )
         ref = mid.to(torch.bfloat16).float() @ w_b_deq.T
         torch.testing.assert_close(out.float(), ref, rtol=3e-2, atol=3e-2)
+
+        out_b = torch.full(
+            (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        st.run_wo_b(wo_b=weights.wo_b, out=out_b, scratch=sc)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_b.float(), out.float(), rtol=0, atol=0)

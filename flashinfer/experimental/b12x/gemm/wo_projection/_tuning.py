@@ -466,10 +466,7 @@ def _validate(query, config, device):
             )
             or (
                 config.wo_b_dsmem is not None
-                and (
-                    type(config.wo_b_dsmem) is not bool
-                    or config.wo_b_split_k not in (2, 4)
-                )
+                and (type(config.wo_b_dsmem) is not bool or config.wo_b_split_k != 2)
             )
             or config.wo_a_mma_tiler_mn is not None
             or config.wo_b_mma_tiler_mn is not None
@@ -832,13 +829,17 @@ def _default(query, device):
     if use_inv_rope_a16 or _sm121_plain_a16_default_eligible(query, device):
         if _is_sm121(device):
             # On 48-SM SM121 (GB10), decode_tile_n=16 avoids halving WO-B CTA count
-            # at M >= 25, and keeping wo_a_warps=8 up to M=24 (or when WO-A has
+            # at M >= 25, wo_b_split_k=2 (auto-DSMEM) keeps WO-B split-K enabled
+            # for K_b >= 2048, and keeping wo_a_warps=8 up to M=24 (or when WO-A has
             # <= 64 CTAs and cannot fill 2 CTAs/SM across 48 SMs) hides LPDDR5x latency.
             wo_a_ctas = query.groups * (query.rank // 16)
+            k_b = query.groups * query.rank
+            wo_b_split_k = 2 if (k_b >= 2048 and (k_b // 64) % 2 == 0) else 1
             return WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=16,
                 wo_a_split_k=1,
+                wo_b_split_k=wo_b_split_k,
                 wo_a_warps=8 if (query.max_tokens <= 24 or wo_a_ctas <= 64) else 4,
                 wo_b_warps=8 if query.max_tokens <= 8 else 4,
             )
@@ -1069,18 +1070,6 @@ def _parameters(query, device):
         if choice["wo_b_split_k"] > 1 and choice["decode_tile_n"] != 16:
             return False
         if sm121_a16_dsmem_race:
-            if (
-                choice["wo_a_split_k"] > 1
-                and choice["wo_a_warps"] == 8
-                and ((query.group_width // 64) // choice["wo_a_split_k"]) % 16 != 0
-            ):
-                return False
-            if (
-                choice["wo_b_split_k"] > 1
-                and choice["wo_b_warps"] == 8
-                and ((k_b // 64) // choice["wo_b_split_k"]) % 16 != 0
-            ):
-                return False
             if choice["wo_a_split_k"] == 1:
                 if choice["wo_a_dsmem"] is not None:
                     return False
