@@ -2669,16 +2669,15 @@ class PCIeDCPA2APool:
         self._capture_channel_stack.append(channel)
         try:
             if self.max_concurrent_channels > 1:
-                per_channel_sms = _resolved_block_limit_override(
-                    self._block_limit_override
+                require_min_compute_sms(
+                    _construction_required_sms(
+                        self._block_limit_override,
+                        max_concurrent_channels=self.max_concurrent_channels,
+                    ),
+                    device=self.device,
+                    stream=stream,
+                    owner="PCIe DCP A2A pool capture",
                 )
-                if per_channel_sms > 0:
-                    require_min_compute_sms(
-                        per_channel_sms * self.max_concurrent_channels,
-                        device=self.device,
-                        stream=stream,
-                        owner="PCIe DCP A2A pool capture",
-                    )
             if logical_id is not None:
                 self._captured_channel_ids.add(logical_id)
             yield channel

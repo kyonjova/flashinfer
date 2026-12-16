@@ -79,13 +79,9 @@ def scale_min_compute_sms(multiplier: int):
         _CAPTURE_MIN_COMPUTE_SMS_LOCAL.min_compute_sms_scale = previous
 
 
-@torch._dynamo.disable
-def get_visible_sm_count(
+def _physical_sm_count(
     device: torch.device | int | str,
-    *,
-    stream: object | None = None,
-) -> int:
-    """Return usable SM count for ``device``, clamped by any active CUDA Green Context."""
+) -> tuple[int, torch.device | None, int | None]:
     dev, ordinal = _normalize_cuda_device(device)
     if (
         dev is not None
@@ -97,6 +93,17 @@ def get_visible_sm_count(
         physical_sms = int(
             torch.cuda.get_device_properties(device).multi_processor_count
         )
+    return physical_sms, dev, ordinal
+
+
+@torch._dynamo.disable
+def get_visible_sm_count(
+    device: torch.device | int | str,
+    *,
+    stream: object | None = None,
+) -> int:
+    """Return usable SM count for ``device``, clamped by any active CUDA Green Context."""
+    physical_sms, dev, ordinal = _physical_sm_count(device)
     if dev is None or ordinal is None:
         return physical_sms
     green_sms = _active_green_ctx_sm_count(ordinal, stream=stream)

@@ -8,7 +8,6 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.device_constants import copy_to_device_constant
-from b12x._lib.utils.device import scale_min_compute_sms
 from b12x.preparation import (
     MemoryRequirements,
     PersistentMemory,
@@ -166,12 +165,10 @@ class SelectedGatherState:
             raise ValueError(
                 "selected gather input differs from the prepared shape or dtype"
             )
-        if not runtime._device_slot_selection:
-            # Selected barrier kernels retire device epochs even in eager warmup.
-            # Enter the same bank sequence as ordinary captured DCP operations.
-            runtime._graph_base_slot = runtime._next_slot & 1
-            runtime._device_slot_selection = True
-        bank = runtime._graph_base_slot
+        needs_graph_slot = not runtime._device_slot_selection
+        # Selected barrier kernels retire device epochs even in eager warmup.
+        # Enter the same bank sequence as ordinary captured DCP operations.
+        bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
         self.launcher(
             source.data_ptr(),
             output.data_ptr(),
@@ -183,6 +180,9 @@ class SelectedGatherState:
             runtime._exchange_offset,
             runtime._exchange_counter_offset,
         )
+        if needs_graph_slot:
+            runtime._graph_base_slot = bank
+            runtime._device_slot_selection = True
         return output
 
     def run(self, *, local_input, out):
@@ -311,8 +311,7 @@ class VarlenGatherState:
         runtime._check_stream()
         needs_graph_slot = not runtime._device_slot_selection
         bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
-        channels = int(getattr(runtime, "_max_concurrent_channels", 1))
-        with scale_min_compute_sms(channels):
+        with runtime._concurrent_residency_scope():
             self.launcher(
                 out.data_ptr(),
                 counts.data_ptr(),

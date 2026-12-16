@@ -2,7 +2,6 @@
 
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
-import os
 
 from b12x.preparation import (
     AutotuneEffort,
@@ -109,16 +108,30 @@ class CollectiveQuery:
 
 def _resident_block_cap(device, setup, *, max_blocks: int = 64) -> int:
     """Return the per-channel resident CTA ceiling for candidate generation."""
+    from .pcie_oneshot import _test_visible_sm_count
+
     hard_max = int(max_blocks)
-    if device is None:
-        return hard_max
-    sm_count = getattr(device, "sm_count", None)
-    if sm_count is None or int(sm_count) <= 0:
-        return hard_max
-    visible_sms = int(sm_count)
-    test_visible_sms = int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
+    visible_sms: int | None = None
+    if device is not None:
+        sm_count = getattr(device, "sm_count", None)
+        if sm_count is not None and int(sm_count) > 0:
+            visible_sms = int(sm_count)
+    setup_visible_sms = setup.get("visible_sms")
+    if setup_visible_sms is not None and int(setup_visible_sms) > 0:
+        visible_sms = (
+            int(setup_visible_sms)
+            if visible_sms is None
+            else min(visible_sms, int(setup_visible_sms))
+        )
+    test_visible_sms = _test_visible_sm_count()
     if test_visible_sms > 0:
-        visible_sms = min(visible_sms, test_visible_sms)
+        visible_sms = (
+            test_visible_sms
+            if visible_sms is None
+            else min(visible_sms, test_visible_sms)
+        )
+    if visible_sms is None:
+        return hard_max
     channels = max(1, int(setup.get("max_concurrent_channels", 1)))
     return max(1, min(hard_max, visible_sms // channels))
 
@@ -129,7 +142,11 @@ def _configs(query, device=None):
         blocks = int(call.get("blocks", call.get("block_limit", 16)))
         threads = int(call["threads"])
         if name in ("dcp_route_separate", "dcp_route_row"):
-            if name == "dcp_route_separate" or pairwise_device(device):
+            if name == "dcp_route_separate" or (
+                pairwise_device(device)
+                and blocks
+                <= _resident_block_cap(device, payload["setup"], max_blocks=64)
+            ):
                 yield CollectiveConfig(
                     implementation=name, threads=threads, blocks=blocks
                 )
@@ -238,6 +255,24 @@ def _configs(query, device=None):
             )
             yield CollectiveConfig(
                 implementation=name, threads=threads, blocks=min(blocks, pr_max)
+            )
+        elif name in (*TWOSHOT_ALTERNATIVES, "dcp", "dcp_word"):
+            if name == "dcp_word":
+                from ._word_exchange import MAX_BLOCKS as _WORD_MAX_BLOCKS
+
+                cap = _resident_block_cap(
+                    device, payload["setup"], max_blocks=_WORD_MAX_BLOCKS
+                )
+            else:
+                cap = _resident_block_cap(device, payload["setup"], max_blocks=64)
+            default_blocks = (
+                blocks
+                if name in ("dcp", "dcp_word")
+                and payload["setup"].get("blocks_override", 0)
+                else min(blocks, cap)
+            )
+            yield CollectiveConfig(
+                implementation=name, threads=threads, blocks=default_blocks
             )
         else:
             yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
@@ -516,13 +551,16 @@ def _validate_query(query, device):
 
 
 @lru_cache(maxsize=1)
-def _legal_configs(query, device):
+def _legal_configs(query, device, test_visible_sms: int = 0):
+    del test_visible_sms
     return frozenset(_configs(query, device))
 
 
 def _validate_config(query, config, device):
+    from .pcie_oneshot import _test_visible_sm_count
+
     if not isinstance(config, CollectiveConfig) or config not in _legal_configs(
-        query, device
+        query, device, _test_visible_sm_count()
     ):
         raise ValueError(
             "configuration is outside the native collective parameter space"
@@ -663,6 +701,8 @@ def _bucket(query):
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
             )
+        if "visible_sms" in setup:
+            alternatives[name]["visible_sms"] = int(setup["visible_sms"])
     if len(sizes) != 1:
         raise ValueError("collective alternatives disagree on payload size")
     size = sizes.pop()

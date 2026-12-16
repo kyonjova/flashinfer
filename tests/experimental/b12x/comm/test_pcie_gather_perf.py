@@ -347,7 +347,8 @@ def test_dcp_query_from_runtime_respects_explicit_gather_pull_override() -> None
             threads,
             block_limit,
             max_threads=512,
-            explicit_block_limit=False: (
+            explicit_block_limit=False,
+            check_block_limit=True: (
                 threads,
                 block_limit,
             ),

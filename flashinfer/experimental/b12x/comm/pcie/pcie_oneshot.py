@@ -16,7 +16,11 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from b12x._lib.utils.device import get_visible_sm_count, require_min_compute_sms
+from b12x._lib.utils.device import (
+    _physical_sm_count,
+    get_visible_sm_count,
+    require_min_compute_sms,
+)
 from b12x.preparation.types import Plan, require_prepared
 from ._cuda_ipc import CudaRTError, CudaRTLibrary
 
@@ -849,13 +853,39 @@ def _exchange_setup_failures(
     return tuple(statuses)
 
 
+def _test_visible_sm_count() -> int:
+    """Return test-only SM ceiling from ``B12X_PCIE_TEST_VISIBLE_SM_COUNT``, or 0."""
+    return int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
+
+
 def _visible_sm_count(device: torch.device) -> int:
     """Return visible SM count for ``device``, bounded by any test override."""
     visible_sms = int(get_visible_sm_count(device))
-    test_visible_sms = int(os.getenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "0") or "0")
+    test_visible_sms = _test_visible_sm_count()
     if test_visible_sms > 0:
         visible_sms = min(visible_sms, test_visible_sms)
     return visible_sms
+
+
+def _partitioned_visible_sm_count(device: torch.device) -> Optional[int]:
+    """Return visible SMs when ``device`` exposes fewer SMs than physical hardware."""
+    if device.type != "cuda":
+        return None
+    try:
+        visible_sms = _visible_sm_count(device)
+    except (RuntimeError, AssertionError):
+        if not torch.cuda.is_available():
+            return None
+        raise
+    try:
+        physical_sms, _, _ = _physical_sm_count(device)
+    except (RuntimeError, AssertionError):
+        if not torch.cuda.is_available():
+            return visible_sms
+        raise
+    if visible_sms < physical_sms:
+        return visible_sms
+    return None
 
 
 def _resident_block_capacity(

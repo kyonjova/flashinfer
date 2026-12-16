@@ -98,6 +98,11 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     channels = int(getattr(runtime, "_max_concurrent_channels", 1))
     if channels > 1:
         setup_fields["max_concurrent_channels"] = channels
+    from .pcie_oneshot import _partitioned_visible_sm_count
+
+    visible_sms = _partitioned_visible_sm_count(runtime.device)
+    if visible_sms is not None:
+        setup_fields["visible_sms"] = visible_sms
     setup = FrozenMapping(setup_fields)
     if surface.endswith(".all_gather_varlen"):
         from ._gather_preparation import validate_varlen_buffers
@@ -117,6 +122,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     requested_threads = int(call.get("threads", 256))
     has_explicit_block_limit = "block_limit" in call and call["block_limit"] is not None
     requested_blocks = int(call["block_limit"]) if has_explicit_block_limit else 16
+    uses_block_limit = surface.endswith(("lse_reduce_scatter", "all_gather_heads"))
     effective_threads, effective_blocks = runtime._resolve_launch_config(
         threads=requested_threads,
         block_limit=requested_blocks,
@@ -126,6 +132,7 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             else 512
         ),
         explicit_block_limit=has_explicit_block_limit,
+        check_block_limit=uses_block_limit,
     )
     metadata = {"threads": effective_threads, "block_limit": effective_blocks}
     if surface.endswith("lse_reduce_scatter"):

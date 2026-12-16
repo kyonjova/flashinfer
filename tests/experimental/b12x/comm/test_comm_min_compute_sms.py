@@ -1123,6 +1123,18 @@ def test_multi_channel_pool_capture_enforces_and_records_full_grid_floors(
                     owner="PCIe dcp_a2a.all_gather_heads",
                 )
 
+    # Unpinned pool capture still enforces the 1 * max_concurrent_channels floor at entry.
+    with track_capture_min_compute_sms() as dcp_empty_tracker:
+        with dcp_pool_unpinned.capture(stream=fake_stream):
+            pass
+    assert dcp_empty_tracker["min_compute_sms"] == 2
+
+    active_sms["value"] = 1
+    with pytest.raises(ValueError, match="requires 2 co-resident SMs.*exposes 1"):
+        with dcp_pool_unpinned.capture(stream=fake_stream):
+            pass
+    assert dcp_pool_unpinned._capture_channel_stack == []
+
 
 def test_island_copy_checks_min_compute_sms_once_per_collective(
     monkeypatch: pytest.MonkeyPatch,
@@ -2083,3 +2095,519 @@ def test_pooled_dcp_surfaces_scale_min_compute_sms_and_avoid_overcheck(
             cfgs,
         )
         assert any(cfg == cquery.default for cfg in cfgs)
+
+
+def test_scale_min_compute_sms_restores_on_exception_and_nesting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import scale_min_compute_sms
+
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        device_utils,
+        "_normalize_cuda_device",
+        lambda _dev=None: (torch.device("cuda", 0), 0),
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with scale_min_compute_sms(4):
+            with track_capture_min_compute_sms() as inner:
+                require_min_compute_sms(
+                    8, device=torch.device("cuda", 0), available_sms=64
+                )
+            assert inner["min_compute_sms"] == 32
+            raise RuntimeError("boom")
+
+    with track_capture_min_compute_sms() as restored:
+        require_min_compute_sms(8, device=torch.device("cuda", 0), available_sms=64)
+    assert restored["min_compute_sms"] == 8
+
+    with scale_min_compute_sms(2):
+        with scale_min_compute_sms(3):
+            with track_capture_min_compute_sms() as nested:
+                require_min_compute_sms(
+                    5, device=torch.device("cuda", 0), available_sms=64
+                )
+            assert nested["min_compute_sms"] == 30
+        with track_capture_min_compute_sms() as outer:
+            require_min_compute_sms(5, device=torch.device("cuda", 0), available_sms=64)
+        assert outer["min_compute_sms"] == 10
+
+
+def test_selected_gather_defers_slot_commit_on_launcher_failure() -> None:
+    from b12x.comm.pcie import _gather_preparation
+
+    runtime = SimpleNamespace(
+        _device_slot_selection=False,
+        _graph_base_slot=0,
+        _next_slot=1,
+        _staging_ptrs=((0x1000, 0x2000), (0x3000, 0x4000)),
+        _signal_ptrs=(0x5000, 0x6000),
+        _slot_bytes=4096,
+        _exchange_offset=0,
+        _exchange_counter_offset=8192,
+    )
+    should_fail = {"value": True}
+    launches: list[tuple[int, int]] = []
+
+    def fake_launcher(
+        _src, _out, _sel, staging, _sig, rows, slot_stride, _ex_off, _cnt_off
+    ):
+        if should_fail["value"]:
+            raise ValueError("insufficient SMs")
+        launches.append((rows, slot_stride))
+
+    state = _gather_preparation.SelectedGatherState(
+        query=SimpleNamespace(call={"shape": (4, 2, 16), "dtype": "torch.bfloat16"}),
+        runtime=runtime,
+        launcher=fake_launcher,
+        selector=SimpleNamespace(data_ptr=lambda: 0x7000),
+    )
+    source = SimpleNamespace(
+        shape=(4, 2, 16), dtype=torch.bfloat16, data_ptr=lambda: 0x8000
+    )
+    output = SimpleNamespace(
+        shape=(4, 4, 16), dtype=torch.bfloat16, data_ptr=lambda: 0x9000
+    )
+
+    with pytest.raises(ValueError, match="insufficient SMs"):
+        state.run_selected(source, output)
+    assert runtime._device_slot_selection is False
+    assert runtime._graph_base_slot == 0
+    assert launches == []
+
+    should_fail["value"] = False
+    assert state.run_selected(source, output) is output
+    assert runtime._device_slot_selection is True
+    assert runtime._graph_base_slot == 1
+    assert launches == [(4, -4096)]
+
+
+def test_pcie_dcp_pool_init_wires_construction_residency_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import pcie_dcp_a2a
+
+    required_sms_events: list[int] = []
+    monkeypatch.setattr(pcie_dcp_a2a.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(pcie_dcp_a2a.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(
+        pcie_dcp_a2a,
+        "_run_collective_preallocation_setup",
+        lambda **kwargs: kwargs["setup"](),
+    )
+    monkeypatch.setattr(
+        pcie_dcp_a2a,
+        "_require_collective_contract",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        pcie_dcp_a2a,
+        "_require_full_grid_residency",
+        lambda **kwargs: required_sms_events.append(int(kwargs["required_sms"])),
+    )
+
+    pool_unpinned = pcie_dcp_a2a.PCIeDCPA2APool(
+        rank=0,
+        world_size=2,
+        device=torch.device("cuda", 0),
+        max_batch_size=8,
+        total_heads=16,
+        head_dim=64,
+        exchange_group=object(),
+        max_concurrent_channels=2,
+    )
+    pool_unpinned._closed = True
+
+    pool_pinned = pcie_dcp_a2a.PCIeDCPA2APool(
+        rank=0,
+        world_size=2,
+        device=torch.device("cuda", 0),
+        max_batch_size=8,
+        total_heads=16,
+        head_dim=64,
+        exchange_group=object(),
+        max_concurrent_channels=2,
+        block_limit=16,
+    )
+    pool_pinned._closed = True
+
+    assert required_sms_events == [2, 32]
+
+
+def test_dcp_query_from_runtime_skips_block_limit_check_for_non_block_limit_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import _dcp_preparation, pcie_dcp_a2a, pcie_oneshot
+
+    dev = torch.device("cuda", 0)
+    monkeypatch.setattr(pcie_oneshot, "get_visible_sm_count", lambda _d: 24)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(multi_processor_count=188),
+    )
+
+    ch = object.__new__(pcie_dcp_a2a.PCIeDCPA2A)
+    ch.device = dev
+    ch.world_size = 8
+    ch.rank = 0
+    ch.max_batch_size = 64
+    ch.total_heads = 16
+    ch.heads_per_rank = 2
+    ch.head_dim = 64
+    ch.query_head_dim = (3584 * 2 + 896 * 4) // 8
+    ch._slot_bytes = 65536
+    ch._signal_ptrs = (0,) * 8
+    ch._threads_override = 0
+    ch._block_limit_override = 16
+    ch._max_concurrent_channels = 2
+    ch._exchange_chunks = 0
+    ch._exchange_offset = 0
+    ch._exchange_counter_offset = 0
+
+    def _fake_tensor(shape, dtype, ptr):
+        el = torch.empty((), dtype=dtype).element_size()
+        n = 1
+        for d in shape:
+            n *= d
+        return SimpleNamespace(
+            device=dev,
+            dtype=dtype,
+            shape=shape,
+            ndim=len(shape),
+            is_contiguous=lambda: True,
+            stride=lambda: tuple(
+                1
+                if i == len(shape) - 1
+                else (
+                    shape[i + 1] if i == len(shape) - 2 else shape[i + 1] * shape[i + 2]
+                )
+                for i in range(len(shape))
+            ),
+            numel=lambda: n,
+            element_size=lambda: el,
+            nbytes=n * el,
+            data_ptr=lambda: ptr,
+        )
+
+    # _block_limit_override=16 exceeds capacity=12 (24 SMs // 2 channels), so
+    # all_gather_heads must still reject while paired/Kimi/local surfaces succeed.
+    head_in = _fake_tensor((1, 2, 64), torch.bfloat16, 0x100000)
+    head_out = _fake_tensor((1, 16, 64), torch.bfloat16, 0x200000)
+    with pytest.raises(
+        ValueError, match="block_limit=16 exceeds resident SM capacity 12"
+    ):
+        _dcp_preparation.query_from_runtime(
+            ch,
+            surface="DcpAllToAll.all_gather_heads",
+            call={"local_input": head_in, "out": head_out},
+        )
+
+    p_first = _fake_tensor((1, 16), torch.bfloat16, 0x300000)
+    p_second = _fake_tensor((1, 16), torch.bfloat16, 0x400000)
+    q_pair = _dcp_preparation.query_from_runtime(
+        ch,
+        surface="DcpAllToAll.all_gather_pair",
+        call={"local_first": p_first, "local_second": p_second, "row_blocks": 1},
+    )
+    assert q_pair.call["row_blocks"] == 1
+    assert q_pair.setup["visible_sms"] == 24
+
+    monkeypatch.setattr(pcie_dcp_a2a, "_check_four_row_route", lambda *a, **kw: None)
+    q_kimi = _dcp_preparation.query_from_runtime(
+        ch,
+        surface="DcpAllToAll.all_gather_pair_kimi_topk",
+        call={
+            "local_down": _fake_tensor((4, 16), torch.bfloat16, 0x500000),
+            "local_router": _fake_tensor((4, 16), torch.bfloat16, 0x600000),
+            "correction_bias": _fake_tensor((16,), torch.float32, 0x700000),
+        },
+    )
+    assert q_kimi.call["rows"] == 4
+    assert q_kimi.call["route_transport"] == "separate"
+    assert q_kimi.setup["visible_sms"] == 24
+
+    q_local = _dcp_preparation.query_from_runtime(
+        ch,
+        surface="DcpAllToAll.kimi_topk16",
+        call={"threads": 256},
+    )
+    assert q_local.call["threads"] == 256
+
+
+def test_collective_tuning_caps_dcp_route_row_and_green_context_partitions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import (
+        _collective_tuning,
+        _dcp_preparation,
+        _twoshot_preparation,
+        pcie_dcp_a2a,
+        pcie_oneshot,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping, autotune_effort
+
+    # 1. dcp_route_row is gated by _resident_block_cap (channels and visible_sms).
+    def _route_impls(sm_count: int, rows: int, *, channels: int = 1, visible_sms=None):
+        setup = dict(
+            max_batch_size=64,
+            query_head_dim=(3584 * 2 + 896 * 4) // 8,
+            threads_override=0,
+            blocks_override=0,
+        )
+        if channels > 1:
+            setup["max_concurrent_channels"] = channels
+        if visible_sms is not None:
+            setup["visible_sms"] = visible_sms
+        base_call = dict(
+            threads=512,
+            rows=rows,
+            row_blocks=1,
+            load_batch=1,
+        )
+        cquery = _collective_tuning.CollectiveQuery(
+            operation="all_gather_pair_kimi_topk",
+            world_size=8,
+            rank=0,
+            alternatives=FrozenMapping(
+                {
+                    "dcp_route_separate": dict(
+                        surface="DcpAllToAll.all_gather_pair_kimi_topk",
+                        world_size=8,
+                        rank=0,
+                        topology="pcie_ipc",
+                        call=dict(base_call, route_transport="separate", block_limit=1),
+                        setup=setup,
+                    ),
+                    "dcp_route_row": dict(
+                        surface="DcpAllToAll.all_gather_pair_kimi_topk",
+                        world_size=8,
+                        rank=0,
+                        topology="pcie_ipc",
+                        call=dict(base_call, route_transport="row", block_limit=rows),
+                        setup=setup,
+                    ),
+                }
+            ),
+            default=_collective_tuning.CollectiveConfig(
+                implementation="dcp_route_separate", threads=512, blocks=1
+            ),
+        )
+        dev_id = DeviceIdentity("nvidia", (12, 0), sm_count, "test")
+        with autotune_effort("default"):
+            return {
+                cfg.implementation
+                for _, cfg in _collective_tuning.TUNING.iterate(
+                    _collective_tuning.TUNING.configure(cquery, device=dev_id)
+                )
+            }
+
+    assert _route_impls(64, rows=40, channels=2) == {"dcp_route_separate"}
+    assert _route_impls(188, rows=48, channels=4) == {"dcp_route_separate"}
+    assert _route_impls(188, rows=32, channels=1, visible_sms=24) == {
+        "dcp_route_separate"
+    }
+    assert _route_impls(64, rows=32, channels=2) == {
+        "dcp_route_separate",
+        "dcp_route_row",
+    }
+
+    # 2. Partitioned CUDA Green Context records setup["visible_sms"] (and omits it when
+    #    unpartitioned) in both DCP and two-shot query builders, caps tuning candidates,
+    #    and isolates collective signature / all_reduce bucket keys.
+    dev = torch.device("cuda", 0)
+    visible = {"value": 188}
+    monkeypatch.setattr(
+        pcie_oneshot, "get_visible_sm_count", lambda _d: visible["value"]
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(multi_processor_count=188),
+    )
+
+    ch = object.__new__(pcie_dcp_a2a.PCIeDCPA2A)
+    ch.device = dev
+    ch.world_size = 4
+    ch.rank = 0
+    ch.max_batch_size = 16
+    ch.total_heads = 16
+    ch.heads_per_rank = 4
+    ch.head_dim = 64
+    ch.query_head_dim = 64
+    ch._slot_bytes = 262144
+    ch._signal_ptrs = (0,) * 4
+    ch._threads_override = 0
+    ch._block_limit_override = 0
+    ch._max_concurrent_channels = 2
+    ch._exchange_chunks = 64
+    ch._exchange_offset = 0
+    ch._exchange_counter_offset = 524288
+    inp = SimpleNamespace(
+        dtype=torch.bfloat16,
+        shape=(16, 4, 64),
+        stride=lambda: (256, 64, 1),
+        data_ptr=lambda: 0x10000,
+        nbytes=16 * 4 * 64 * 2,
+    )
+    out = SimpleNamespace(
+        dtype=torch.bfloat16,
+        shape=(16, 16, 64),
+        stride=lambda: (1024, 64, 1),
+        data_ptr=lambda: 0x20000,
+        nbytes=16 * 16 * 64 * 2,
+    )
+
+    q_full = _dcp_preparation.query_from_runtime(
+        ch,
+        surface="DcpAllToAll.all_gather_heads",
+        call={"local_input": inp, "out": out},
+    )
+    assert "visible_sms" not in q_full.setup
+
+    visible["value"] = 24
+    q_part = _dcp_preparation.query_from_runtime(
+        ch,
+        surface="DcpAllToAll.all_gather_heads",
+        call={"local_input": inp, "out": out},
+    )
+    assert q_part.setup["visible_sms"] == 24
+    assert q_part.call["block_limit"] == 12
+
+    dev_188 = DeviceIdentity("nvidia", (12, 0), 188, "test")
+    dcp_part_query = _collective_tuning.CollectiveQuery(
+        operation="all_gather_heads",
+        world_size=4,
+        rank=0,
+        alternatives=FrozenMapping(
+            {
+                "dcp": q_part.__dict__,
+                "dcp_word": dict(
+                    q_part.__dict__,
+                    call=dict(
+                        q_part.call,
+                        gather_transport="word_exchange",
+                        threads=32,
+                        block_limit=1,
+                    ),
+                ),
+            }
+        ),
+        default=_collective_tuning.CollectiveConfig(
+            implementation="dcp", threads=256, blocks=12
+        ),
+    )
+    with autotune_effort("default"):
+        part_cfgs = [
+            cfg
+            for _, cfg in _collective_tuning.TUNING.iterate(
+                _collective_tuning.TUNING.configure(dcp_part_query, device=dev_188)
+            )
+        ]
+    assert part_cfgs
+    assert all(cfg.blocks <= 12 for cfg in part_cfgs), part_cfgs
+
+    ts_runtime = SimpleNamespace(
+        device=dev,
+        world_size=2,
+        rank=0,
+        max_rows=64,
+        row_elems=128,
+        _pack_stride=64 * 16,
+        _scale_stride=64,
+        _scale_offset=0,
+        _slot_bytes=4096,
+        _signal_ptrs=(0, 0),
+        _staging_ptrs=((0, 0), (0, 0)),
+        _owned_buffers=(),
+    )
+    ts_payload = SimpleNamespace(
+        device=dev,
+        dtype=torch.bfloat16,
+        shape=(8, 128),
+        ndim=2,
+        stride=lambda: (128, 1),
+        numel=lambda: 8 * 128,
+        element_size=lambda: 2,
+        data_ptr=lambda: 0x30000,
+        is_contiguous=lambda: True,
+    )
+    monkeypatch.setattr(
+        _twoshot_preparation, "_validate_geometry", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        _twoshot_preparation, "_runtime_slab_metadata", lambda _rt: (2, 2, 4096)
+    )
+    monkeypatch.setattr(_twoshot_preparation, "_tensor", lambda v, k: v[k])
+
+    visible["value"] = 188
+    ts_full = _twoshot_preparation.query_from_runtime(
+        ts_runtime, surface="PCIeTwoShotBF16.all_reduce", call={"inp": ts_payload}
+    )
+    ts_full_meta = _twoshot_preparation.query_from_metadata(
+        ts_runtime,
+        surface="PCIeTwoShotBF16.all_reduce",
+        shape=ts_payload.shape,
+        dtype=ts_payload.dtype,
+    )
+    assert "visible_sms" not in ts_full.setup
+    assert "visible_sms" not in ts_full_meta.setup
+
+    visible["value"] = 24
+    ts_part = _twoshot_preparation.query_from_runtime(
+        ts_runtime, surface="PCIeTwoShotBF16.all_reduce", call={"inp": ts_payload}
+    )
+    ts_part_meta = _twoshot_preparation.query_from_metadata(
+        ts_runtime,
+        surface="PCIeTwoShotBF16.all_reduce",
+        shape=ts_payload.shape,
+        dtype=ts_payload.dtype,
+    )
+    assert ts_part.setup["visible_sms"] == 24
+    assert ts_part_meta.setup["visible_sms"] == 24
+    assert ts_part.call["block_limit"] == 24
+    assert ts_part_meta.call["block_limit"] == 24
+
+    def _ts_cquery(native):
+        return _collective_tuning.CollectiveQuery(
+            operation="all_reduce",
+            world_size=2,
+            rank=0,
+            alternatives=FrozenMapping({"twoshot": native.__dict__}),
+            default=_collective_tuning.CollectiveConfig(
+                implementation="twoshot",
+                threads=512,
+                blocks=int(native.call["block_limit"]),
+            ),
+        )
+
+    cq_full = _ts_cquery(ts_full)
+    cq_part = _ts_cquery(ts_part)
+    assert _collective_tuning._collective_signature(
+        cq_full
+    ) != _collective_tuning._collective_signature(cq_part)
+    assert _collective_tuning._bucket(cq_full) != _collective_tuning._bucket(cq_part)
+    with autotune_effort("default"):
+        ts_part_cfgs = [
+            cfg
+            for _, cfg in _collective_tuning.TUNING.iterate(
+                _collective_tuning.TUNING.configure(cq_part, device=dev_188)
+            )
+        ]
+    assert ts_part_cfgs
+    assert all(cfg.blocks <= 24 for cfg in ts_part_cfgs), ts_part_cfgs
+
+    # 3. _legal_configs / _validate_config reflect mid-process B12X_PCIE_TEST_VISIBLE_SM_COUNT.
+    cfg_64 = _collective_tuning.CollectiveConfig(
+        implementation="twoshot", threads=512, blocks=64
+    )
+    monkeypatch.delenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", raising=False)
+    _collective_tuning._validate_config(cq_full, cfg_64, dev_188)
+    monkeypatch.setenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", "24")
+    with pytest.raises(
+        ValueError, match="outside the native collective parameter space"
+    ):
+        _collective_tuning._validate_config(cq_full, cfg_64, dev_188)

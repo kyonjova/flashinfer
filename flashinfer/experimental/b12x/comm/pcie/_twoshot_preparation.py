@@ -278,18 +278,22 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     # _OwnedSharedBuffer stores only pointers.  The pointer delta is exactly
     # the aligned signal prefix, followed by both fixed protocol slots.
     signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
-    setup = FrozenMapping(
-        {
-            "max_rows": int(runtime.max_rows),
-            "pack_stride": int(runtime._pack_stride),
-            "slot_bytes": int(runtime._slot_bytes),
-            "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
-            "slots": 2,
-            "signal_ptr_count": signal_ptr_count,
-            "staging_ptr_count": staging_ptr_count,
-            "slab_nbytes": slab_nbytes,
-        }
-    )
+    setup_fields = {
+        "max_rows": int(runtime.max_rows),
+        "pack_stride": int(runtime._pack_stride),
+        "slot_bytes": int(runtime._slot_bytes),
+        "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
+        "slots": 2,
+        "signal_ptr_count": signal_ptr_count,
+        "staging_ptr_count": staging_ptr_count,
+        "slab_nbytes": slab_nbytes,
+    }
+    from .pcie_oneshot import _partitioned_visible_sm_count
+
+    visible_sms = _partitioned_visible_sm_count(runtime.device)
+    if visible_sms is not None:
+        setup_fields["visible_sms"] = visible_sms
+    setup = FrozenMapping(setup_fields)
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -361,18 +365,22 @@ def query_from_metadata(
         }
     )
     signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
-    setup = FrozenMapping(
-        {
-            "max_rows": int(runtime.max_rows),
-            "pack_stride": int(runtime._pack_stride),
-            "slot_bytes": int(runtime._slot_bytes),
-            "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
-            "slots": 2,
-            "signal_ptr_count": signal_ptr_count,
-            "staging_ptr_count": staging_ptr_count,
-            "slab_nbytes": slab_nbytes,
-        }
-    )
+    setup_fields = {
+        "max_rows": int(runtime.max_rows),
+        "pack_stride": int(runtime._pack_stride),
+        "slot_bytes": int(runtime._slot_bytes),
+        "push_shard_nbytes": _push_shard_nbytes(runtime, surface, transport),
+        "slots": 2,
+        "signal_ptr_count": signal_ptr_count,
+        "staging_ptr_count": staging_ptr_count,
+        "slab_nbytes": slab_nbytes,
+    }
+    from .pcie_oneshot import _partitioned_visible_sm_count
+
+    visible_sms = _partitioned_visible_sm_count(runtime.device)
+    if visible_sms is not None:
+        setup_fields["visible_sms"] = visible_sms
+    setup = FrozenMapping(setup_fields)
     if rows > int(runtime.max_rows):
         raise ValueError("two-shot metadata exceeds existing runtime capacity")
     return PcieQuery(

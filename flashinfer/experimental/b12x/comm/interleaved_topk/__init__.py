@@ -11,7 +11,6 @@ import torch
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
-from b12x._lib.utils.device import scale_min_compute_sms
 from b12x.comm.pcie.pcie_dcp_a2a import _SIGNAL_BYTES, PCIeDCPA2A
 from b12x.preparation import (
     MemoryRequirements,
@@ -168,8 +167,7 @@ class _State:
             signals,
             bank_stride,
         )
-        channels = int(getattr(runtime, "_max_concurrent_channels", 1))
-        with torch.cuda.device(runtime.device), scale_min_compute_sms(channels):
+        with torch.cuda.device(runtime.device), runtime._concurrent_residency_scope():
             self.run_kernel(
                 ids,
                 scores,
