@@ -790,6 +790,16 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
             compiled=layer_h_188,
         )
 
+    # 5. require_persistent_min_compute_sms fails closed when metadata and sm_count are both absent.
+    with pytest.raises(ValueError, match="missing persistent sm_count metadata"):
+        layer_mod.require_persistent_min_compute_sms(
+            lambda *args: None,
+            "w4a8_persistent_layer",
+            device=torch.device("cuda", 0),
+            stream=0,
+            sm_count=None,
+        )
+
 
 @pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])
 @pytest.mark.parametrize("cps", [1, 2])

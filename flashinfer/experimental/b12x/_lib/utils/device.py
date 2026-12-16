@@ -27,6 +27,7 @@ from b12x._lib.utils.dtypes import _hardware_info_cache, _num_sm_cache
 
 _CAPTURE_MIN_COMPUTE_SMS_LOCAL = threading.local()
 _TORCH_CURRENT_STREAM = torch.cuda.current_stream
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
 
 
 @contextmanager
@@ -63,6 +64,21 @@ def record_min_compute_sms(min_sms: int) -> None:
         stack[-1]["min_compute_sms"] = value
 
 
+@contextmanager
+def scale_min_compute_sms(multiplier: int):
+    """Scale ``require_min_compute_sms`` checks for concurrent multi-channel launches."""
+    scale = int(multiplier)
+    if scale <= 1:
+        yield
+        return
+    previous = int(getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "min_compute_sms_scale", 1))
+    _CAPTURE_MIN_COMPUTE_SMS_LOCAL.min_compute_sms_scale = previous * scale
+    try:
+        yield
+    finally:
+        _CAPTURE_MIN_COMPUTE_SMS_LOCAL.min_compute_sms_scale = previous
+
+
 @torch._dynamo.disable
 def get_visible_sm_count(
     device: torch.device | int | str,
@@ -70,8 +86,17 @@ def get_visible_sm_count(
     stream: object | None = None,
 ) -> int:
     """Return usable SM count for ``device``, clamped by any active CUDA Green Context."""
-    physical_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
     dev, ordinal = _normalize_cuda_device(device)
+    if (
+        dev is not None
+        and ordinal is not None
+        and torch.cuda.get_device_properties is _TORCH_GET_DEVICE_PROPERTIES
+    ):
+        physical_sms = int(get_num_sm(dev))
+    else:
+        physical_sms = int(
+            torch.cuda.get_device_properties(device).multi_processor_count
+        )
     if dev is None or ordinal is None:
         return physical_sms
     green_sms = _active_green_ctx_sm_count(ordinal, stream=stream)
@@ -97,9 +122,11 @@ def require_min_compute_sms(
     ``required_sms`` exceeds the active SM count, and records ``required_sms`` on
     any active :func:`track_capture_min_compute_sms` scope.
     """
-    required = int(required_sms)
-    if required <= 0:
-        raise ValueError(f"{owner} requires a positive CTA count, got {required}")
+    per_channel = int(required_sms)
+    if per_channel <= 0:
+        raise ValueError(f"{owner} requires a positive CTA count, got {per_channel}")
+    scale = int(getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "min_compute_sms_scale", 1))
+    required = per_channel * scale if scale > 1 else per_channel
     if available_sms is not None:
         active_sms: int | None = get_active_sm_count(
             device, stream=stream, available_sms=available_sms
@@ -115,8 +142,13 @@ def require_min_compute_sms(
         else:
             active_sms = get_active_sm_count(dev, stream=stream)
     if active_sms is not None and required > active_sms:
+        scale_detail = (
+            f" ({per_channel} per channel x {scale} concurrent channels)"
+            if scale > 1
+            else ""
+        )
         raise ValueError(
-            f"{owner} requires {required} co-resident SMs, but active SM "
+            f"{owner} requires {required} co-resident SMs{scale_detail}, but active SM "
             f"partition exposes {active_sms}"
         )
     record_min_compute_sms(required)

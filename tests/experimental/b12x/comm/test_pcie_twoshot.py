@@ -58,7 +58,7 @@ def test_factory_retains_twoshot_ipc_ownership_when_verdict_fails(
         assert exchange_group is group
         preallocation_round += 1
         if preallocation_round == 1:
-            return torch.device("cuda:0"), 8, 16
+            return setup()
         assert preallocation_round == 2
         return ipc, _make_layout(8, 16, 2)
 

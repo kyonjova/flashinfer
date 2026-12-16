@@ -11,6 +11,7 @@ import torch
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.utils.device import scale_min_compute_sms
 from b12x.comm.pcie.pcie_dcp_a2a import _SIGNAL_BYTES, PCIeDCPA2A
 from b12x.preparation import (
     MemoryRequirements,
@@ -98,27 +99,43 @@ def _validate_run_inputs(
         raise ValueError(f"interleaved top-k rows must be in 1..{MAX_ROWS}, got {rows}")
     if int(ids.size(1)) != K:
         raise ValueError(f"interleaved top-k ids width must be {K}, got {ids.size(1)}")
-    if scores.shape != ids.shape or owners.shape != ids.shape or slots.shape != ids.shape:
+    if (
+        scores.shape != ids.shape
+        or owners.shape != ids.shape
+        or slots.shape != ids.shape
+    ):
         raise ValueError("interleaved top-k scores/owners/slots must match ids shape")
     if int(positions.size(0)) != rows or int(counts.size(0)) != rows:
         raise ValueError("interleaved top-k positions/counts length must match rows")
     if int(tables.size(0)) != rows or int(tables.stride(1)) != 1:
-        raise ValueError("interleaved top-k tables must have shape (rows, cols) with stride(1)==1")
+        raise ValueError(
+            "interleaved top-k tables must have shape (rows, cols) with stride(1)==1"
+        )
     if int(tables.size(1)) <= 0 or int(tables.stride(0)) < 0:
-        raise ValueError("interleaved top-k tables must have positive columns and non-negative row stride")
+        raise ValueError(
+            "interleaved top-k tables must have positive columns and non-negative row stride"
+        )
     if not 0 < cache_pages <= (2**31 - 1) // 128:
-        raise ValueError("interleaved top-k cache pages must fit positive int32 token slots")
+        raise ValueError(
+            "interleaved top-k cache pages must fit positive int32 token slots"
+        )
     world = runtime.world_size
     if len(stages) != world or len(signals) != world:
-        raise ValueError("interleaved top-k stage/signal pointer counts must match world size")
+        raise ValueError(
+            "interleaved top-k stage/signal pointer counts must match world size"
+        )
     if not 0 <= runtime.rank < world:
         raise ValueError("interleaved top-k rank out of range")
     min_bank = rows * STAGE_ITEMS * 8
     if abs(bank_stride) < min_bank:
-        raise ValueError("interleaved top-k staging bank stride is smaller than row requirement")
+        raise ValueError(
+            "interleaved top-k staging bank stride is smaller than row requirement"
+        )
     for ptr in (*stages, *signals):
         if not ptr or (int(ptr) % 8) != 0:
-            raise ValueError("interleaved top-k IPC pointers must be non-null and 8-byte aligned")
+            raise ValueError(
+                "interleaved top-k IPC pointers must be non-null and 8-byte aligned"
+            )
 
 
 @dataclass
@@ -132,10 +149,8 @@ class _State:
         if runtime._closed:
             raise RuntimeError("interleaved top-k channel is closed")
         runtime._check_stream()
-        if not runtime._device_slot_selection:
-            runtime._graph_base_slot = runtime._next_slot & 1
-            runtime._device_slot_selection = True
-        bank = runtime._graph_base_slot
+        needs_graph_slot = not runtime._device_slot_selection
+        bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
         stages = runtime._staging_ptrs[bank]
         signals = runtime._signal_ptrs
         bank_stride = runtime._slot_bytes if bank == 0 else -runtime._slot_bytes
@@ -153,7 +168,8 @@ class _State:
             signals,
             bank_stride,
         )
-        with torch.cuda.device(runtime.device):
+        channels = int(getattr(runtime, "_max_concurrent_channels", 1))
+        with torch.cuda.device(runtime.device), scale_min_compute_sms(channels):
             self.run_kernel(
                 ids,
                 scores,
@@ -168,6 +184,9 @@ class _State:
                 runtime.rank,
                 self.cache_pages,
             )
+        if needs_graph_slot:
+            runtime._graph_base_slot = bank
+            runtime._device_slot_selection = True
 
 
 def plan(runtime, *, cache_pages, rows: int = 4):

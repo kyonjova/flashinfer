@@ -876,7 +876,7 @@ def _resident_block_capacity(
         return hard_max
     try:
         visible_sms = _visible_sm_count(device)
-    except RuntimeError:
+    except (RuntimeError, AssertionError):
         if not torch.cuda.is_available():
             return hard_max
         raise

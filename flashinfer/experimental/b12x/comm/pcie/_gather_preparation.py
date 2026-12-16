@@ -8,6 +8,7 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.device_constants import copy_to_device_constant
+from b12x._lib.utils.device import scale_min_compute_sms
 from b12x.preparation import (
     MemoryRequirements,
     PersistentMemory,
@@ -308,17 +309,20 @@ class VarlenGatherState:
         if out.shape[1] != self.query.call["capacity"]:
             raise ValueError("variable gather row capacity differs from its plan")
         runtime._check_stream()
-        if not runtime._device_slot_selection:
-            runtime._graph_base_slot = runtime._next_slot & 1
+        needs_graph_slot = not runtime._device_slot_selection
+        bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
+        channels = int(getattr(runtime, "_max_concurrent_channels", 1))
+        with scale_min_compute_sms(channels):
+            self.launcher(
+                out.data_ptr(),
+                counts.data_ptr(),
+                runtime._staging_ptrs[bank],
+                runtime._signal_ptrs,
+                runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
+            )
+        if needs_graph_slot:
+            runtime._graph_base_slot = bank
             runtime._device_slot_selection = True
-        bank = runtime._graph_base_slot
-        self.launcher(
-            out.data_ptr(),
-            counts.data_ptr(),
-            runtime._staging_ptrs[bank],
-            runtime._signal_ptrs,
-            runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
-        )
         return out
 
 

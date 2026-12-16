@@ -1103,17 +1103,25 @@ def test_multi_channel_pool_capture_enforces_and_records_full_grid_floors(
         with dcp_pool_unpinned.capture(stream=fake_stream) as ch:
             assert ch._max_concurrent_channels == 2
             ch.device = torch.device("cuda", 0)
-            pcie_dcp_a2a.PCIeDCPA2A._require_concurrent_residency(
-                ch, 16, stream=fake_stream
-            )
+            with pcie_dcp_a2a.PCIeDCPA2A._concurrent_residency_scope(ch):
+                require_min_compute_sms(
+                    16,
+                    device=ch.device,
+                    stream=fake_stream,
+                    owner="PCIe dcp_a2a.all_gather_heads",
+                )
     assert dcp_unpinned_tracker["min_compute_sms"] == 32
 
     with pytest.raises(ValueError, match="requires 40 co-resident SMs.*exposes 36"):
         with dcp_pool_unpinned.capture(stream=fake_stream) as ch:
             ch.device = torch.device("cuda", 0)
-            pcie_dcp_a2a.PCIeDCPA2A._require_concurrent_residency(
-                ch, 20, stream=fake_stream
-            )
+            with pcie_dcp_a2a.PCIeDCPA2A._concurrent_residency_scope(ch):
+                require_min_compute_sms(
+                    20,
+                    device=ch.device,
+                    stream=fake_stream,
+                    owner="PCIe dcp_a2a.all_gather_heads",
+                )
 
 
 def test_island_copy_checks_min_compute_sms_once_per_collective(
@@ -1664,6 +1672,32 @@ def test_pcie_dcp_and_sibling_residency_gates_track_resolved_grid(
         call={"inp": ts_payload},
     )
     assert q_ts_default.call["block_limit"] == 36
+    q_ts_meta = _twoshot_preparation.query_from_metadata(
+        ts_runtime,
+        surface="PCIeTwoShotBF16.all_reduce",
+        shape=ts_payload.shape,
+        dtype=ts_payload.dtype,
+    )
+    assert q_ts_meta.call["block_limit"] == 36
+    ts_runtime._block_limit = 16
+    assert (
+        _twoshot_preparation.query_from_runtime(
+            ts_runtime,
+            surface="PCIeTwoShotBF16.all_reduce",
+            call={"inp": ts_payload},
+        ).call["block_limit"]
+        == 16
+    )
+    assert (
+        _twoshot_preparation.query_from_metadata(
+            ts_runtime,
+            surface="PCIeTwoShotBF16.all_reduce",
+            shape=ts_payload.shape,
+            dtype=ts_payload.dtype,
+        ).call["block_limit"]
+        == 16
+    )
+    ts_runtime._block_limit = None
     with pytest.raises(ValueError, match="block_limit=48.*36"):
         _twoshot_preparation.query_from_runtime(
             ts_runtime,
@@ -1726,6 +1760,13 @@ def test_pcie_dcp_and_sibling_residency_gates_track_resolved_grid(
         inp_w, norm_w, out_values=out_v, out_scale_rows=out_sf, out_scale_mma=out_mma
     )
     assert wire_launches == [24]
+    # Persisted constructor _grid_x is honored when call-site grid_x is omitted.
+    rt_wire._grid_x = 16
+    rt_wire.rs_rmsnorm_mxfp8_ag(
+        inp_w, norm_w, out_values=out_v, out_scale_rows=out_sf, out_scale_mma=out_mma
+    )
+    assert wire_launches == [24, 16]
+    rt_wire._grid_x = None
     with pytest.raises(ValueError, match="resolved grid_x=48.*36"):
         rt_wire.rs_rmsnorm_mxfp8_ag(
             inp_w,
@@ -1735,3 +1776,310 @@ def test_pcie_dcp_and_sibling_residency_gates_track_resolved_grid(
             out_scale_mma=out_mma,
             grid_x=48,
         )
+
+
+def test_pooled_dcp_surfaces_scale_min_compute_sms_and_avoid_overcheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-channel SM scaling across word_exchange, varlen, interleaved_topk, pair, and tuning."""
+    from b12x.comm import interleaved_topk
+    from b12x.comm.pcie import (
+        _collective_tuning,
+        _dcp_a2a_cute,
+        _dcp_preparation,
+        _gather_preparation,
+        _word_exchange,
+        pcie_dcp_a2a,
+        pcie_oneshot,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping, autotune_effort
+
+    active_sms = {"value": 36}
+    visible_sms = {"value": 36}
+    monkeypatch.delenv("B12X_PCIE_TEST_VISIBLE_SM_COUNT", raising=False)
+    monkeypatch.delenv("B12X_PCIE_DCP_BLOCK_LIMIT", raising=False)
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        device_utils,
+        "_normalize_cuda_device",
+        lambda _dev=None: (torch.device("cuda", 0), 0),
+    )
+    monkeypatch.setattr(
+        device_utils,
+        "get_active_sm_count",
+        lambda _dev=None, stream=None, available_sms=None: (
+            int(available_sms) if available_sms is not None else active_sms["value"]
+        ),
+    )
+    monkeypatch.setattr(
+        pcie_oneshot,
+        "get_visible_sm_count",
+        lambda _dev, stream=None: visible_sms["value"],
+    )
+
+    class _DummyCudaDevice:
+        def __init__(self, _dev) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_exc) -> bool:
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", _DummyCudaDevice)
+    monkeypatch.setattr(pcie_dcp_a2a, "_current_stream_key", lambda _d, _s=None: 0)
+    monkeypatch.setattr(pcie_dcp_a2a, "_is_current_stream_capturing", lambda _d: False)
+    monkeypatch.setattr(_word_exchange, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(_dcp_a2a_cute, "current_cuda_stream", lambda: 0)
+
+    dev = torch.device("cuda", 0)
+
+    def _fake_tensor(shape, dtype, ptr):
+        el = torch.empty((), dtype=dtype).element_size()
+        n = 1
+        for d in shape:
+            n *= d
+        strides = []
+        s = 1
+        for d in reversed(shape):
+            strides.append(s)
+            s *= d
+        strides.reverse()
+        strides_tuple = tuple(strides)
+        return SimpleNamespace(
+            device=dev,
+            dtype=dtype,
+            shape=shape,
+            ndim=len(shape),
+            stride=lambda: strides_tuple,
+            is_contiguous=lambda: True,
+            numel=lambda: n,
+            element_size=lambda: el,
+            nbytes=n * el,
+            data_ptr=lambda: ptr,
+        )
+
+    def _make_pooled_channel(*, channels: int = 2, block_limit_override: int = 0):
+        ch = object.__new__(pcie_dcp_a2a.PCIeDCPA2A)
+        ch.device = dev
+        ch.world_size = 2
+        ch.rank = 0
+        ch.max_batch_size = 8
+        ch.total_heads = 16
+        ch.heads_per_rank = 8
+        ch.head_dim = 64
+        ch.query_head_dim = 64
+        ch._slot_bytes = 65536
+        ch._signal_ptrs = (0x1000, 0x2000)
+        ch._staging_ptrs = ((0x3000, 0x4000), (0x5000, 0x6000))
+        ch._staging0_ptrs = (0x3000, 0x4000)
+        ch._exchange_chunks = 64
+        ch._exchange_offset = 0
+        ch._exchange_counter_offset = 131072
+        ch._output_capacity_elems = 8 * 16 * 64
+        ch._threads_override = 0
+        ch._block_limit_override = block_limit_override
+        ch._max_concurrent_channels = channels
+        ch._stream_affine = False
+        ch._owner_stream_key = None
+        ch._closed = False
+        ch._next_slot = 0
+        ch._device_slot_selection = False
+        ch._graph_base_slot = 0
+        return ch
+
+    # 1. word_exchange rejects mismatched/clamped block_limit and scales actual launched grid by channels.
+    ch = _make_pooled_channel(channels=2)
+    wx_launches: list[int] = []
+
+    def fake_wx_launcher(src, out_ptr, staging, stride, offset, counter, rows):
+        grid = 16
+        require_min_compute_sms(grid, device=dev, stream=0, owner="PCIe word_exchange")
+        wx_launches.append(grid)
+
+    wx_state = SimpleNamespace(
+        query=SimpleNamespace(
+            call={
+                "threads": 32,
+                "block_limit": 16,
+                "gather_transport": "word_exchange",
+                "dtype": "torch.bfloat16",
+            },
+            setup={
+                "exchange_chunks": 64,
+                "exchange_offset": 0,
+                "exchange_counter_offset": 131072,
+                "slot_bytes": 65536,
+            },
+        ),
+        launcher=lambda _dss: fake_wx_launcher,
+    )
+    local_in = _fake_tensor((1, 8, 64), torch.bfloat16, 0x100000)
+    out_buf = _fake_tensor((1, 16, 64), torch.bfloat16, 0x200000)
+
+    # Prepared for 16 blocks on 36-SM 2-channel pool -> records 16 * 2 = 32 SMs.
+    with track_capture_min_compute_sms() as wx_ok:
+        ch._all_gather_heads_on_device(
+            local_in, out_buf, state=wx_state, threads=None, block_limit=None
+        )
+    assert wx_ok["min_compute_sms"] == 32
+    assert wx_launches == [16]
+
+    # Explicit smaller block_limit=1 must be rejected as grid mismatch rather than bypassing check.
+    with pytest.raises(ValueError, match="differs from the prepared word exchange"):
+        ch._all_gather_heads_on_device(
+            local_in, out_buf, state=wx_state, threads=None, block_limit=1
+        )
+
+    # Reduced 24-SM partition (capacity 12 < 16) with block_limit=None clamps to 12 != 16 and rejects.
+    visible_sms["value"] = 24
+    active_sms["value"] = 24
+    with pytest.raises(ValueError, match="differs from the prepared word exchange"):
+        ch._all_gather_heads_on_device(
+            local_in, out_buf, state=wx_state, threads=None, block_limit=None
+        )
+
+    # 2. VarlenGatherState.run scales 8-CTA varlen ring by max_concurrent_channels without mutating slot on rejection.
+    visible_sms["value"] = 36
+    active_sms["value"] = 12
+    varlen_launches: list[int] = []
+
+    def fake_varlen_launcher(*_args):
+        require_min_compute_sms(8, device=dev, stream=0, owner="PCIe varlen_ring")
+        varlen_launches.append(8)
+
+    varlen_state = _gather_preparation.VarlenGatherState(
+        query=SimpleNamespace(call={"capacity": 64}),
+        runtime=ch,
+        launcher=fake_varlen_launcher,
+    )
+    v_out = _fake_tensor((2, 64), torch.uint8, 0x300000)
+    v_counts = _fake_tensor((2,), torch.int64, 0x400000)
+    with pytest.raises(ValueError, match="requires 16 co-resident SMs.*exposes 12"):
+        varlen_state.run(out=v_out, counts=v_counts)
+    assert varlen_launches == []
+    assert ch._device_slot_selection is False
+
+    active_sms["value"] = 16
+    with track_capture_min_compute_sms() as varlen_ok:
+        varlen_state.run(out=v_out, counts=v_counts)
+    assert varlen_ok["min_compute_sms"] == 16
+    assert varlen_launches == [8]
+    assert ch._device_slot_selection is True
+
+    # 3. interleaved_topk._State.run scales rows by max_concurrent_channels.
+    ch_itk = _make_pooled_channel(channels=2)
+    ch_itk.world_size = 4
+    ch_itk._staging_ptrs = ((0x1000, 0x2000, 0x3000, 0x4000),) * 2
+    ch_itk._signal_ptrs = (0x5000, 0x6000, 0x7000, 0x8000)
+    ch_itk._slot_bytes = 24 * interleaved_topk.STAGE_ITEMS * 8
+    itk_launches: list[int] = []
+
+    def fake_itk_kernel(ids, *_args):
+        require_min_compute_sms(
+            int(ids.shape[0]),
+            device=dev,
+            stream=0,
+            owner="PCIe interleaved_topk_slots",
+        )
+        itk_launches.append(int(ids.shape[0]))
+
+    itk_state = interleaved_topk._State(fake_itk_kernel, ch_itk, cache_pages=16)
+    monkeypatch.setattr(interleaved_topk, "_validate_run_inputs", lambda *a, **kw: None)
+    ids24 = _fake_tensor((24, interleaved_topk.K), torch.int32, 0x500000)
+    active_sms["value"] = 36
+    with pytest.raises(ValueError, match="requires 48 co-resident SMs.*exposes 36"):
+        itk_state.run(ids24, ids24, ids24, ids24, ids24, ids24, ids24)
+    assert itk_launches == []
+    assert ch_itk._device_slot_selection is False
+
+    active_sms["value"] = 48
+    with track_capture_min_compute_sms() as itk_ok:
+        itk_state.run(ids24, ids24, ids24, ids24, ids24, ids24, ids24)
+    assert itk_ok["min_compute_sms"] == 48
+    assert itk_launches == [24]
+
+    # 4. all_gather_pair uses actual grid_x = min(batch, row_blocks) and ignores _block_limit_override.
+    visible_sms["value"] = 24
+    active_sms["value"] = 24
+    ch_pair = _make_pooled_channel(channels=2, block_limit_override=16)
+    ch_pair.query_head_dim = 64
+    pair_launches: list[int] = []
+
+    def fake_pair_run(_f, _s, _cb, _of, _os, _oi, _stg, _sig, batch, _fp, _sp, _delta):
+        grid_x = min(int(batch), 20)
+        require_min_compute_sms(
+            grid_x, device=dev, stream=0, owner="PCIe dcp_a2a.all_gather_pair"
+        )
+        pair_launches.append(grid_x)
+
+    pair_state = SimpleNamespace(
+        query=SimpleNamespace(call={"row_blocks": 20, "load_batch": 1}),
+        launcher=lambda _dss: fake_pair_run,
+    )
+    p_first = _fake_tensor((1, 16), torch.bfloat16, 0x600000)
+    p_second = _fake_tensor((1, 16), torch.bfloat16, 0x700000)
+    p_out_first = _fake_tensor((1, 32), torch.bfloat16, 0x800000)
+    p_out_second = _fake_tensor((1, 32), torch.bfloat16, 0x900000)
+    with track_capture_min_compute_sms() as pair_ok:
+        ch_pair._all_gather_pair_on_device(
+            p_first, p_second, p_out_first, p_out_second, state=pair_state
+        )
+    assert pair_ok["min_compute_sms"] == 2
+    assert pair_launches == [1]
+    assert ch_pair._next_slot == 1
+
+    # Rejected all_gather_pair does not mutate _next_slot.
+    active_sms["value"] = 1
+    with pytest.raises(ValueError, match="requires 2 co-resident SMs.*exposes 1"):
+        ch_pair._all_gather_pair_on_device(
+            p_first, p_second, p_out_first, p_out_second, state=pair_state
+        )
+    assert ch_pair._next_slot == 1
+
+    # 5. Collective autotuning caps candidates by device.sm_count // max_concurrent_channels.
+    for sm_count, channels, expected_max in (
+        (36, 1, 36),
+        (36, 2, 18),
+        (64, 2, 32),
+        (12, 1, 12),
+    ):
+        setup = dict(total_heads=16, threads_override=0, blocks_override=0)
+        if channels > 1:
+            setup["max_concurrent_channels"] = channels
+        default_blocks = min(16, sm_count // channels)
+        native_dcp = dict(
+            surface="DcpAllToAll.all_gather_heads",
+            world_size=2,
+            rank=0,
+            topology="pcie_ipc",
+            call=dict(threads=256, block_limit=default_blocks, shape=(16, 8, 64)),
+            setup=setup,
+        )
+        cquery = _collective_tuning.CollectiveQuery(
+            operation="all_gather_heads",
+            world_size=2,
+            rank=0,
+            alternatives=FrozenMapping({"dcp": native_dcp}),
+            default=_collective_tuning.CollectiveConfig(
+                implementation="dcp", threads=256, blocks=default_blocks
+            ),
+        )
+        dev_id = DeviceIdentity("nvidia", (12, 0), sm_count, "test")
+        with autotune_effort("default"):
+            cfgs = [
+                cfg
+                for _, cfg in _collective_tuning.TUNING.iterate(
+                    _collective_tuning.TUNING.configure(cquery, device=dev_id)
+                )
+            ]
+        assert cfgs
+        assert all(cfg.blocks <= expected_max for cfg in cfgs), (
+            sm_count,
+            channels,
+            cfgs,
+        )
+        assert any(cfg == cquery.default for cfg in cfgs)

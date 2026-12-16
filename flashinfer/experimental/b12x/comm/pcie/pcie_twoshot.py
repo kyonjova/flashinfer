@@ -158,6 +158,7 @@ class PCIeTwoShotSP:
         pack_stride: int,
         scale_offset: int,
         scale_stride: int,
+        block_limit: Optional[int] = None,
     ) -> "PCIeTwoShotSP":
         self = object.__new__(cls)
         self.rank = rank
@@ -186,6 +187,9 @@ class PCIeTwoShotSP:
             IPC_SLAB_ALIGNMENT,
         )
         self._slot = 0
+        self._block_limit: Optional[int] = (
+            None if block_limit is None else int(block_limit)
+        )
         self._device_slot_selection = False
         self._device_slot_bias = 0
         self._capture_context_depth = 0
@@ -225,10 +229,19 @@ class PCIeTwoShotSP:
                 raise ValueError("row_elems must be a positive multiple of 16")
             if normalized_max_rows % world_size != 0:
                 raise ValueError("max_rows must be divisible by world size")
-            required_sms = _twoshot_construction_required_sms(block_limit)
-            return device_obj, normalized_max_rows, normalized_row_elems, required_sms
+            normalized_block_limit = (
+                None
+                if block_limit is None
+                else _twoshot_construction_required_sms(block_limit)
+            )
+            return (
+                device_obj,
+                normalized_max_rows,
+                normalized_row_elems,
+                normalized_block_limit,
+            )
 
-        device_obj, max_rows, row_elems, required_sms = (
+        device_obj, max_rows, row_elems, normalized_block_limit = (
             _run_collective_preallocation_setup(
                 owner="PCIe twoshot argument validation",
                 exchange_group=exchange_group,
@@ -238,7 +251,9 @@ class PCIeTwoShotSP:
 
         _require_full_grid_residency(
             owner="PCIe twoshot",
-            required_sms=required_sms,
+            required_sms=(
+                1 if normalized_block_limit is None else normalized_block_limit
+            ),
             device=device_obj,
             exchange_group=exchange_group,
         )
@@ -301,6 +316,7 @@ class PCIeTwoShotSP:
                 pack_stride=layout.pack_stride,
                 scale_offset=layout.scale_offset,
                 scale_stride=layout.scale_stride,
+                block_limit=normalized_block_limit,
             )
         except Exception as exc:
             init_error = exc

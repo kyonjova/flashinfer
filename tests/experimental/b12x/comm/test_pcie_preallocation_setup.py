@@ -205,6 +205,11 @@ def test_pool_overlap_residency_scales_with_declared_concurrency(monkeypatch) ->
         "_require_collective_contract",
         lambda **kwargs: events.append(("oneshot_contract", kwargs["contract"])),
     )
+    monkeypatch.setattr(
+        oneshot,
+        "_payload_ready_capability",
+        lambda **_kwargs: (False, oneshot.ONESHOT_REQUIRED_SMS),
+    )
 
     oneshot_pool = oneshot.PCIeOneshotAllReducePool(
         rank=0,

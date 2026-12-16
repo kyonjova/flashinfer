@@ -81,22 +81,24 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
             ),
         )
     runtime = _runtime(runtime)
-    setup = FrozenMapping(
-        {
-            "device_index": runtime.device.index,
-            "max_batch_size": int(runtime.max_batch_size),
-            "total_heads": int(runtime.total_heads),
-            "head_dim": int(runtime.head_dim),
-            "query_head_dim": int(runtime.query_head_dim),
-            "slot_bytes": int(runtime._slot_bytes),
-            "exchange_chunks": getattr(runtime, "_exchange_chunks", 0),
-            "exchange_offset": getattr(runtime, "_exchange_offset", 0),
-            "exchange_counter_offset": getattr(runtime, "_exchange_counter_offset", 0),
-            "signal_words": len(runtime._signal_ptrs),
-            "threads_override": int(runtime._threads_override),
-            "blocks_override": int(runtime._block_limit_override),
-        }
-    )
+    setup_fields = {
+        "device_index": runtime.device.index,
+        "max_batch_size": int(runtime.max_batch_size),
+        "total_heads": int(runtime.total_heads),
+        "head_dim": int(runtime.head_dim),
+        "query_head_dim": int(runtime.query_head_dim),
+        "slot_bytes": int(runtime._slot_bytes),
+        "exchange_chunks": getattr(runtime, "_exchange_chunks", 0),
+        "exchange_offset": getattr(runtime, "_exchange_offset", 0),
+        "exchange_counter_offset": getattr(runtime, "_exchange_counter_offset", 0),
+        "signal_words": len(runtime._signal_ptrs),
+        "threads_override": int(runtime._threads_override),
+        "blocks_override": int(runtime._block_limit_override),
+    }
+    channels = int(getattr(runtime, "_max_concurrent_channels", 1))
+    if channels > 1:
+        setup_fields["max_concurrent_channels"] = channels
+    setup = FrozenMapping(setup_fields)
     if surface.endswith(".all_gather_varlen"):
         from ._gather_preparation import validate_varlen_buffers
 
@@ -115,22 +117,16 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
     requested_threads = int(call.get("threads", 256))
     has_explicit_block_limit = "block_limit" in call and call["block_limit"] is not None
     requested_blocks = int(call["block_limit"]) if has_explicit_block_limit else 16
-    resolve_fn = runtime._resolve_launch_config
-    resolve_code = getattr(
-        getattr(resolve_fn, "__func__", resolve_fn), "__code__", None
-    )
-    resolve_kwargs: dict[str, object] = {
-        "threads": requested_threads,
-        "block_limit": requested_blocks,
-        "max_threads": (
+    effective_threads, effective_blocks = runtime._resolve_launch_config(
+        threads=requested_threads,
+        block_limit=requested_blocks,
+        max_threads=(
             1024
             if surface.endswith("all_gather_heads") and runtime.world_size == 2
             else 512
         ),
-    }
-    if resolve_code is not None and "explicit_block_limit" in resolve_code.co_varnames:
-        resolve_kwargs["explicit_block_limit"] = has_explicit_block_limit
-    effective_threads, effective_blocks = resolve_fn(**resolve_kwargs)
+        explicit_block_limit=has_explicit_block_limit,
+    )
     metadata = {"threads": effective_threads, "block_limit": effective_blocks}
     if surface.endswith("lse_reduce_scatter"):
         value = _call_value(call, "partial_output")
@@ -221,7 +217,11 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 call.get("topk_weights"),
                 call.get("topk_ids"),
             )
-            threads, _ = runtime._resolve_launch_config(threads=512, block_limit=1)
+            threads, _ = runtime._resolve_launch_config(
+                threads=512,
+                block_limit=1,
+                check_block_limit=False,
+            )
             metadata.update(
                 rows=int(down.shape[0]), route_transport="separate", threads=threads
             )

@@ -343,7 +343,11 @@ def test_dcp_query_from_runtime_respects_explicit_gather_pull_override() -> None
             _lse_offset=0,
             _exchange_offset=0,
             _exchange_counter_offset=0,
-            _resolve_launch_config=lambda *, threads, block_limit, max_threads=512: (
+            _resolve_launch_config=lambda *,
+            threads,
+            block_limit,
+            max_threads=512,
+            explicit_block_limit=False: (
                 threads,
                 block_limit,
             ),

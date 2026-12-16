@@ -59,7 +59,6 @@ from .pcie_oneshot import (
     _run_collective_preallocation_setup,
 )
 from .pcie_twoshot import (
-    TWOSHOT_REQUIRED_SMS,
     _MAX_BLOCKS,
     _SIGNAL_BYTES,
     _pad_scalar_peer_ptrs,
@@ -478,6 +477,15 @@ class PCIeWireMxfp8RSAG:
         self.rs_wire = str(rs_wire)
         self.pairwise = bool(pairwise)
         self.threads = int(threads)
+        if grid_x is None:
+            self._grid_x: Optional[int] = None
+        else:
+            requested_grid_x = int(grid_x)
+            if requested_grid_x <= 0 or requested_grid_x > _MAX_BLOCKS:
+                raise ValueError(
+                    f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_grid_x}"
+                )
+            self._grid_x = requested_grid_x
         self.exchange_group = exchange_group
         self._layout = layout
         self._ipc: Optional[CudaRTLibrary] = None
@@ -493,19 +501,11 @@ class PCIeWireMxfp8RSAG:
         self._closed_ipc_import_indices: set[tuple[int, int]] = set()
 
         if device_obj.type == "cuda":
-            if grid_x is None:
+            if self._grid_x is None:
                 required_sms = 1
             else:
-                requested_grid_x = int(grid_x)
-                if requested_grid_x <= 0 or requested_grid_x > _MAX_BLOCKS:
-                    raise ValueError(
-                        f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_grid_x}"
-                    )
                 max_shard_rows = max(1, self.max_rows // self.world_size)
-                rows_per_cta = (
-                    max_shard_rows + requested_grid_x - 1
-                ) // requested_grid_x
-                required_sms = (max_shard_rows + rows_per_cta - 1) // rows_per_cta
+                required_sms = min(max_shard_rows, self._grid_x)
             _require_full_grid_residency(
                 owner="PCIe wire-mxfp8 RSAG",
                 required_sms=required_sms,
@@ -871,7 +871,10 @@ class PCIeWireMxfp8RSAG:
             max_blocks=_MAX_BLOCKS,
             owner="PCIe wire-mxfp8 RSAG",
         )
-        requested_blocks = capacity if grid_x is None else int(grid_x)
+        effective_grid_x = getattr(self, "_grid_x", None) if grid_x is None else grid_x
+        requested_blocks = (
+            capacity if effective_grid_x is None else int(effective_grid_x)
+        )
         if requested_blocks <= 0 or requested_blocks > _MAX_BLOCKS:
             raise ValueError(
                 f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_blocks}"

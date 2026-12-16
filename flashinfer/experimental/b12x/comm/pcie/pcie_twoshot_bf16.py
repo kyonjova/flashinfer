@@ -48,7 +48,6 @@ from .pcie_oneshot import (
     _run_collective_preallocation_setup,
 )
 from .pcie_twoshot import (
-    TWOSHOT_REQUIRED_SMS,
     _MAX_BLOCKS,
     _SIGNAL_BYTES,
     _twoshot_construction_required_sms,
@@ -151,6 +150,7 @@ class PCIeTwoShotBF16:
         slab_bytes: int = 0,
         lazy: bool = False,
         allocated: bool = True,
+        block_limit: Optional[int] = None,
     ) -> "PCIeTwoShotBF16":
         self = object.__new__(cls)
         self.rank = rank
@@ -201,6 +201,9 @@ class PCIeTwoShotBF16:
             self._owned_buffers = []
             self._push_shard = None
         self._slot = 0
+        self._block_limit: Optional[int] = (
+            None if block_limit is None else int(block_limit)
+        )
         self._device_slot_selection = False
         self._device_slot_bias = 0
         self._capture_context_depth = 0
@@ -240,10 +243,19 @@ class PCIeTwoShotBF16:
                 raise ValueError("max_rows must be positive")
             if normalized_row_elems <= 0 or normalized_row_elems % _PACK_ELEMS != 0:
                 raise ValueError("row_elems must be a positive multiple of 8")
-            required_sms = _twoshot_construction_required_sms(block_limit)
-            return device_obj, normalized_max_rows, normalized_row_elems, required_sms
+            normalized_block_limit = (
+                None
+                if block_limit is None
+                else _twoshot_construction_required_sms(block_limit)
+            )
+            return (
+                device_obj,
+                normalized_max_rows,
+                normalized_row_elems,
+                normalized_block_limit,
+            )
 
-        device_obj, max_rows, row_elems, required_sms = (
+        device_obj, max_rows, row_elems, normalized_block_limit = (
             _run_collective_preallocation_setup(
                 owner="PCIe twoshot-bf16 argument validation",
                 exchange_group=exchange_group,
@@ -252,7 +264,9 @@ class PCIeTwoShotBF16:
         )
         _require_full_grid_residency(
             owner="PCIe twoshot-bf16",
-            required_sms=required_sms,
+            required_sms=(
+                1 if normalized_block_limit is None else normalized_block_limit
+            ),
             device=device_obj,
             exchange_group=exchange_group,
         )
@@ -291,6 +305,7 @@ class PCIeTwoShotBF16:
                 slab_bytes=layout.slab_bytes,
                 lazy=True,
                 allocated=False,
+                block_limit=normalized_block_limit,
             )
         shared = PCIeOneshotAllReduce._allocate_shared_buffer(
             exchange_group,
@@ -333,6 +348,7 @@ class PCIeTwoShotBF16:
                 slab_bytes=layout.slab_bytes,
                 lazy=False,
                 allocated=True,
+                block_limit=normalized_block_limit,
             )
         except Exception as exc:
             init_error = exc

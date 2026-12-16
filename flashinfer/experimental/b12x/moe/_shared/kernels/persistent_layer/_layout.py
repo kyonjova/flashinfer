@@ -506,7 +506,10 @@ def require_persistent_min_compute_sms(
     elif sm_count is not None:
         required_sms = resolve_persistent_sm_count(sm_count)
     else:
-        required_sms = int(get_active_sm_count(device, stream=stream))
+        raise ValueError(
+            f"compiled handle for {kind!r} is missing persistent sm_count metadata; "
+            "pass sm_count explicitly or compile via the matching compile_* helper"
+        )
     require_min_compute_sms(
         required_sms,
         device=device,
