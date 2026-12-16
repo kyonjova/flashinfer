@@ -1063,3 +1063,29 @@ def test_readonly_fn_wait_pdl_contract_cpu() -> None:
         assert load_src.index(
             "fn_aligned = (fn_base & Int64(15)) == Int64(0)"
         ) < load_src.index("for i in cutlass.range_constexpr(3):")
+
+    # ReadOnlyFnFusedM18 should only invoke sync_threads() + griddepcontrol_launch_dependents()
+    # inside the last-arriving CTA branch (after Sinkhorn finalizes pre/post/comb), avoiding a
+    # redundant barrier and dependent-launch instruction on the non-last CTAs that exit immediately.
+    import textwrap
+
+    fused_tree = ast.parse(
+        textwrap.dedent(inspect.getsource(sl.ReadOnlyFnFusedM18.kernel))
+    )
+    launch_nodes = [
+        node
+        for node in ast.walk(fused_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "griddepcontrol_launch_dependents"
+    ]
+    assert len(launch_nodes) == 1
+    last_cta_ifs = [
+        node
+        for node in ast.walk(fused_tree)
+        if isinstance(node, ast.If) and "is_last_smem" in ast.unparse(node.test)
+    ]
+    assert len(last_cta_ifs) == 1
+    assert any(n is launch_nodes[0] for n in ast.walk(last_cta_ifs[0])), (
+        "ReadOnlyFnFusedM18 must only launch PDL dependents from the last-arriving CTA"
+    )

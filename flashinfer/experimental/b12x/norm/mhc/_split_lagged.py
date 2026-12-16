@@ -1042,8 +1042,10 @@ class ReadOnlyFnPartialM8:
     PDL kernel on the same stream fires ``launch_dependents()`` (never immediately
     after a same-stream ``residual_out`` producer such as
     ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
-    (``partials``, ``pre_out``, ``post_out``, ``comb_out``) are disjoint from that
-    predecessor.
+    (``partials``, ``pre_out``, ``post_out``, ``comb_out``) are physically disjoint
+    from that predecessor (liveness-reusing scratch/workspace allocators during
+    graph capture can legally alias a PDL predecessor's dead input or output slots
+    onto these buffers, creating a WAR hazard unless ``wait_pdl=True``).
     """
 
     def __init__(
@@ -1309,8 +1311,10 @@ class ReadOnlyFnPartial:
     PDL kernel on the same stream fires ``launch_dependents()`` (never immediately
     after a same-stream ``residual_out`` producer such as
     ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
-    (``partials``, ``pre_out``, ``post_out``, ``comb_out``) are disjoint from that
-    predecessor.
+    (``partials``, ``pre_out``, ``post_out``, ``comb_out``) are physically disjoint
+    from that predecessor (liveness-reusing scratch/workspace allocators during
+    graph capture can legally alias a PDL predecessor's dead input or output slots
+    onto these buffers, creating a WAR hazard unless ``wait_pdl=True``).
     """
 
     def __init__(
@@ -1806,7 +1810,10 @@ class ReadOnlyFnFusedM18:
     after a same-stream ``residual_out`` producer such as
     ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
     (``partials``, ``arrive_counter``, ``pre_out``, ``post_out``, ``comb_out``) are
-    disjoint from that predecessor.
+    physically disjoint from that predecessor (liveness-reusing scratch/workspace
+    allocators during graph capture can legally alias a PDL predecessor's dead
+    input or output slots onto these buffers, creating a WAR hazard unless
+    ``wait_pdl=True``).
     """
 
     max_tokens = SPLIT_LAGGED_FUSED_MAX_TOKENS
@@ -2188,10 +2195,9 @@ class ReadOnlyFnFusedM18:
                     self._finalize_row_warp(
                         warp, lane, value, scale, bias, pre, post, comb
                     )
-
-        if const_expr(self.use_pdl and self.wait_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if const_expr(self.use_pdl and self.wait_pdl):
+                cute.arch.sync_threads()
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _finalize_row_warp(
@@ -2562,7 +2568,10 @@ def compile_readonly_fn_sinkhorn(
     immediately after a same-stream ``residual_out`` producer like
     ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
     (``partials``, ``arrive_counter``, ``pre_out``, ``post_out``, ``comb_out``) are
-    disjoint from that predecessor.
+    physically disjoint from that predecessor (liveness-reusing scratch/workspace
+    allocators during graph capture can legally alias a PDL predecessor's dead
+    input or output slots onto these buffers, creating a WAR hazard unless
+    ``wait_pdl=True``).
     """
     hidden = int(hidden)
     rms_eps = float(rms_eps)
@@ -2738,7 +2747,7 @@ def compile_readonly_fn_sinkhorn(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.readonly_fn_fused_m18",
-                    6,
+                    7,
                     (
                         hidden,
                         fused_m18_ctas,
