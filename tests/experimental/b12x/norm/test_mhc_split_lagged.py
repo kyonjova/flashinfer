@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import cuda.bindings.driver as cuda
+import cutlass.cute as cute
 import pytest
 import torch
+from cutlass import Float32, Int32, Int64, Uint32
 
 from b12x._lib.compile_plan import load_programs
+from b12x._lib.intrinsics.sync import spin_wait_global_eq_i32, st_release_gpu_u32
 from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
 from b12x.gemm import bf16_gemv
 from b12x.gemm.bf16_gemv._tuning import (
@@ -1089,3 +1093,790 @@ def test_readonly_fn_wait_pdl_contract_cpu() -> None:
     assert any(n is launch_nodes[0] for n in ast.walk(last_cta_ifs[0])), (
         "ReadOnlyFnFusedM18 must only launch PDL dependents from the last-arriving CTA"
     )
+
+
+def test_readonly_fn_done_flag_contract_cpu() -> None:
+    """Host-only contract check for has_done_flag plumbing, validation, and alias guards."""
+    import ast
+    import inspect
+
+    from b12x.norm.mhc import _alias as mhc_alias
+    from b12x.norm.mhc import _split_lagged as sl
+
+    fused_default = sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20)
+    assert fused_default.has_done_flag is False
+    fused_signal = sl.ReadOnlyFnFusedM18(5120, 1e-20, 1e-6, 20, has_done_flag=True)
+    assert fused_signal.has_done_flag is True
+
+    fin_default = sl._SplitFinalize(5120, 1e-20, 1e-6, 20, num_partials=40)
+    assert fin_default.has_done_flag is False
+    fin_signal = sl._SplitFinalize(
+        5120, 1e-20, 1e-6, 20, num_partials=40, has_done_flag=True
+    )
+    assert fin_signal.has_done_flag is True
+
+    sig = inspect.signature(sl.compile_readonly_fn_sinkhorn)
+    assert "has_done_flag" in sig.parameters
+    assert sig.parameters["has_done_flag"].default is False
+
+    ctx_sig = inspect.signature(sl._readonly_fn_cache_context_key)
+    assert "has_done_flag" in ctx_sig.parameters
+    assert ctx_sig.parameters["has_done_flag"].default is False
+
+    grid_sig = inspect.signature(sl.readonly_fn_fused_m18_grid_ctas)
+    assert "concurrent_consumer" in grid_sig.parameters
+    assert grid_sig.parameters["concurrent_consumer"].default is False
+
+    compile_tree = ast.parse(
+        inspect.getsource(sl.compile_readonly_fn_sinkhorn.__wrapped__)
+    )
+    grid_helper_calls = [
+        node
+        for node in ast.walk(compile_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "readonly_fn_fused_m18_grid_ctas"
+        and any(
+            kw.arg == "concurrent_consumer"
+            and isinstance(kw.value, ast.Name)
+            and kw.value.id == "has_done_flag"
+            for kw in node.keywords
+        )
+    ]
+    assert len(grid_helper_calls) == 1
+    finalize_done_flag_calls = [
+        node
+        for node in ast.walk(compile_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_SplitFinalize"
+        and any(
+            kw.arg == "has_done_flag"
+            and isinstance(kw.value, ast.Name)
+            and kw.value.id == "has_done_flag"
+            for kw in node.keywords
+        )
+    ]
+    assert len(finalize_done_flag_calls) == 2
+
+    fused_done_flag_calls = [
+        node
+        for node in ast.walk(compile_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "ReadOnlyFnFusedM18"
+        and any(
+            kw.arg == "has_done_flag"
+            and isinstance(kw.value, ast.Name)
+            and kw.value.id == "has_done_flag"
+            for kw in node.keywords
+        )
+    ]
+    assert len(fused_done_flag_calls) == 1
+
+    spec_calls = [
+        node
+        for node in ast.walk(compile_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "from_key"
+        and len(node.args) >= 3
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value
+        in ("norm.mhc.split_finalize", "norm.mhc.readonly_fn_fused_m18")
+    ]
+    assert len(spec_calls) == 3
+    for spec_call in spec_calls:
+        key_tuple = spec_call.args[2]
+        assert isinstance(key_tuple, ast.Tuple)
+        assert any(
+            isinstance(elt, ast.Name) and elt.id == "has_done_flag"
+            for elt in key_tuple.elts
+        )
+
+    for cls in (sl._SplitFinalize, sl.ReadOnlyFnFusedM18):
+        src = inspect.getsource(cls.kernel)
+        assert "if cutlass.const_expr(self.has_done_flag):" in src
+        assert "st_release_gpu_u32(" in src
+        assert src.index("if cutlass.const_expr(self.has_done_flag):") < src.index(
+            "st_release_gpu_u32("
+        )
+
+    # Host-side unit coverage of _validate_flag_word and overlap detection.
+    cpu = torch.device("cpu")
+    sl._validate_flag_word("done_flag", torch.zeros((1,), dtype=torch.int32), cpu)
+    sl._validate_flag_word("done_flag", torch.zeros((1,), dtype=torch.uint32), cpu)
+    sl._validate_flag_word("done_flag", torch.zeros((4,), dtype=torch.int32), cpu)
+
+    with pytest.raises(ValueError, match="must be on"):
+        sl._validate_flag_word(
+            "done_flag", torch.zeros((1,), dtype=torch.int32), torch.device("meta")
+        )
+    for bad_dtype in (torch.int64, torch.float32, torch.uint8):
+        with pytest.raises(ValueError, match="dtype int32 or uint32"):
+            sl._validate_flag_word("done_flag", torch.zeros((1,), dtype=bad_dtype), cpu)
+    with pytest.raises(ValueError, match="non-empty contiguous"):
+        sl._validate_flag_word("done_flag", torch.empty((0,), dtype=torch.int32), cpu)
+    with pytest.raises(ValueError, match="non-empty contiguous"):
+        sl._validate_flag_word(
+            "done_flag", torch.zeros((4,), dtype=torch.int32)[::2], cpu
+        )
+
+    shared = torch.zeros((8,), dtype=torch.int32)
+    assert mhc_alias.overlaps(shared[:1], shared.view(torch.uint32)[:1])
+    assert mhc_alias.overlaps(shared[:1], shared.view(torch.float32)[:2])
+    assert not mhc_alias.overlaps(shared[:1], shared[1:2])
+
+    # Auxiliary SM reservation for ReadOnlyFnFusedM18:
+    # - Default (concurrent_consumer=False) preserves the 8-SM reserve on <128-SM GPUs.
+    # - Opt-in (concurrent_consumer=True, wired from has_done_flag=True) reserves 16 SMs
+    #   on 40..127-SM GPUs (<= 32 CTAs on 48-SM SM121) for concurrent 8-CTA consumers.
+    # - <40-SM GPUs reserve 8 SMs and >=128-SM GPUs use quarter/half K-tile divisors
+    #   regardless of concurrent_consumer.
+    assert sl.readonly_fn_fused_m18_grid_ctas(4096, 48) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(5120, 48) == 40
+    assert sl.readonly_fn_fused_m18_grid_ctas(7168, 48) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(7168, 70) == 56
+    assert sl.readonly_fn_fused_m18_grid_ctas(4096, 40) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(5120, 40) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(7168, 40) == 32
+    for sm_count in (40, 48, 64, 70, 110, 127):
+        for hidden in (4096, 5120, 7168):
+            default_ctas = sl.readonly_fn_fused_m18_grid_ctas(hidden, sm_count)
+            assert default_ctas <= sm_count - 8
+            assert (hidden // 32) % default_ctas == 0
+            concurrent_ctas = sl.readonly_fn_fused_m18_grid_ctas(
+                hidden, sm_count, concurrent_consumer=True
+            )
+            assert concurrent_ctas <= sm_count - 16
+            assert concurrent_ctas <= default_ctas
+            assert (hidden // 32) % concurrent_ctas == 0
+    assert sl.readonly_fn_fused_m18_grid_ctas(4096, 48, concurrent_consumer=True) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(5120, 48, concurrent_consumer=True) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(7168, 48, concurrent_consumer=True) == 32
+    assert sl.readonly_fn_fused_m18_grid_ctas(5120, 40, concurrent_consumer=True) == 20
+    for concurrent_consumer in (False, True):
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                4096, 34, concurrent_consumer=concurrent_consumer
+            )
+            == 16
+        )
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                5120, 34, concurrent_consumer=concurrent_consumer
+            )
+            == 20
+        )
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                7168, 34, concurrent_consumer=concurrent_consumer
+            )
+            == 16
+        )
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                5120, 16, concurrent_consumer=concurrent_consumer
+            )
+            == 8
+        )
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                4096, 188, concurrent_consumer=concurrent_consumer
+            )
+            == 64
+        )
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                5120, 188, concurrent_consumer=concurrent_consumer
+            )
+            == 80
+        )
+        assert (
+            sl.readonly_fn_fused_m18_grid_ctas(
+                7168, 188, concurrent_consumer=concurrent_consumer
+            )
+            == 56
+        )
+
+
+_DONE_FLAG_CONSUMER_CACHE: dict[int, object] = {}
+
+
+class _DoneFlagAcquireConsumer:
+    """1-CTA test consumer that acquires done_flag, resets it on-device, and copies outputs."""
+
+    @cute.jit
+    def __call__(
+        self,
+        done_flag_addr: Int64,
+        pre_src: cute.Pointer,
+        post_src: cute.Pointer,
+        comb_src: cute.Pointer,
+        pre_dst: cute.Pointer,
+        post_dst: cute.Pointer,
+        comb_dst: cute.Pointer,
+        tokens: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            done_flag_addr,
+            cute.make_tensor(pre_src, cute.make_layout((Int64(1) << Int64(20),))),
+            cute.make_tensor(post_src, cute.make_layout((Int64(1) << Int64(20),))),
+            cute.make_tensor(comb_src, cute.make_layout((Int64(1) << Int64(20),))),
+            cute.make_tensor(pre_dst, cute.make_layout((Int64(1) << Int64(20),))),
+            cute.make_tensor(post_dst, cute.make_layout((Int64(1) << Int64(20),))),
+            cute.make_tensor(comb_dst, cute.make_layout((Int64(1) << Int64(20),))),
+            tokens,
+        ).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        done_flag_addr: Int64,
+        pre_src: cute.Tensor,
+        post_src: cute.Tensor,
+        comb_src: cute.Tensor,
+        pre_dst: cute.Tensor,
+        post_dst: cute.Tensor,
+        comb_dst: cute.Tensor,
+        tokens: Int32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx == Int32(0):
+            spin_wait_global_eq_i32(done_flag_addr, Int32(0))
+            st_release_gpu_u32(done_flag_addr, Uint32(0))
+        cute.arch.sync_threads()
+        n_pre = tokens * Int32(4)
+        i = tidx
+        while i < n_pre:
+            pre_dst[Int64(i)] = pre_src[Int64(i)]
+            post_dst[Int64(i)] = post_src[Int64(i)]
+            i += Int32(128)
+        n_comb = tokens * Int32(16)
+        j = tidx
+        while j < n_comb:
+            comb_dst[Int64(j)] = comb_src[Int64(j)]
+            j += Int32(128)
+
+
+def _get_done_flag_acquire_consumer(ordinal: int):
+    """Compile and cache a 1-CTA consumer kernel that acquires done_flag, resets it, and copies outputs."""
+    cached = _DONE_FLAG_CONSUMER_CACHE.get(ordinal)
+    if cached is not None:
+        return cached
+
+    from b12x._lib.compiler import compile as b12x_compile, run_compiled
+    from b12x._lib.utils.device import (
+        cuda_stream_from_int_or_current,
+        current_cuda_stream,
+    )
+    from b12x._lib.utils.pointers import make_ptr
+
+    fake_f32 = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    with torch.cuda.device(ordinal):
+        compiled = b12x_compile(
+            _DoneFlagAcquireConsumer(),
+            Int64(16),
+            fake_f32,
+            fake_f32,
+            fake_f32,
+            fake_f32,
+            fake_f32,
+            fake_f32,
+            Int32(1),
+            current_cuda_stream(),
+        )
+        load_programs(compiled)
+
+    def launch(
+        done_flag: torch.Tensor,
+        pre_src: torch.Tensor,
+        post_src: torch.Tensor,
+        comb_src: torch.Tensor,
+        pre_dst: torch.Tensor,
+        post_dst: torch.Tensor,
+        comb_dst: torch.Tensor,
+        tokens: int,
+        stream: torch.cuda.Stream,
+    ) -> None:
+        run_compiled(
+            compiled,
+            (
+                Int64(done_flag.data_ptr()),
+                make_ptr(
+                    Float32, pre_src.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Float32,
+                    post_src.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Float32,
+                    comb_src.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Float32, pre_dst.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Float32,
+                    post_dst.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Float32,
+                    comb_dst.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                Int32(tokens),
+                cuda_stream_from_int_or_current(stream.cuda_stream),
+            ),
+        )
+
+    _DONE_FLAG_CONSUMER_CACHE[ordinal] = launch
+    return launch
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [1, 4, 5, 7, 8, 9, 16, 25])
+def test_readonly_fn_done_flag_parity_and_cuda_graph_gpu(
+    hidden: int, tokens: int
+) -> None:
+    """Verify done_flag signaling on ReadOnlyFnFusedM18 (M<=8) and _SplitFinalize (M=1 split & M>8)."""
+    if hidden != 5120 and tokens not in (1, 8, 16):
+        pytest.skip("reduced matrix for non-5120 hidden sizes")
+
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    torch.manual_seed(7700 + hidden + tokens)
+    residual_out = (
+        torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    )
+    fn = torch.randn((24, 4 * hidden), dtype=torch.float32, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    bias = torch.randn((24,), dtype=torch.float32, device=device) * 0.1
+
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden), dtype=torch.float32, device=device
+    )
+    arrive_counter = torch.zeros((1,), dtype=torch.int32, device=device)
+    done_flag = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    pre_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    post_ref = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_ref = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_sig = torch.empty_like(pre_ref)
+    post_sig = torch.empty_like(post_ref)
+    comb_sig = torch.empty_like(comb_ref)
+
+    runner_no_flag = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, has_done_flag=False
+    )
+    runner_flag = compile_readonly_fn_sinkhorn(
+        ordinal, hidden, 1e-20, 1e-6, 20, has_done_flag=True
+    )
+    load_programs(runner_no_flag)
+    load_programs(runner_flag)
+
+    runner_no_flag(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_ref,
+        post_ref,
+        comb_ref,
+        arrive_counter=arrive_counter,
+    )
+    runner_flag(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_sig,
+        post_sig,
+        comb_sig,
+        arrive_counter=arrive_counter,
+        done_flag=done_flag,
+    )
+    torch.cuda.synchronize()
+
+    from b12x._lib.utils.device import get_active_sm_count
+
+    sm_count = int(get_active_sm_count(ordinal))
+    default_fused_ctas = _split_lagged_mod.readonly_fn_fused_m18_grid_ctas(
+        hidden, sm_count, concurrent_consumer=False
+    )
+    flagged_fused_ctas = _split_lagged_mod.readonly_fn_fused_m18_grid_ctas(
+        hidden, sm_count, concurrent_consumer=True
+    )
+    same_default_grid = (tokens > 8) or (default_fused_ctas == flagged_fused_ctas)
+
+    assert int(arrive_counter.item()) == 0
+    assert int(done_flag.item()) == 1
+    if same_default_grid:
+        assert torch.equal(pre_sig, pre_ref)
+        assert torch.equal(post_sig, post_ref)
+        assert torch.equal(comb_sig, comb_ref)
+    else:
+        torch.testing.assert_close(pre_sig, pre_ref, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(post_sig, post_ref, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(comb_sig, comb_ref, atol=2e-5, rtol=2e-5)
+        runner_no_flag_matched = compile_readonly_fn_sinkhorn(
+            ordinal,
+            hidden,
+            1e-20,
+            1e-6,
+            20,
+            m8_grid_ctas=flagged_fused_ctas,
+            has_done_flag=False,
+        )
+        load_programs(runner_no_flag_matched)
+        pre_matched = torch.empty_like(pre_ref)
+        post_matched = torch.empty_like(post_ref)
+        comb_matched = torch.empty_like(comb_ref)
+        runner_no_flag_matched(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_matched,
+            post_matched,
+            comb_matched,
+            arrive_counter=arrive_counter,
+        )
+        torch.cuda.synchronize()
+        assert int(arrive_counter.item()) == 0
+        assert torch.equal(pre_sig, pre_matched)
+        assert torch.equal(post_sig, post_matched)
+        assert torch.equal(comb_sig, comb_matched)
+    pre_sig_eager = pre_sig.clone()
+    post_sig_eager = post_sig.clone()
+    comb_sig_eager = comb_sig.clone()
+
+    # Verify tokens == 1 split path (raw_finalize_m8 with arrive_counter=None).
+    if tokens == 1:
+        done_flag.zero_()
+        pre_split_ref = torch.empty_like(pre_ref)
+        post_split_ref = torch.empty_like(post_ref)
+        comb_split_ref = torch.empty_like(comb_ref)
+        pre_split_sig = torch.empty_like(pre_ref)
+        post_split_sig = torch.empty_like(post_ref)
+        comb_split_sig = torch.empty_like(comb_ref)
+        runner_no_flag(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_split_ref,
+            post_split_ref,
+            comb_split_ref,
+        )
+        runner_flag(
+            residual_out,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_split_sig,
+            post_split_sig,
+            comb_split_sig,
+            done_flag=done_flag,
+        )
+        torch.cuda.synchronize()
+        assert int(done_flag.item()) == 1
+        assert torch.equal(pre_split_sig, pre_split_ref)
+        assert torch.equal(post_split_sig, post_split_ref)
+        assert torch.equal(comb_split_sig, comb_split_ref)
+
+    # Verify uint32 done_flag dtype is also accepted.
+    done_flag_u32 = torch.zeros((1,), dtype=torch.uint32, device=device)
+    runner_flag(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_sig,
+        post_sig,
+        comb_sig,
+        arrive_counter=arrive_counter,
+        done_flag=done_flag_u32,
+    )
+    torch.cuda.synchronize()
+    assert int(done_flag_u32.item()) == 1
+    assert int(arrive_counter.item()) == 0
+
+    # Validation and alias rejections (representative cases).
+    if hidden == 5120 and tokens in (4, 16):
+        with pytest.raises(ValueError, match="requires done_flag"):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                arrive_counter=arrive_counter,
+            )
+        with pytest.raises(ValueError, match="does not accept done_flag"):
+            runner_no_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_ref,
+                post_ref,
+                comb_ref,
+                arrive_counter=arrive_counter,
+                done_flag=done_flag,
+            )
+        with pytest.raises(ValueError, match="dtype int32 or uint32"):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                arrive_counter=arrive_counter,
+                done_flag=torch.zeros((1,), dtype=torch.int64, device=device),
+            )
+        with pytest.raises(
+            ValueError, match="done_flag and arrive_counter must not alias"
+        ):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                arrive_counter=arrive_counter,
+                done_flag=arrive_counter,
+            )
+        with pytest.raises(
+            ValueError, match="done_flag and arrive_counter must not alias"
+        ):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                arrive_counter=arrive_counter,
+                done_flag=arrive_counter.view(torch.uint32),
+            )
+        with pytest.raises(ValueError, match="done_flag must not alias pre_out"):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                arrive_counter=arrive_counter,
+                done_flag=pre_sig.view(torch.int32).reshape(-1)[:1],
+            )
+        with pytest.raises(ValueError, match="done_flag must not alias partials"):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                arrive_counter=arrive_counter,
+                done_flag=partials.view(torch.int32).reshape(-1)[:1],
+            )
+        with pytest.raises(ValueError, match="arrive_counter must not alias comb_out"):
+            runner_no_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_ref,
+                post_ref,
+                comb_ref,
+                arrive_counter=comb_ref.view(torch.int32).reshape(-1)[:1],
+            )
+        if tokens > 8:
+            with pytest.raises(ValueError, match="requires arrive_counter"):
+                runner_flag(
+                    residual_out,
+                    fn,
+                    scale,
+                    bias,
+                    partials,
+                    pre_sig,
+                    post_sig,
+                    comb_sig,
+                    done_flag=done_flag,
+                )
+
+    # 50x CUDA-graph replay: (a) single-stream flag transition 0 -> 1 without
+    # cross-stream races, and (b) concurrent two-stream release-acquire consumer
+    # with in-graph on-device reset of done_flag across alternating live inputs.
+    if hidden == 5120 and tokens in (1, 4, 8, 16):
+        stream = torch.cuda.Stream(device=device)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stream):
+            done_flag.zero_()
+            pre_sig.zero_()
+            post_sig.zero_()
+            comb_sig.zero_()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            runner_flag(
+                residual_out,
+                fn,
+                scale,
+                bias,
+                partials,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                stream=stream,
+                arrive_counter=arrive_counter,
+                done_flag=done_flag,
+            )
+        for _ in range(50):
+            with torch.cuda.stream(stream):
+                done_flag.zero_()
+                graph.replay()
+            torch.cuda.synchronize()
+            assert int(done_flag.item()) == 1
+            assert int(arrive_counter.item()) == 0
+        assert torch.equal(pre_sig, pre_sig_eager)
+        assert torch.equal(post_sig, post_sig_eager)
+        assert torch.equal(comb_sig, comb_sig_eager)
+        graph.reset()
+
+        # Concurrent two-stream acquire-copy-reset consumer inside captured graph.
+        consumer = _get_done_flag_acquire_consumer(ordinal)
+        torch.manual_seed(9900 + hidden + tokens)
+        residual_alt = (
+            torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        )
+        pre_ref_alt = torch.empty_like(pre_ref)
+        post_ref_alt = torch.empty_like(post_ref)
+        comb_ref_alt = torch.empty_like(comb_ref)
+        done_flag.zero_()
+        runner_flag(
+            residual_alt,
+            fn,
+            scale,
+            bias,
+            partials,
+            pre_ref_alt,
+            post_ref_alt,
+            comb_ref_alt,
+            arrive_counter=arrive_counter,
+            done_flag=done_flag,
+        )
+        torch.cuda.synchronize()
+        assert int(done_flag.item()) == 1
+        assert int(arrive_counter.item()) == 0
+
+        residual_live = residual_out.clone()
+        pre_chk = torch.zeros_like(pre_ref)
+        post_chk = torch.zeros_like(post_ref)
+        comb_chk = torch.zeros_like(comb_ref)
+        main_stream = torch.cuda.Stream(device=device)
+        aux_stream = torch.cuda.Stream(device=device)
+        # Materialize consumer CUDA module sequentially before concurrent spin-wait.
+        done_flag.fill_(1)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(main_stream):
+            consumer(
+                done_flag,
+                pre_sig,
+                post_sig,
+                comb_sig,
+                pre_chk,
+                post_chk,
+                comb_chk,
+                tokens,
+                main_stream,
+            )
+        torch.cuda.synchronize()
+        assert int(done_flag.item()) == 0
+
+        conc_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(conc_graph, stream=main_stream):
+            aux_stream.wait_stream(main_stream)
+            with torch.cuda.stream(aux_stream):
+                runner_flag(
+                    residual_live,
+                    fn,
+                    scale,
+                    bias,
+                    partials,
+                    pre_sig,
+                    post_sig,
+                    comb_sig,
+                    stream=aux_stream,
+                    arrive_counter=arrive_counter,
+                    done_flag=done_flag,
+                )
+            with torch.cuda.stream(main_stream):
+                consumer(
+                    done_flag,
+                    pre_sig,
+                    post_sig,
+                    comb_sig,
+                    pre_chk,
+                    post_chk,
+                    comb_chk,
+                    tokens,
+                    main_stream,
+                )
+                main_stream.wait_stream(aux_stream)
+        torch.cuda.synchronize()
+
+        for step in range(50):
+            use_alt = (step & 1) == 1
+            src = residual_alt if use_alt else residual_out
+            exp_pre = pre_ref_alt if use_alt else pre_sig_eager
+            exp_post = post_ref_alt if use_alt else post_sig_eager
+            exp_comb = comb_ref_alt if use_alt else comb_sig_eager
+            with torch.cuda.stream(main_stream):
+                residual_live.copy_(src)
+                pre_chk.zero_()
+                post_chk.zero_()
+                comb_chk.zero_()
+                conc_graph.replay()
+            torch.cuda.synchronize()
+            assert int(done_flag.item()) == 0
+            assert int(arrive_counter.item()) == 0
+            assert torch.equal(pre_chk, exp_pre)
+            assert torch.equal(post_chk, exp_post)
+            assert torch.equal(comb_chk, exp_comb)
+        conc_graph.reset()

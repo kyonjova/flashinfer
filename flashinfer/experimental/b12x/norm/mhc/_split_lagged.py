@@ -51,6 +51,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
+from b12x._lib.intrinsics.sync import st_release_gpu_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
     _active_green_ctx_sm_count,
@@ -78,6 +79,7 @@ from b12x.comm.pcie._oneshot_cute import (
     _MAX_RANKS,
 )
 
+from ._alias import overlaps
 from ._fused_tf32 import _pack_bf16_pair
 from ._kernels import (
     _contract_four,
@@ -461,12 +463,19 @@ def readonly_fn_wide_grid_ctas(
     return k_tiles // mhc_ro_k_steps(hidden, k_steps=k_steps)
 
 
-def readonly_fn_fused_m18_grid_ctas(hidden: int, sm_count: int) -> int:
+def readonly_fn_fused_m18_grid_ctas(
+    hidden: int,
+    sm_count: int,
+    *,
+    concurrent_consumer: bool = False,
+) -> int:
     """Return exact-divisor grid CTA count for ``ReadOnlyFnFusedM18``.
 
     Selects a divisor of ``total_splits = hidden // 32`` that fits within the
     auxiliary SM budget (e.g. 64 CTAs for H=4096, 80 for H=5120, 56 for H=7168
-    on >=128-SM GPUs; <= sm_count - 8 on low-SM GPUs like 48-SM SM121).
+    on >=128-SM GPUs; <= sm_count - 8 on <128-SM GPUs by default, or
+    <= sm_count - 16 on 40..127-SM GPUs when ``concurrent_consumer=True`` so an
+    8-CTA concurrent consumer kernel co-resides without wave contention).
     """
     total_splits = int(hidden) // 32
     if int(sm_count) >= 128:
@@ -475,7 +484,8 @@ def readonly_fn_fused_m18_grid_ctas(hidden: int, sm_count: int) -> int:
         if total_splits % 2 == 0:
             return total_splits // 2
         return total_splits
-    budget = max(8, int(sm_count) - 8)
+    reserve = 16 if (concurrent_consumer and int(sm_count) >= 40) else 8
+    budget = max(8, int(sm_count) - reserve)
     for ctas in range(min(total_splits, budget), 0, -1):
         if total_splits % ctas == 0:
             return ctas
@@ -1654,12 +1664,14 @@ class _SplitFinalize:
         *,
         use_pdl: bool = True,
         num_splits: int | None = None,
+        has_done_flag: bool = False,
     ):
         self.hidden = int(hidden)
         self.rms_eps = float(rms_eps)
         self.hc_eps = float(hc_eps)
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.use_pdl = bool(use_pdl)
+        self.has_done_flag = bool(has_done_flag)
         resolved = num_partials if num_partials is not None else num_splits
         self.splits = self.hidden // 32 if resolved is None else int(resolved)
         if self.splits <= 0:
@@ -1682,6 +1694,8 @@ class _SplitFinalize:
         pre_ptr: cute.Pointer,
         post_ptr: cute.Pointer,
         comb_ptr: cute.Pointer,
+        counter_ptr: cute.Pointer,
+        done_flag_ptr: cute.Pointer,
         tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -1692,6 +1706,9 @@ class _SplitFinalize:
             cute.make_tensor(pre_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             cute.make_tensor(post_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             cute.make_tensor(comb_ptr, cute.make_layout((Int64(1) << Int64(30),))),
+            counter_ptr,
+            done_flag_ptr,
+            tokens,
         ).launch(
             grid=(tokens, 1, 1),
             block=(self.num_warps * 32, 1, 1),
@@ -1708,6 +1725,9 @@ class _SplitFinalize:
         pre: cute.Tensor,
         post: cute.Tensor,
         comb: cute.Tensor,
+        counter_ptr: cute.Pointer,
+        done_flag_ptr: cute.Pointer,
+        tokens: Int32,
     ):
         row, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -1779,6 +1799,17 @@ class _SplitFinalize:
                 cvalue *= cute.arch.rcp_approx(colsum)
             if lane < 16:
                 comb[Int64(row) * Int64(16) + Int64(lane)] = cvalue
+        if cutlass.const_expr(self.has_done_flag):
+            cute.arch.sync_threads()
+            if tid == Int32(0):
+                if tokens == Int32(1):
+                    st_release_gpu_u32(Int64(done_flag_ptr.toint()), Uint32(1))
+                else:
+                    counter_addr = Int64(counter_ptr.toint())
+                    prev = _atomic_add_acq_rel_gpu_i32(counter_addr, Int32(1))
+                    if prev == tokens - Int32(1):
+                        _st_relaxed_gpu_i32(counter_addr, Int32(0))
+                        st_release_gpu_u32(Int64(done_flag_ptr.toint()), Uint32(1))
 
 
 class ReadOnlyFnFusedM18:
@@ -1809,11 +1840,11 @@ class ReadOnlyFnFusedM18:
     PDL kernel on the same stream fires ``launch_dependents()`` (never immediately
     after a same-stream ``residual_out`` producer such as
     ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
-    (``partials``, ``arrive_counter``, ``pre_out``, ``post_out``, ``comb_out``) are
-    physically disjoint from that predecessor (liveness-reusing scratch/workspace
-    allocators during graph capture can legally alias a PDL predecessor's dead
-    input or output slots onto these buffers, creating a WAR hazard unless
-    ``wait_pdl=True``).
+    (``partials``, ``arrive_counter``, ``done_flag``, ``pre_out``, ``post_out``,
+    ``comb_out``) are physically disjoint from that predecessor (liveness-reusing
+    scratch/workspace allocators during graph capture can legally alias a PDL
+    predecessor's dead input or output slots onto these buffers, creating a WAR
+    hazard unless ``wait_pdl=True``).
     """
 
     max_tokens = SPLIT_LAGGED_FUSED_MAX_TOKENS
@@ -1829,6 +1860,7 @@ class ReadOnlyFnFusedM18:
         num_ctas: int | None = None,
         use_pdl: bool = True,
         wait_pdl: bool = True,
+        has_done_flag: bool = False,
     ):
         self.hidden = int(hidden)
         self.k_total = 4 * self.hidden
@@ -1838,6 +1870,7 @@ class ReadOnlyFnFusedM18:
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.use_pdl = bool(use_pdl)
         self.wait_pdl = bool(wait_pdl)
+        self.has_done_flag = bool(has_done_flag)
         if num_ctas is None:
             self.num_ctas = readonly_fn_fused_m18_grid_ctas(self.hidden, 188)
         else:
@@ -1864,6 +1897,7 @@ class ReadOnlyFnFusedM18:
         pre_ptr: cute.Pointer,
         post_ptr: cute.Pointer,
         comb_ptr: cute.Pointer,
+        done_flag_ptr: cute.Pointer,
         tokens: Int32,
         stream: cuda.CUstream,
     ):
@@ -1878,6 +1912,7 @@ class ReadOnlyFnFusedM18:
             cute.make_tensor(pre_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             cute.make_tensor(post_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             cute.make_tensor(comb_ptr, cute.make_layout((Int64(1) << Int64(30),))),
+            done_flag_ptr,
             tokens,
         ).launch(
             grid=(self.num_ctas, 1, 1),
@@ -1925,6 +1960,7 @@ class ReadOnlyFnFusedM18:
         pre: cute.Tensor,
         post: cute.Tensor,
         comb: cute.Tensor,
+        done_flag_ptr: cute.Pointer,
         tokens: Int32,
     ):
         cta, _, _ = cute.arch.block_idx()
@@ -2195,6 +2231,10 @@ class ReadOnlyFnFusedM18:
                     self._finalize_row_warp(
                         warp, lane, value, scale, bias, pre, post, comb
                     )
+            if cutlass.const_expr(self.has_done_flag):
+                cute.arch.sync_threads()
+                if tid == Int32(0):
+                    st_release_gpu_u32(Int64(done_flag_ptr.toint()), Uint32(1))
             if const_expr(self.use_pdl and self.wait_pdl):
                 cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
@@ -2514,10 +2554,11 @@ def _readonly_fn_cache_context_key(
     m8_k_steps: int | None = None,
     ro_k_steps: int | None = None,
     wait_pdl: bool = True,
+    has_done_flag: bool = False,
 ):
     # Accepted to match compile_readonly_fn_sinkhorn's signature for program_cache;
-    # wait_pdl is already hashed via kwargs in functools._make_key and KernelCompileSpec.
-    del wait_pdl
+    # wait_pdl and has_done_flag are hashed via kwargs in functools._make_key and KernelCompileSpec.
+    del wait_pdl, has_done_flag
     need_fused_m18 = (
         max_tokens is None or int(max_tokens) <= SPLIT_LAGGED_FUSED_MAX_TOKENS
     )
@@ -2540,6 +2581,17 @@ def _readonly_fn_cache_context_key(
     )
 
 
+def _validate_flag_word(name: str, tensor: torch.Tensor, device: torch.device) -> None:
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if tensor.dtype not in (torch.int32, torch.uint32):
+        raise ValueError(f"{name} requires dtype int32 or uint32, got {tensor.dtype}")
+    if not tensor.is_contiguous() or tensor.numel() < 1:
+        raise ValueError(f"{name} must be a non-empty contiguous tensor")
+    if tensor.data_ptr() % 4 != 0:
+        raise ValueError(f"{name} must be 4-byte aligned")
+
+
 @program_cache(context_key=_readonly_fn_cache_context_key)
 def compile_readonly_fn_sinkhorn(
     ordinal: int,
@@ -2554,8 +2606,27 @@ def compile_readonly_fn_sinkhorn(
     m8_k_steps: int | None = None,
     ro_k_steps: int | None = None,
     wait_pdl: bool = True,
+    has_done_flag: bool = False,
 ):
     """Compile cached read-only ``residual_out @ fn.T`` + Sinkhorn runners.
+
+    Synchronization preconditions for ``arrive_counter`` and ``has_done_flag=True``:
+    - ``arrive_counter`` MUST be zero-initialized before first launch whenever
+      supplied (both ``ReadOnlyFnFusedM18`` and multi-token ``_SplitFinalize``
+      with ``has_done_flag=True``); the last arriving CTA resets it to ``0`` on
+      completion so static CUDA-graph replays require no per-replay memset.
+    - When ``has_done_flag=True``, the final finalizing CTA in ``ReadOnlyFnFusedM18``
+      (``M <= 8``) or ``_SplitFinalize`` (``M > 8`` or split path) writes ``1`` to the
+      caller-owned 32-bit GPU ``done_flag`` via ``st.release.gpu.global.u32`` after
+      all ``pre_out``, ``post_out``, and ``comb_out`` stores complete. ``done_flag``
+      is a level-set word that MUST be initialized to ``0`` before first launch;
+      concurrent consumers on another stream MUST synchronize via GPU-scope acquire
+      loads (``ld.acquire.gpu``) observing ``1`` and reset ``done_flag`` to ``0``
+      before the next producer fork.
+    - Calling the returned runner with ``tokens == 0`` returns early without
+      launching kernels or signaling ``done_flag``.
+    - At most one in-flight launch may share a given ``arrive_counter`` /
+      ``done_flag`` pair across streams.
 
     PDL precondition when ``wait_pdl=False``:
     ``ReadOnlyFn{PartialM8,Partial,FusedM18}`` remain launched with ``use_pdl=True``
@@ -2567,17 +2638,18 @@ def compile_readonly_fn_sinkhorn(
     preceding PDL kernel on the same stream fires ``launch_dependents()`` (never
     immediately after a same-stream ``residual_out`` producer like
     ``ClusterMhcPostYNorm(early_pdl=True)``) and that all output/scratch buffers
-    (``partials``, ``arrive_counter``, ``pre_out``, ``post_out``, ``comb_out``) are
-    physically disjoint from that predecessor (liveness-reusing scratch/workspace
-    allocators during graph capture can legally alias a PDL predecessor's dead
-    input or output slots onto these buffers, creating a WAR hazard unless
-    ``wait_pdl=True``).
+    (``partials``, ``arrive_counter``, ``done_flag``, ``pre_out``, ``post_out``,
+    ``comb_out``) are physically disjoint from that predecessor (liveness-reusing
+    scratch/workspace allocators during graph capture can legally alias a PDL
+    predecessor's dead input or output slots onto these buffers, creating a WAR
+    hazard unless ``wait_pdl=True``).
     """
     hidden = int(hidden)
     rms_eps = float(rms_eps)
     hc_eps = float(hc_eps)
     sinkhorn_iters = int(sinkhorn_iters)
     wait_pdl = bool(wait_pdl)
+    has_done_flag = bool(has_done_flag)
     if max_tokens is not None:
         max_tokens = int(max_tokens)
         if not 1 <= max_tokens <= SPLIT_LAGGED_MAX_TOKENS:
@@ -2613,7 +2685,9 @@ def compile_readonly_fn_sinkhorn(
         if m8_grid_ctas is not None and total_splits % int(m8_grid_ctas) == 0:
             fused_m18_ctas = int(m8_grid_ctas)
         else:
-            fused_m18_ctas = readonly_fn_fused_m18_grid_ctas(hidden, sm_count)
+            fused_m18_ctas = readonly_fn_fused_m18_grid_ctas(
+                hidden, sm_count, concurrent_consumer=has_done_flag
+            )
 
     fake_p = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -2627,6 +2701,8 @@ def compile_readonly_fn_sinkhorn(
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
     fake_fused = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -2638,6 +2714,7 @@ def compile_readonly_fn_sinkhorn(
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
     raw_partial_m8 = None
     raw_partial_wide = None
@@ -2669,13 +2746,14 @@ def compile_readonly_fn_sinkhorn(
                     sinkhorn_iters,
                     num_partials=m8_num_partials,
                     use_pdl=wait_pdl,
+                    has_done_flag=has_done_flag,
                 ),
                 *fake_f,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.split_finalize",
-                    5,
+                    6,
                     (
                         hidden,
                         m8_num_partials,
@@ -2683,6 +2761,7 @@ def compile_readonly_fn_sinkhorn(
                         hc_eps,
                         sinkhorn_iters,
                         wait_pdl,
+                        has_done_flag,
                     ),
                 ),
             )
@@ -2713,13 +2792,14 @@ def compile_readonly_fn_sinkhorn(
                         sinkhorn_iters,
                         num_partials=wide_num_partials,
                         use_pdl=wait_pdl,
+                        has_done_flag=has_done_flag,
                     ),
                     *fake_f,
                     Int32(1),
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "norm.mhc.split_finalize",
-                        5,
+                        6,
                         (
                             hidden,
                             wide_num_partials,
@@ -2727,6 +2807,7 @@ def compile_readonly_fn_sinkhorn(
                             hc_eps,
                             sinkhorn_iters,
                             wait_pdl,
+                            has_done_flag,
                         ),
                     ),
                 )
@@ -2741,13 +2822,14 @@ def compile_readonly_fn_sinkhorn(
                     num_ctas=fused_m18_ctas,
                     use_pdl=True,
                     wait_pdl=wait_pdl,
+                    has_done_flag=has_done_flag,
                 ),
                 *fake_fused,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.readonly_fn_fused_m18",
-                    7,
+                    8,
                     (
                         hidden,
                         fused_m18_ctas,
@@ -2756,6 +2838,7 @@ def compile_readonly_fn_sinkhorn(
                         sinkhorn_iters,
                         True,
                         wait_pdl,
+                        has_done_flag,
                     ),
                 ),
             )
@@ -2773,6 +2856,7 @@ def compile_readonly_fn_sinkhorn(
         stream=None,
         *,
         arrive_counter=None,
+        done_flag=None,
     ):
         tokens = int(residual_out.shape[0])
         if tokens == 0:
@@ -2781,6 +2865,48 @@ def compile_readonly_fn_sinkhorn(
             raise ValueError(
                 f"split-lagged mHC supports at most {SPLIT_LAGGED_MAX_TOKENS} tokens, got {tokens}"
             )
+        if has_done_flag:
+            if done_flag is None:
+                raise ValueError(
+                    "split-lagged mHC runner compiled with has_done_flag=True requires done_flag"
+                )
+            _validate_flag_word("done_flag", done_flag, residual_out.device)
+        elif done_flag is not None:
+            raise ValueError(
+                "split-lagged mHC runner compiled with has_done_flag=False does not accept done_flag"
+            )
+        if arrive_counter is not None:
+            _validate_flag_word("arrive_counter", arrive_counter, residual_out.device)
+        if (
+            done_flag is not None
+            and arrive_counter is not None
+            and overlaps(done_flag, arrive_counter)
+        ):
+            raise ValueError(
+                "split-lagged mHC done_flag and arrive_counter must not alias"
+            )
+        if done_flag is not None or arrive_counter is not None:
+            other_operands = (
+                ("partials", partials),
+                ("pre_out", pre_out),
+                ("post_out", post_out),
+                ("comb_out", comb_out),
+                ("residual_out", residual_out),
+                ("fn", fn),
+                ("scale", scale),
+                ("bias", bias),
+            )
+            for flag_name, flag_tensor in (
+                ("done_flag", done_flag),
+                ("arrive_counter", arrive_counter),
+            ):
+                if flag_tensor is None:
+                    continue
+                for other_name, other_tensor in other_operands:
+                    if overlaps(flag_tensor, other_tensor):
+                        raise ValueError(
+                            f"split-lagged mHC {flag_name} must not alias {other_name}"
+                        )
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         cs = cuda_stream_from_int_or_current(stream_int)
         use_fused_m18 = (
@@ -2803,6 +2929,15 @@ def compile_readonly_fn_sinkhorn(
                 f"split-lagged mHC runner was compiled for tokens <= 8, got {tokens}"
             )
         if (
+            has_done_flag
+            and not use_fused_m18
+            and tokens > 1
+            and arrive_counter is None
+        ):
+            raise ValueError(
+                "split-lagged mHC multi-token _SplitFinalize with has_done_flag=True requires arrive_counter"
+            )
+        if (
             partials.ndim != 3
             or int(partials.shape[0]) < tokens
             or int(partials.shape[1]) < required_partials
@@ -2817,6 +2952,7 @@ def compile_readonly_fn_sinkhorn(
             Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
         )
         if use_fused_m18:
+            done_addr = done_flag.data_ptr() if has_done_flag else 0
             run_compiled(
                 raw_fused_m18,
                 (
@@ -2866,6 +3002,12 @@ def compile_readonly_fn_sinkhorn(
                         cute.AddressSpace.gmem,
                         assumed_align=4,
                     ),
+                    make_ptr(
+                        Uint32,
+                        done_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
                     Int32(tokens),
                     cs,
                 ),
@@ -2888,6 +3030,8 @@ def compile_readonly_fn_sinkhorn(
                 cs,
             ),
         )
+        counter_addr = arrive_counter.data_ptr() if arrive_counter is not None else 0
+        done_addr = done_flag.data_ptr() if has_done_flag else 0
         run_compiled(
             raw_finalize,
             (
@@ -2910,6 +3054,18 @@ def compile_readonly_fn_sinkhorn(
                 make_ptr(
                     Float32,
                     comb_out.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Int32,
+                    counter_addr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    done_addr,
                     cute.AddressSpace.gmem,
                     assumed_align=4,
                 ),

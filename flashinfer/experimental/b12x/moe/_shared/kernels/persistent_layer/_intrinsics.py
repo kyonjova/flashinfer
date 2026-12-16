@@ -34,6 +34,7 @@ from b12x._lib.intrinsics.memory import (  # noqa: F401
     ld_global_nc_v4_u32_pure as ld_global_nc_v4_u32_ro,
     ld_shared_v2_u32,
 )
+from b12x._lib.intrinsics.sync import st_release_gpu_u32  # noqa: F401
 
 
 # =============================================================================
@@ -779,25 +780,6 @@ def ld_relaxed_gpu_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def st_release_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
-    """GPU-scope release u32 store."""
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(val).ir_value(loc=loc, ip=ip),
-        ],
-        "st.release.gpu.global.u32 [$0], $1;",
-        "l,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
     )
 
 

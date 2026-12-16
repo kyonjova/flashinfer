@@ -16,6 +16,7 @@
 
 from cutlass import Int32
 from cutlass import Int64
+from cutlass import Uint32
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
@@ -55,6 +56,25 @@ def st_global_release_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
         ],
         "st.global.release.gpu.s32 [$0], $1;",
         "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_release_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
+    """Store uint32 to global memory with GPU-scope release semantics."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.release.gpu.global.u32 [$0], $1;",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
