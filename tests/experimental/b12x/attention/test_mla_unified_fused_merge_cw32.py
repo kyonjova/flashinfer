@@ -348,6 +348,26 @@ def test_unified_fused_merge_and_cw32_validation_errors() -> None:
             output_stride=(16 * 256, 256, 1),
         )
 
+    # fused_merge with return_lse=True must require workspace.final_lse rather
+    # than dynamically allocating a launch-time tensor.
+    ws_no_lse = _dummy_workspace(rows=4, heads=16, max_chunks=54)
+    ws_no_lse.final_lse = None
+    with pytest.raises(RuntimeError, match="missing final_lse"):
+        mla_kernel.run_unified_decode(
+            q_all=q,
+            swa_k_cache=swa_cache,
+            swa_indices=si,
+            swa_topk_lengths=torch.full((4,), 128, dtype=torch.int32),
+            workspace=ws_no_lse,
+            sm_scale=1.0,
+            swa_page_size=64,
+            v41_compute_mode="bf16",
+            traits_override=traits,
+            forced_num_splits=2,
+            fused_merge=True,
+            return_lse=True,
+        )
+
 
 def test_dual_tc_split_k_wave_selection_and_empty_row_dtype_guards() -> None:
     assert bf16_gemv.DUAL_TC_SUPPORTS_FP32_OUT_A is True

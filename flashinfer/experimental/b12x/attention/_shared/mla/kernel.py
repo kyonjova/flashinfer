@@ -5203,12 +5203,12 @@ def run_unified_decode(
             (rows, heads, merge_splits), workspace.tmp_lse.stride()
         )
         if unified_fused_merge and return_lse:
-            if getattr(workspace, "final_lse", None) is not None:
-                lse_dest = workspace.final_lse[:rows, :heads]
-            else:
-                lse_dest = torch.empty(
-                    (rows, heads), dtype=torch.float32, device=q_all.device
+            if getattr(workspace, "final_lse", None) is None:
+                raise RuntimeError(
+                    "SM120 sparse MLA decode workspace is missing final_lse "
+                    "for fused_merge return_lse=True"
                 )
+            lse_dest = workspace.final_lse[:rows, :heads]
         else:
             lse_dest = None
 
