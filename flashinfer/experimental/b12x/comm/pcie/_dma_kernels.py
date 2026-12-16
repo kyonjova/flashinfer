@@ -37,12 +37,13 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cs_v4_u32,
     ld_global_v4_f32,
     ld_global_v4_u32,
+    st_global_cs_v4_f32 as _st_global_cs_v4_f32,
     st_global_cs_v4_u32 as _st_global_cs_v4_u32,
     st_global_v4_f32,
     st_global_v4_u32,
     u32_as_f32,
 )
-from b12x._lib.intrinsics.packed import f32_to_raw_bits, pack_f32x2_to_half2
+from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
@@ -893,12 +894,12 @@ class _Add3Launch:
                     bv = ld_global_v4_f32(get_ptr_as_int64(b_src, elem0))
                     cv = ld_global_v4_f32(get_ptr_as_int64(c_src, elem0))
                 if cutlass.const_expr(self._store_cs):
-                    _st_global_cs_v4_u32(
+                    _st_global_cs_v4_f32(
                         get_ptr_as_int64(dst, elem0),
-                        f32_to_raw_bits((av[0] + bv[0]) + cv[0]),
-                        f32_to_raw_bits((av[1] + bv[1]) + cv[1]),
-                        f32_to_raw_bits((av[2] + bv[2]) + cv[2]),
-                        f32_to_raw_bits((av[3] + bv[3]) + cv[3]),
+                        (av[0] + bv[0]) + cv[0],
+                        (av[1] + bv[1]) + cv[1],
+                        (av[2] + bv[2]) + cv[2],
+                        (av[3] + bv[3]) + cv[3],
                     )
                 else:
                     st_global_v4_f32(

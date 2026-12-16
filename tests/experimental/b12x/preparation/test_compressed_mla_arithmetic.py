@@ -106,6 +106,7 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
         "compute_mode",
         "q_angles_present",
         "swa_history_present",
+        "kv_ready_before_pdl",
         "mxfp8_inv_rope_heads_per_group",
         *_FUSED_MXFP8_WO_QUERY_FIELDS,
     ):
@@ -432,3 +433,358 @@ def test_decode_split_swa_and_q_angles_plumbing():
             swa_history=object(),
             swa_history_rows=object(),
         )
+
+
+def test_h24_kv_ready_before_pdl_opt_in_and_fail_closed(monkeypatch):
+    """Verify pure-SWA H24 kv_ready_before_pdl plumbing, cache omission, and fail-closed guards."""
+    import inspect
+    import torch
+
+    from b12x.attention._shared.mla.kernel import prepare_unified_decode_launch
+    from b12x.attention.compressed_sparse_mla import _preparation as mla_prep
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _PreparedCompressedSparseMla,
+        invocation_from_descriptors,
+    )
+
+    caps_pure_swa = mla.Caps(
+        device="cpu",
+        num_q_heads=24,
+        max_q_rows=8,
+        max_width=512,
+        swa_width=512,
+        indexed_width=0,
+        swa_page_size=64,
+        indexed_page_size=0,
+        cache_format="deepseek_v41",
+        mode="decode",
+        compute_mode="bf16",
+    )
+    inv_pure_swa = invocation_from_descriptors(
+        q=FrozenMapping(
+            {
+                "shape": (8, 24, 512),
+                "stride": (24 * 512, 512, 1),
+                "alignment": 16,
+                "dtype": "bfloat16",
+            }
+        ),
+        swa_cache=FrozenMapping(
+            {
+                "shape": (16, 64 * 528),
+                "stride": (64 * 528, 1),
+                "alignment": 16,
+                "dtype": "uint8",
+            }
+        ),
+        indexed_cache=None,
+        q_angles_present=True,
+        swa_history_present=True,
+        kv_ready_before_pdl=True,
+    )
+    assert inv_pure_swa["kv_ready_before_pdl"] is True
+
+    p_on = mla.plan(caps_pure_swa, invocation=inv_pure_swa)
+    assert p_on.query.kv_ready_before_pdl is True
+    encoded_on = p_on.contract.encode_query(p_on.query)
+    assert encoded_on["kv_ready_before_pdl"] is True
+    assert SparseMlaQuery(**encoded_on) == p_on.query
+
+    # Default False is omitted from encoded query payload for full cache-key invariance.
+    inv_default = invocation_from_descriptors(
+        q=inv_pure_swa["q"],
+        swa_cache=inv_pure_swa["swa_k_cache"],
+        indexed_cache=None,
+        q_angles_present=True,
+        swa_history_present=True,
+    )
+    assert "kv_ready_before_pdl" not in inv_default
+    p_default = mla.plan(caps_pure_swa, invocation=inv_default)
+    assert p_default.query.kv_ready_before_pdl is False
+    assert "kv_ready_before_pdl" not in p_default.contract.encode_query(p_default.query)
+
+    # Reject kv_ready_before_pdl=True when swa_history_present=False or indexed_cache_present=True.
+    with pytest.raises(ValueError, match="swa_history_present=True"):
+        mla.plan(
+            caps_pure_swa,
+            invocation=invocation_from_descriptors(
+                q=inv_pure_swa["q"],
+                swa_cache=inv_pure_swa["swa_k_cache"],
+                indexed_cache=None,
+                swa_history_present=False,
+                kv_ready_before_pdl=True,
+            ),
+        )
+    caps_hybrid = replace(
+        caps_pure_swa, indexed_width=512, indexed_page_size=64, max_width=1024
+    )
+    with pytest.raises(ValueError, match="pure-SWA decode"):
+        mla.plan(
+            caps_hybrid,
+            invocation=invocation_from_descriptors(
+                q=inv_pure_swa["q"],
+                swa_cache=inv_pure_swa["swa_k_cache"],
+                indexed_cache=FrozenMapping(
+                    {
+                        "shape": (16, 64 * 288),
+                        "stride": (64 * 288, 1),
+                        "alignment": 16,
+                        "dtype": "uint8",
+                    }
+                ),
+                swa_history_present=True,
+                kv_ready_before_pdl=True,
+            ),
+        )
+    with pytest.raises(TypeError, match="kv_ready_before_pdl must be a boolean"):
+        TUNING.validate_query(replace(p_on.query, kv_ready_before_pdl=1), None)
+
+    # prepare_unified_decode_launch enables h24_kv_ready_before_pdl ONLY for pure-SWA H24 split-SWA.
+    from b12x.attention._shared.mla import h24_decode
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    monkeypatch.setattr(h24_decode, "is_h24_decode_eligible", lambda **_kw: True)
+
+    q_stub = torch.empty((8, 24, 512), dtype=torch.bfloat16)
+    swa_cache_stub = torch.empty((16, 64 * 528), dtype=torch.uint8)
+    swa_idx_stub = torch.empty((8, 512), dtype=torch.int32)
+    idx_cache_stub = torch.empty((16, 64 * 288), dtype=torch.uint8)
+    idx_idx_stub = torch.empty((8, 512), dtype=torch.int32)
+    ws_stub = SimpleNamespace(max_chunks_per_row=64)
+    traits_stub = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
+    )
+    launch_ok = prepare_unified_decode_launch(
+        q_all=q_stub,
+        swa_k_cache=swa_cache_stub,
+        swa_indices=swa_idx_stub,
+        workspace=ws_stub,
+        swa_page_size=64,
+        sm_count=188,
+        v41_compute_mode="bf16",
+        traits_override=traits_stub,
+        split_swa_present=True,
+        kv_ready_before_pdl=True,
+    )
+    assert launch_ok.h24_kv_ready_before_pdl is True
+    launch_extra = prepare_unified_decode_launch(
+        q_all=q_stub,
+        swa_k_cache=swa_cache_stub,
+        swa_indices=swa_idx_stub,
+        workspace=ws_stub,
+        swa_page_size=64,
+        sm_count=188,
+        indexed_k_cache=idx_cache_stub,
+        indexed_indices=idx_idx_stub,
+        indexed_page_size=64,
+        v41_compute_mode="bf16",
+        traits_override=traits_stub,
+        split_swa_present=True,
+        kv_ready_before_pdl=True,
+    )
+    assert launch_extra.h24_kv_ready_before_pdl is False
+    launch_no_split = prepare_unified_decode_launch(
+        q_all=q_stub,
+        swa_k_cache=swa_cache_stub,
+        swa_indices=swa_idx_stub,
+        workspace=ws_stub,
+        swa_page_size=64,
+        sm_count=188,
+        v41_compute_mode="bf16",
+        traits_override=traits_stub,
+        split_swa_present=False,
+        kv_ready_before_pdl=True,
+    )
+    assert launch_no_split.h24_kv_ready_before_pdl is False
+
+    # _lower_launch fails closed when h24_kv_ready_before_pdl is not selected.
+    lower_src = inspect.getsource(mla_prep._lower_launch)
+    assert (
+        "if query.kv_ready_before_pdl and not launch.h24_kv_ready_before_pdl:"
+        in lower_src
+    )
+
+    # _PreparedCompressedSparseMla.run() fails closed if caller omits kv_ready_before_pdl=True.
+    cfg = p_on.contract.configure(p_on.query, device=DEVICE).default
+    prepared = _PreparedCompressedSparseMla(
+        query=p_on.query,
+        config=cfg,
+        scratch_plan=None,
+        launch=SimpleNamespace(
+            h24_q_rope=True, h24_split_swa=True, h24_kv_ready_before_pdl=True
+        ),
+        mapper=None,
+    )
+    assert prepared.uses_kv_ready_before_pdl is True
+    stub_binding = SimpleNamespace(
+        q=torch.empty((8, 24, 512), dtype=torch.bfloat16),
+        q_angles=None,
+    )
+    with pytest.raises(ValueError, match="kv_ready_before_pdl=True at run time"):
+        prepared.run(
+            stub_binding,
+            swa_k_cache=object(),
+            indexed_k_cache=None,
+            q_angles=torch.empty((8, 64), dtype=torch.float32),
+            swa_history=object(),
+            swa_history_rows=object(),
+            kv_ready_before_pdl=False,
+        )
+
+    # Bidirectional fail-closed: plan prepared with kv_ready_before_pdl=False rejects True at run time.
+    prepared_off = _PreparedCompressedSparseMla(
+        query=p_default.query,
+        config=cfg,
+        scratch_plan=None,
+        launch=SimpleNamespace(
+            h24_q_rope=True, h24_split_swa=True, h24_kv_ready_before_pdl=False
+        ),
+        mapper=None,
+    )
+    assert prepared_off.uses_kv_ready_before_pdl is False
+    with pytest.raises(
+        ValueError, match="requires a plan declared with kv_ready_before_pdl=True"
+    ):
+        prepared_off.run(
+            stub_binding,
+            swa_k_cache=object(),
+            indexed_k_cache=None,
+            q_angles=torch.empty((8, 64), dtype=torch.float32),
+            swa_history=object(),
+            swa_history_rows=object(),
+            kv_ready_before_pdl=True,
+        )
+
+    # Symmetric fail-closed in kernel.run_unified_decode (both directions):
+    import b12x.attention._shared.mla.kernel as mla_kernel
+
+    q_run = torch.zeros((8, 24, 512), dtype=torch.bfloat16)
+    swa_k_run = torch.zeros((16, 64 * 528), dtype=torch.uint8)
+    swa_idx_run = torch.zeros((8, 512), dtype=torch.int32)
+    swa_len_run = torch.full((8,), 512, dtype=torch.int32)
+    hist_run = torch.zeros((4, 128 * 528), dtype=torch.uint8)
+    hist_rows_run = torch.arange(4, dtype=torch.int64)
+    ws_run = SimpleNamespace(
+        max_chunks_per_row=64,
+        num_chunks_value=64,
+        tmp_output=torch.zeros((8, 24, 64, 512), dtype=torch.bfloat16),
+        tmp_lse=torch.zeros((8, 24, 64), dtype=torch.float32),
+        output_buffer=torch.zeros((8, 24, 512), dtype=torch.bfloat16),
+        final_lse=torch.zeros((8, 24), dtype=torch.float32),
+        num_chunks_ptr=torch.full((1,), 64, dtype=torch.int32),
+    )
+    for prep_flag, call_flag in ((True, False), (False, True)):
+        prep_launch = replace(
+            launch_ok,
+            h24_q_rope=False,
+            h24_split_swa=True,
+            h24_kv_ready_before_pdl=prep_flag,
+        )
+        with pytest.raises(
+            ValueError,
+            match="runtime unified decode metadata differs from its prepared launch",
+        ):
+            mla_kernel.run_unified_decode(
+                q_all=q_run,
+                swa_k_cache=swa_k_run,
+                swa_indices=swa_idx_run,
+                swa_topk_lengths=swa_len_run,
+                workspace=ws_run,
+                sm_scale=512**-0.5,
+                swa_page_size=64,
+                swa_history=hist_run,
+                swa_history_rows=hist_rows_run,
+                kv_ready_before_pdl=call_flag,
+                prepared=prep_launch,
+            )
+
+    # Positive end-to-end forwarding on CPU:
+    # _PreparedCompressedSparseMla.run(..., kv_ready_before_pdl=True) ->
+    # compressed_sparse_mla_decode_forward -> run_unified_decode -> launch_h24_decode.
+    import b12x.attention._shared.mla.compressed_api as capi_mod
+    import b12x.attention._shared.mla.h24_decode as h24_mod
+
+    seen_h24_kwargs: list[dict[str, object]] = []
+
+    def fake_launch_h24_decode(*args, **kwargs):
+        seen_h24_kwargs.append(dict(kwargs))
+        return True
+
+    monkeypatch.setattr(h24_mod, "launch_h24_decode", fake_launch_h24_decode)
+    monkeypatch.setattr(capi_mod, "_use_sm120_sparse_mla", lambda **_kw: True)
+    prep_launch_pos = replace(
+        launch_ok,
+        h24_q_rope=False,
+        h24_split_swa=True,
+        h24_kv_ready_before_pdl=True,
+        h24_fused_merge=True,
+        grid_programs=(SimpleNamespace(split_angles=True),),
+    )
+    prepared_pos = _PreparedCompressedSparseMla(
+        query=replace(p_on.query, q_angles_present=False),
+        config=cfg,
+        scratch_plan=None,
+        launch=prep_launch_pos,
+        mapper=None,
+    )
+    pos_binding = SimpleNamespace(
+        scratch=SimpleNamespace(
+            mode="decode",
+            use_cuda_graph=False,
+            max_total_q=8,
+            max_batch=8,
+            max_q_rows=8,
+            num_q_heads=24,
+            head_dim=512,
+            v_head_dim=512,
+            topk=512,
+            max_width=512,
+            swa_width=512,
+            indexed_width=0,
+            swa_page_size=64,
+            indexed_page_size=0,
+            max_chunks_per_row=64,
+            num_chunks_value=64,
+            tmp_output=ws_run.tmp_output,
+            tmp_lse=ws_run.tmp_lse,
+            output_buffer=ws_run.output_buffer,
+            final_lse=ws_run.final_lse,
+            num_chunks_ptr=ws_run.num_chunks_ptr,
+            dtype=torch.bfloat16,
+            kv_dtype=torch.uint8,
+            cache_format="deepseek_v41",
+            compute_mode="bf16",
+            fused_mxfp8_wo=False,
+            output_mode="internal",
+            device=torch.device("cpu"),
+            execution_config=SimpleNamespace(
+                v41_compute_mode="bf16",
+                v41_heads_per_block=8,
+            ),
+        ),
+        q=q_run,
+        swa_indices=swa_idx_run,
+        swa_lengths=swa_len_run,
+        indexed_indices=None,
+        indexed_lengths=None,
+        indexed_page_table=None,
+        indexed_request_ids=None,
+        q_angles=None,
+    )
+    prepared_pos.run(
+        pos_binding,
+        swa_k_cache=swa_k_run,
+        indexed_k_cache=None,
+        sm_scale=512**-0.5,
+        swa_page_size=64,
+        swa_history=hist_run,
+        swa_history_rows=hist_rows_run,
+        kv_ready_before_pdl=True,
+    )
+    assert len(seen_h24_kwargs) == 1
+    assert seen_h24_kwargs[0]["kv_ready_before_pdl"] is True

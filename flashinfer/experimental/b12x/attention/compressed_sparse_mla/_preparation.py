@@ -71,6 +71,7 @@ def invocation_from_descriptors(
     cos_sin_stride: int | None = None,
     q_angles_present: bool = False,
     swa_history_present: bool = False,
+    kv_ready_before_pdl: bool = False,
     mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
@@ -153,6 +154,8 @@ def invocation_from_descriptors(
         payload["q_angles_present"] = True
     if swa_history_present:
         payload["swa_history_present"] = True
+    if kv_ready_before_pdl:
+        payload["kv_ready_before_pdl"] = True
     if mxfp8_inv_rope_heads_per_group:
         payload["mxfp8_inv_rope_heads_per_group"] = int(mxfp8_inv_rope_heads_per_group)
     return FrozenMapping(payload)
@@ -173,6 +176,7 @@ def invocation_from_tensors(
     mxfp8_heads_per_group: int | None = None,
     q_angles_present: bool = False,
     swa_history_present: bool = False,
+    kv_ready_before_pdl: bool = False,
     mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
@@ -245,6 +249,7 @@ def invocation_from_tensors(
         output_mode=output_mode,
         q_angles_present=bool(q_angles_present),
         swa_history_present=bool(swa_history_present),
+        kv_ready_before_pdl=bool(kv_ready_before_pdl),
         mxfp8_inv_rope_heads_per_group=int(mxfp8_inv_rope_heads_per_group),
         **mxfp8_kwargs,
     )
@@ -286,6 +291,7 @@ def _query(
     optional = {
         "q_angles_present",
         "swa_history_present",
+        "kv_ready_before_pdl",
         "mxfp8_inv_rope_heads_per_group",
     }
     keys = set(invocation)
@@ -377,6 +383,7 @@ def _query(
         ),
         q_angles_present=bool(invocation.get("q_angles_present", False)),
         swa_history_present=bool(invocation.get("swa_history_present", False)),
+        kv_ready_before_pdl=bool(invocation.get("kv_ready_before_pdl", False)),
         mxfp8_inv_rope_heads_per_group=int(
             invocation.get("mxfp8_inv_rope_heads_per_group", 0)
         ),
@@ -564,10 +571,15 @@ def _lower_launch(
             else None,
             q_angles_present=query.q_angles_present,
             split_swa_present=query.swa_history_present,
+            kv_ready_before_pdl=query.kv_ready_before_pdl,
         )
         if query.swa_history_present and not launch.h24_split_swa:
             raise ValueError(
                 "swa_history_present=True requires an H24 split-SWA eligible decode launch"
+            )
+        if query.kv_ready_before_pdl and not launch.h24_kv_ready_before_pdl:
+            raise ValueError(
+                "kv_ready_before_pdl=True requires a pure-SWA H24 split-SWA decode launch"
             )
         decode_q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
@@ -605,6 +617,7 @@ def _lower_launch(
             q_angles=decode_q_angles,
             swa_history=decode_swa_history,
             swa_history_rows=decode_swa_history_rows,
+            kv_ready_before_pdl=launch.h24_kv_ready_before_pdl,
             v41_compute_mode=config.v41_compute_mode,
             v41_heads_per_block=config.v41_heads_per_block
             if query.cache_format == "deepseek_v41"
@@ -962,6 +975,15 @@ class _PreparedCompressedSparseMla:
         )
 
     @property
+    def uses_kv_ready_before_pdl(self) -> bool:
+        return bool(
+            self.query.kv_ready_before_pdl
+            and self.uses_swa_history
+            and not self.query.indexed_cache_present
+            and bool(getattr(self.launch, "h24_kv_ready_before_pdl", False))
+        )
+
+    @property
     def uses_mxfp8_inv_rope_out(self) -> bool:
         return bool(
             self.query.mxfp8_inv_rope_heads_per_group > 0 and self.config.single_pass
@@ -1281,6 +1303,18 @@ class _PreparedCompressedSparseMla:
                 "swa_history and swa_history_rows require a plan declared with "
                 "swa_history_present=True"
             )
+        kv_ready_before_pdl = bool(kwargs.pop("kv_ready_before_pdl", False))
+        if self.uses_kv_ready_before_pdl:
+            if not kv_ready_before_pdl:
+                raise ValueError(
+                    "compressed MLA plan prepared with kv_ready_before_pdl=True requires "
+                    "kv_ready_before_pdl=True at run time"
+                )
+        elif kv_ready_before_pdl:
+            raise ValueError(
+                "kv_ready_before_pdl=True requires a plan declared with "
+                "kv_ready_before_pdl=True"
+            )
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)
@@ -1303,6 +1337,7 @@ class _PreparedCompressedSparseMla:
             q_angles=q_angles,
             swa_history=swa_history,
             swa_history_rows=swa_history_rows,
+            kv_ready_before_pdl=self.uses_kv_ready_before_pdl,
             out_mxfp8_values=out_mxfp8_values,
             out_mxfp8_scale_mma=out_mxfp8_scale_mma,
             inv_rope_angles=inv_rope_angles,

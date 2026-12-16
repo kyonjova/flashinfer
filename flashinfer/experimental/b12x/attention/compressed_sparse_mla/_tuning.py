@@ -69,6 +69,7 @@ class SparseMlaQuery:
     mxfp8_cos_sin_stride: int | None = None
     q_angles_present: bool = False
     swa_history_present: bool = False
+    kv_ready_before_pdl: bool = False
     mxfp8_inv_rope_heads_per_group: int = 0
     autotune_effort: AutotuneEffort = field(default_factory=capture_autotune_effort)
 
@@ -84,6 +85,8 @@ class SparseMlaQuery:
             del payload["q_angles_present"]
         if not self.swa_history_present:
             del payload["swa_history_present"]
+        if not self.kv_ready_before_pdl:
+            del payload["kv_ready_before_pdl"]
         if not self.mxfp8_inv_rope_heads_per_group:
             del payload["mxfp8_inv_rope_heads_per_group"]
         return payload
@@ -423,6 +426,17 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         if not query.q_stride or query.q_stride[-1] != 1:
             raise ValueError(
                 "swa_history_present requires contiguous Q head dim (q_stride[-1] == 1)"
+            )
+    if type(query.kv_ready_before_pdl) is not bool:
+        raise TypeError("kv_ready_before_pdl must be a boolean")
+    if query.kv_ready_before_pdl:
+        if not query.swa_history_present:
+            raise ValueError(
+                "kv_ready_before_pdl requires swa_history_present=True (split-SWA H24 decode)"
+            )
+        if query.indexed_cache_present:
+            raise ValueError(
+                "kv_ready_before_pdl requires pure-SWA decode (indexed_cache_present=False)"
             )
     if (
         type(query.mxfp8_inv_rope_heads_per_group) is not int

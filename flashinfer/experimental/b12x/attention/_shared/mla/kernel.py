@@ -3229,6 +3229,7 @@ class UnifiedDecodeLaunch:
     h24_cw32_splits: int = 0
     h24_q_rope: bool = False
     h24_split_swa: bool = False
+    h24_kv_ready_before_pdl: bool = False
 
 
 def prepare_unified_decode_launch(
@@ -3256,6 +3257,7 @@ def prepare_unified_decode_launch(
     controls=None,
     q_angles_present: bool = False,
     split_swa_present: bool = False,
+    kv_ready_before_pdl: bool = False,
     use_h24: bool | None = None,
     latent_scale: float = 1.0,
 ) -> UnifiedDecodeLaunch:
@@ -3467,6 +3469,12 @@ def prepare_unified_decode_launch(
         h24_cw32_splits=h24_cw32_splits,
         h24_q_rope=bool(native_dsv41_h24 and q_angles_present),
         h24_split_swa=bool(native_dsv41_h24 and split_swa_present),
+        h24_kv_ready_before_pdl=bool(
+            native_dsv41_h24
+            and split_swa_present
+            and not has_extra
+            and kv_ready_before_pdl
+        ),
     )
 
 
@@ -3546,6 +3554,7 @@ def run_unified_decode(
     swa_history: torch.Tensor | None = None,
     swa_history_rows: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
+    kv_ready_before_pdl: bool = False,
     use_h24: bool | None = None,
 ):
     """Active SM120 sparse-MLA decode: kernel (split-K partials) + merge.
@@ -3685,6 +3694,7 @@ def run_unified_decode(
             or bool(q_angles is not None) != prepared.h24_q_rope
             or bool(swa_history is not None or swa_history_rows is not None)
             != prepared.h24_split_swa
+            or bool(kv_ready_before_pdl) != prepared.h24_kv_ready_before_pdl
         ):
             raise ValueError(
                 "runtime unified decode metadata differs from its prepared launch"
@@ -4283,6 +4293,11 @@ def run_unified_decode(
             angles=q_angles,
             output=output if (direct_output or h24_fused_merge) else None,
             attn_sink=attn_sink if (direct_output or h24_fused_merge) else None,
+            kv_ready_before_pdl=bool(
+                prepared.h24_kv_ready_before_pdl
+                if prepared is not None
+                else (kv_ready_before_pdl and split_swa and not has_extra)
+            ),
             split_swa=split_swa,
             split_arrive=arrive_t,
             cand_window=cw_i,

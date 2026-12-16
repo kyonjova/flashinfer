@@ -237,6 +237,16 @@ def test_add3_opt_in_streaming_cs_and_grid_defaults(monkeypatch) -> None:
     assert sig.parameters["add3_load_cs"].default is False
     assert sig.parameters["add3_store_cs"].default is False
 
+    # Native st.global.cs.v4.f32 intrinsic lives in b12x._lib.intrinsics.memory and
+    # is wired into _Add3Launch fp32 store_cs path without f32_to_raw_bits bitcasts.
+    from b12x._lib.intrinsics import memory as intrinsics_memory
+
+    assert hasattr(intrinsics_memory, "st_global_cs_v4_f32")
+    assert dma_kernels._st_global_cs_v4_f32 is intrinsics_memory.st_global_cs_v4_f32
+    add3_src = inspect.getsource(dma_kernels._Add3Launch.kernel)
+    assert "_st_global_cs_v4_f32" in add3_src
+    assert "f32_to_raw_bits" not in add3_src
+
 
 def test_pcie_dma_direct_dst_targets_and_data_done_event_contract() -> None:
     """CPU-only verification of SUPPORTS_DIRECT_DST_TARGETS / SUPPORTS_DATA_DONE_EVENT and helpers."""

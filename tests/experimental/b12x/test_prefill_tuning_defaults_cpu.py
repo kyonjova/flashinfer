@@ -312,7 +312,7 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
     assert DENSE_TUNING.candidate_contract_version == 52
-    assert BS_TUNING.candidate_contract_version == 78
+    assert BS_TUNING.candidate_contract_version == 80
     dq = DenseGemmQuery(
         recipe="mxfp8",
         entry_point="gemm.mm",
@@ -715,3 +715,85 @@ def test_mhc_tuning_import_is_host_only_without_cutlass() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
+    """Verify SM120 short-K Q-RoPE guard (N >= 3072), huge-N retention, and SM121 invariance."""
+    from b12x.gemm.blockscaled._tuning import (
+        TUNING as BS_TUNING,
+        BlockscaledQuery,
+    )
+
+    # 1. Huge-N decode (M <= 8, K >= 2048, N >= 16384): both SM120 and SM121 keep tile_n=16
+    #    (measured -5.7%..-28.8% regression with tile_n=32 on SM120).
+    for m in (1, 4, 8):
+        q_huge = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            out_features=25600,
+            in_features=2048,
+            padded_in_features=2048,
+            activation_mode="auto",
+            expected_m=m,
+            workspace_form="provided",
+            autotune_effort="default",
+        )
+        for dev in (SM120, SM121):
+            cfg = BS_TUNING.default_config(q_huge, dev)
+            assert cfg.mode == "a16"
+            assert cfg.a16_backend == "tc_gemv"
+            assert cfg.tile_n == 16
+            choices = {c for _, c in BS_TUNING.choices(q_huge, dev)}
+            assert cfg in choices
+            assert all(
+                not (c.mode == "a16" and c.a16_backend == "tc_gemv" and c.tile_n == 32)
+                for c in choices
+            )
+
+    # 2. Short-K wide SM120 decode (M <= 16, K <= 1536, N >= 3072): exclude TMA A16 so
+    #    tc_gemv wins autotune and fuses Q-RoPE; narrow N < 3072 retains TMA A16.
+    for m, k, n in (
+        (1, 1536, 3072),
+        (1, 1536, 4096),
+        (8, 1280, 12288),
+        (16, 1536, 24576),
+    ):
+        q_short = BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            out_features=n,
+            in_features=k,
+            padded_in_features=k,
+            activation_mode="auto",
+            expected_m=m,
+            workspace_form="provided",
+            autotune_effort="default",
+        )
+        choices_sm120 = {c for _, c in BS_TUNING.choices(q_short, SM120)}
+        assert BS_TUNING.default_config(q_short, SM120) in choices_sm120
+        assert all(
+            not (c.mode == "a16" and c.a16_backend == "auto") for c in choices_sm120
+        )
+        assert any(
+            c.mode == "a16" and c.a16_backend == "tc_gemv" for c in choices_sm120
+        )
+
+        # SM121 stays strictly invariant (still admits TMA A16 K256 candidates).
+        choices_sm121 = {c for _, c in BS_TUNING.choices(q_short, SM121)}
+        assert BS_TUNING.default_config(q_short, SM121) in choices_sm121
+        assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_sm121)
+
+    # Narrow non-Q-RoPE short-K shape (N=2048 < 3072) retains TMA A16 on SM120 as well.
+    q_narrow = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=4,
+        out_features=2048,
+        in_features=1536,
+        padded_in_features=1536,
+        activation_mode="auto",
+        expected_m=4,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    choices_narrow = {c for _, c in BS_TUNING.choices(q_narrow, SM120)}
+    assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_narrow)

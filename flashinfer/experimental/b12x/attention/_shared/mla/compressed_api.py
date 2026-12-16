@@ -172,6 +172,7 @@ def compressed_sparse_mla_decode_forward(
     swa_history: torch.Tensor | None = None,
     swa_history_rows: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
+    kv_ready_before_pdl: bool = False,
     h24_mid_out: torch.Tensor | None = None,
     h24_mid_lse: torch.Tensor | None = None,
     sm_count: int | None = None,
@@ -518,6 +519,7 @@ def compressed_sparse_mla_decode_forward(
         swa_history=swa_history,
         swa_history_rows=swa_history_rows,
         split_arrive=split_arrive,
+        kv_ready_before_pdl=bool(kv_ready_before_pdl),
         **(
             {
                 "v41_compute_mode": scratch.execution_config.v41_compute_mode,

@@ -1591,3 +1591,122 @@ def test_h24_decode_kv_ready_before_pdl_split_swa_gpu_parity(num_splits: int) ->
     out_deferred = run_h24_decode(**common, kv_ready_before_pdl=True)
     torch.cuda.synchronize(device)
     assert torch.equal(out_deferred, out_default)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_compressed_sparse_mla_decode_forward_kv_ready_before_pdl_gpu_parity() -> None:
+    """GPU parity for public prepared compressed_sparse_mla kv_ready_before_pdl plumbing."""
+    from b12x.attention import compressed_sparse_mla as mla
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("H24 split-SWA native decode requires SM120")
+
+    page_size = 64
+    hist_tokens = 128
+    swa_w = 512
+    rows = 8
+    gen = torch.Generator(device=device).manual_seed(5610)
+    num_blocks = 4
+    swa_cache, _ = _make_dsv41_caches(
+        device,
+        gen,
+        swa_len=num_blocks * (hist_tokens + page_size),
+        idx_len=64,
+        page_size=page_size,
+    )
+    swa_u8_blocks = swa_cache[: num_blocks * 3].view(num_blocks, 3, page_size, 528)
+    hist_cache = swa_u8_blocks[:, :2].contiguous().view(num_blocks, hist_tokens * 528)
+    tail_cache = swa_u8_blocks[:, 2].contiguous().view(num_blocks, page_size * 528)
+    hist_rows = torch.arange(num_blocks, device=device, dtype=torch.int64)
+
+    q = (torch.randn((rows, 24, 512), device=device, generator=gen) * 0.25).bfloat16()
+    sink = torch.randn((24,), device=device, dtype=torch.float32, generator=gen) * 0.1
+    swa_indices = (
+        torch.arange(swa_w, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    swa_lengths = torch.full((rows,), swa_w, device=device, dtype=torch.int32)
+    swa_lengths[0] = 0
+    swa_lengths[1] = 128
+
+    caps = mla.Caps(
+        device=device,
+        num_q_heads=24,
+        max_q_rows=rows,
+        max_width=swa_w,
+        swa_width=swa_w,
+        indexed_width=0,
+        swa_page_size=page_size,
+        indexed_page_size=0,
+        cache_format="deepseek_v41",
+        mode="decode",
+        compute_mode="bf16",
+    )
+
+    outs: dict[bool, torch.Tensor] = {}
+    for kv_ready in (False, True):
+        inv = mla.invocation_from_tensors(
+            q=q,
+            swa_k_cache=tail_cache,
+            indexed_k_cache=None,
+            attn_sink=sink,
+            swa_history_present=True,
+            kv_ready_before_pdl=kv_ready,
+        )
+        plan = mla.plan(caps, invocation=inv)
+        with PreparationSession(device=device, autotune=False) as session:
+            result = session.prepare(
+                (
+                    plan.request(
+                        name=f"h24-kv-ready-{int(kv_ready)}",
+                        prepare_call=lambda state, flag=kv_ready: PreparedCall(
+                            run=lambda: None,
+                        ),
+                    ),
+                )
+            )
+            try:
+                (spec,) = plan.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                binding = mla.bind(
+                    plan,
+                    scratch=scratch,
+                    q=q,
+                    swa_indices=swa_indices,
+                    swa_lengths=swa_lengths,
+                )
+                assert plan.prepared.state.uses_kv_ready_before_pdl is kv_ready
+                with pytest.raises(ValueError, match="kv_ready_before_pdl"):
+                    mla.run(
+                        plan=plan,
+                        binding=binding,
+                        swa_k_cache=tail_cache,
+                        sm_scale=_SM_SCALE,
+                        swa_page_size=page_size,
+                        attn_sink=sink,
+                        swa_history=hist_cache,
+                        swa_history_rows=hist_rows,
+                        kv_ready_before_pdl=not kv_ready,
+                    )
+                out = mla.run(
+                    plan=plan,
+                    binding=binding,
+                    swa_k_cache=tail_cache,
+                    sm_scale=_SM_SCALE,
+                    swa_page_size=page_size,
+                    attn_sink=sink,
+                    swa_history=hist_cache,
+                    swa_history_rows=hist_rows,
+                    kv_ready_before_pdl=kv_ready,
+                ).clone()
+                torch.cuda.synchronize(device)
+                outs[kv_ready] = out
+            finally:
+                result.close()
+
+    assert outs[False].ne(0).any()
+    assert torch.equal(outs[True], outs[False])
