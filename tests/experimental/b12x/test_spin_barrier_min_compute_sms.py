@@ -835,6 +835,11 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
     monkeypatch.setattr(dense_compile, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
     monkeypatch.setattr(
         dense_compile,
+        "prefill_128x256_pdl_enabled",
+        lambda _dev=None: False,
+    )
+    monkeypatch.setattr(
+        dense_compile,
         "_cached_alpha_one",
         lambda _dev: torch.ones((1,), dtype=torch.float32),
     )
