@@ -721,6 +721,90 @@ def test_nvfp4_tc_gemv_dsmem_occupancy_fallback_and_provided_fail_closed(monkeyp
         assert state.required_workspace == needed_ws
 
 
+def test_nvfp4_tc_gemv_n128_upgrade_threshold_by_sm_count(monkeypatch):
+    from b12x._lib.utils import dsmem
+    from b12x.gemm.blockscaled import _nvfp4_tc_gemv as nv_mod
+
+    seen_n_per_cta: list[int] = []
+
+    def _fake_cached(
+        ordinal,
+        n,
+        in_features,
+        padded_k,
+        max_rows,
+        split_k,
+        warps,
+        n_per_cta,
+        alpha_reciprocal,
+        use_pdl,
+        evict_ck128=False,
+        pipeline_x=False,
+        use_dsmem=False,
+        recipe="nvfp4",
+    ):
+        seen_n_per_cta.append(int(n_per_cta))
+        fn = lambda *_a, **_kw: None
+        fn.n_per_cta = int(n_per_cta)
+        return fn
+
+    monkeypatch.setattr(nv_mod, "_compile_nvfp4_tc_gemv_cached", _fake_cached)
+
+    # <= 64 SMs (e.g. SM121 GB10, 48 SMs): upgrades at >= 72 CTAs, stays 64 below 72.
+    with monkeypatch.context() as mp:
+        mp.setattr(dsmem, "get_active_sm_count", lambda _d=None, stream=None: 48)
+        assert (
+            nv_mod.compile_nvfp4_tc_gemv(
+                0, 9216, 2048, 2048, 32, 1, 4, 64, use_pdl=False, use_dsmem=False
+            ).n_per_cta
+            == 128
+        )
+        assert (
+            nv_mod.compile_nvfp4_tc_gemv(
+                0, 8192, 2048, 2048, 32, 1, 4, 64, use_pdl=False, use_dsmem=False
+            ).n_per_cta
+            == 64
+        )
+
+    # > 64 SMs (e.g. SM120, 188 SMs): requires >= 128 CTAs.
+    with monkeypatch.context() as mp:
+        mp.setattr(dsmem, "get_active_sm_count", lambda _d=None, stream=None: 188)
+        assert (
+            nv_mod.compile_nvfp4_tc_gemv(
+                0, 9216, 2048, 2048, 32, 1, 4, 64, use_pdl=False, use_dsmem=False
+            ).n_per_cta
+            == 64
+        )
+        assert (
+            nv_mod.compile_nvfp4_tc_gemv(
+                0, 16384, 2048, 2048, 32, 1, 4, 64, use_pdl=False, use_dsmem=False
+            ).n_per_cta
+            == 128
+        )
+
+    # Unavailable CUDA (CPU-only torch raising AssertionError) does not raise
+    # and keeps the conservative 128-CTA floor.
+    def _raise_no_cuda(_d=None):
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dsmem, "_stream_green_ctx_sm_count", lambda *_a, **_kw: None)
+        mp.setattr(dsmem.torch.cuda, "get_device_properties", _raise_no_cuda)
+        assert (
+            nv_mod.compile_nvfp4_tc_gemv(
+                0, 9216, 2048, 2048, 32, 1, 4, 64, use_pdl=False, use_dsmem=False
+            ).n_per_cta
+            == 64
+        )
+        assert (
+            nv_mod.compile_nvfp4_tc_gemv(
+                0, 16384, 2048, 2048, 32, 1, 4, 64, use_pdl=False, use_dsmem=False
+            ).n_per_cta
+            == 128
+        )
+    assert seen_n_per_cta == [128, 64, 64, 128, 64, 128]
+
+
 @pytest.mark.parametrize("identity", [IDENTITY_SM120, IDENTITY_SM121])
 def test_mxfp4_tc_gemv_tuning_contracts_and_defaults(identity):
     # Explicit activation_mode="a16" is eligible and defaults to tc_gemv for M <= 80.

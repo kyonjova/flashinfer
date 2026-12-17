@@ -2339,6 +2339,7 @@ def test_csf_inline_phase2_compile_jobs_narrows_to_prepared_expansion_and_defers
         io_dtype=torch.bfloat16,
         activation="silu",
         quant_mode="w4a8_mx",
+        quant_modes=("w4a8_mx",),
         source_format="fp4_e8m0_k32",
         w13_layout="w13",
         w4a16_weight_layout=None,
