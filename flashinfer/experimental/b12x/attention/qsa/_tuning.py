@@ -152,7 +152,22 @@ class QsaConfig:
 _VALID_SPLIT_CTA_CAPS = (0, 96, 256)
 
 
-_SM121_DIRECT_4WARP_KV_DTYPES = frozenset({"bfloat16", "float8_e4m3fn"})
+_DIRECT_4WARP_CAPABILITIES = frozenset({(12, 0), (12, 1)})
+_DIRECT_4WARP_KV_DTYPES = frozenset({"bfloat16", "float8_e4m3fn"})
+
+
+def _force_direct_4warps(
+    query: QsaQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    return (
+        getattr(device, "compute_capability", None) in _DIRECT_4WARP_CAPABILITIES
+        and not query.selected_forward_fp8
+        and query.attention_splits == 0
+        and query.kv_dtype in _DIRECT_4WARP_KV_DTYPES
+        and query.q_heads // query.kv_heads <= 16
+        and query.max_q_rows > split_row_limit(query.kv_heads)
+    )
 
 
 def _default_config(
@@ -165,30 +180,21 @@ def _default_config(
     # without underfilling odd 3-row batches, while max_q_rows > 4 retains the
     # 256-CTA cap.
     #
-    # On the direct sparse-GQA prefill path (attention_splits == 0 and
+    # On SM120/SM121 BF16/FP8 direct sparse-GQA prefill (attention_splits == 0 and
     # max_q_rows > split_row_limit(kv_heads)) with qk_warps == 1 (q_heads //
-    # kv_heads <= 16) and BF16/FP8 KV storage, 4 KV warps widen tile_n from 32
-    # to 64 while aliasing K/V shared memory below 48 KiB (preserving 2 CTAs/SM
-    # residency) and parallelizing QK^T across all 4 N-warps. Wider GQA ratios
-    # (q_heads // kv_heads > 16, qk_warps == 2) exceed 48 KiB SMEM at 4 warps,
-    # and NVFP4 KV already reaches 2 CTAs/SM with unaliased K/V shared memory
-    # at 2 warps, so both remain at 2 warps.
+    # kv_heads <= 16), 4 KV warps widen tile_n from 32 to 64 while aliasing K/V
+    # shared memory below 48 KiB (preserving 2 CTAs/SM residency), parallelizing
+    # QK^T across all 4 N-warps, and avoiding the 2-warp direct-prefill quality
+    # regression observed in full serving. Wider GQA ratios (q_heads // kv_heads
+    # > 16, qk_warps == 2) exceed 48 KiB SMEM at 4 warps, and NVFP4 KV already
+    # reaches 2 CTAs/SM with unaliased K/V shared memory at 2 warps, so both
+    # remain at 2 warps.
     is_sm121 = getattr(device, "compute_capability", None) == (12, 1)
     if is_sm121:
         split_cta_cap = 96 if query.max_q_rows <= 4 else 256
     else:
         split_cta_cap = 0
-    direct_kv_warps = (
-        4
-        if (
-            is_sm121
-            and query.attention_splits == 0
-            and query.kv_dtype in _SM121_DIRECT_4WARP_KV_DTYPES
-            and query.q_heads // query.kv_heads <= 16
-            and query.max_q_rows > split_row_limit(query.kv_heads)
-        )
-        else 2
-    )
+    direct_kv_warps = 4 if _force_direct_4warps(query, device) else 2
     if query.selected_forward_fp8:
         direct_kv_warps = FP8_DIRECT_KV_WARPS
     return QsaConfig(
@@ -439,10 +445,16 @@ def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpac
     values = {"sparse_gqa_split_cta_cap": cap_values}
     if query.selected_forward_fp8:
         values["sparse_gqa_direct_kv_warps"] = (FP8_DIRECT_KV_WARPS,)
+    predicates = (
+        (lambda choice: choice["sparse_gqa_direct_kv_warps"] == 4,)
+        if _force_direct_4warps(query, device)
+        else ()
+    )
     return ParameterSpace.create(
         TUNING.knobs,
         values=values,
         autotune_effort=query.autotune_effort,
+        predicates=predicates,
     )
 
 
@@ -472,7 +484,7 @@ TUNING = TuningContract(
         ),
     ),
     parameters=_parameters,
-    candidate_contract_version=8,
+    candidate_contract_version=9,
 )
 
 
