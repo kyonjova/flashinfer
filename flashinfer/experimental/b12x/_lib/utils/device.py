@@ -132,6 +132,8 @@ def require_min_compute_sms(
     per_channel = int(required_sms)
     if per_channel <= 0:
         raise ValueError(f"{owner} requires a positive CTA count, got {per_channel}")
+    if _compile_only_launches_active():
+        return
     scale = int(getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "min_compute_sms_scale", 1))
     required = per_channel * scale if scale > 1 else per_channel
     if available_sms is not None:
@@ -169,6 +171,16 @@ def _offline_compile_active() -> bool:
         compiler is not None
         and getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None) is not None
     )
+
+
+def _compile_only_launches_active() -> bool:
+    compile_plan = sys.modules.get("b12x._lib.compile_plan") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compile_plan"
+    )
+    if compile_plan is None:
+        return False
+    checker = getattr(compile_plan, "compile_only_launches_enabled", None)
+    return bool(checker is not None and checker())
 
 
 def _normalize_cuda_device(

@@ -1,0 +1,1051 @@
+"""CPU and SM120 GPU verification for spin-barrier require_min_compute_sms() guards.
+
+Covers cooperative and non-cooperative spin-barrier launchers across b12x:
+  - dsa_indexer FP8 & MXFP4 fused_indexer (eager, prepared replay, and MXFP4 states)
+  - fused_moe micro kernels (MoEMicroKernelBackend & MoEMicroKernelW4A16SmallMDirect)
+  - fused_moe dynamic kernels (MoEDynamicKernelBackend & P8DynamicKernelBackend)
+  - Prefill128x256 Stream-K dense GEMM and SwiGLU-quant kernels
+"""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x._lib.compile_plan import compile_only_launches
+from b12x._lib.utils import device as device_utils
+from b12x._lib.utils.device import (
+    get_num_sm,
+    require_min_compute_sms,
+    track_capture_min_compute_sms,
+)
+
+
+def _mock_active_sms(
+    monkeypatch: pytest.MonkeyPatch, initial: int = 188
+) -> dict[str, int]:
+    """Patch device_utils so require_min_compute_sms sees a deterministic live SM partition."""
+    state = {"sms": initial}
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        device_utils,
+        "_normalize_cuda_device",
+        lambda _dev=None: (torch.device("cuda", 0), 0),
+    )
+    monkeypatch.setattr(
+        device_utils,
+        "get_active_sm_count",
+        lambda _dev=None, stream=None, available_sms=None: (
+            int(available_sms) if available_sms is not None else state["sms"]
+        ),
+    )
+    return state
+
+
+def test_require_min_compute_sms_skips_during_compile_only_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_active_sms(monkeypatch, initial=110)
+
+    with compile_only_launches():
+        with track_capture_min_compute_sms() as tracker:
+            # Must neither fail against 110-SM host nor pollute capture tracker.
+            require_min_compute_sms(
+                188, device=torch.device("cuda", 0), owner="compile-only"
+            )
+        assert tracker["min_compute_sms"] == 0
+
+        # Invalid non-positive CTA counts are still rejected during compile-only discovery.
+        with pytest.raises(ValueError, match="positive CTA count"):
+            require_min_compute_sms(
+                0, device=torch.device("cuda", 0), owner="compile-only"
+            )
+
+
+def test_fused_indexer_fp8_and_mxfp4_enforce_and_record_min_compute_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.attention.dsa_indexer import (
+        _mxfp4_preparation as mxfp4_prep,
+        fused_indexer,
+        mxfp4,
+    )
+
+    state = _mock_active_sms(monkeypatch, initial=188)
+    launched: list[object] = []
+
+    monkeypatch.setattr(fused_indexer, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(fused_indexer, "_to_kernel_tensor", lambda t, *_a, **_kw: t)
+    monkeypatch.setattr(
+        fused_indexer,
+        "_launch_fused",
+        lambda kernel, _args, _kt, _pol, *, launcher=None: launched.append(
+            launcher if launcher is not None else kernel
+        ),
+    )
+
+    rows, heads, topk, pages = 1, 32, 512, 256
+    q = torch.empty((rows, heads, 128), dtype=torch.uint8)
+    w = torch.empty((rows, heads), dtype=torch.float32)
+    kq = torch.empty((pages, 64, 128), dtype=torch.uint8)
+    ks = torch.empty((pages, 64), dtype=torch.float32)
+    pt = torch.zeros((rows, pages), dtype=torch.int32)
+    sl = torch.full((rows,), pages * 64, dtype=torch.int32)
+    fake_launcher = object()
+
+    # 1. Prepared cooperative FP8 replay: 188-SM succeeds & records 188; 110-SM fails closed.
+    state["sms"] = 188
+    launched.clear()
+    with track_capture_min_compute_sms() as tracker:
+        fused_indexer.run_fused_paged_indexer(
+            q_bytes=q,
+            weights=w,
+            k_quant_bytes=kq,
+            k_scales=ks,
+            real_page_table=pt,
+            seqlens=sl,
+            num_heads=heads,
+            topk=topk,
+            ctas_per_group=188,
+            merge_threshold=0,
+            launcher=fake_launcher,
+        )
+    assert tracker["min_compute_sms"] == 188
+    assert launched == [fake_launcher]
+
+    state["sms"] = 110
+    launched.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"DSAFusedIndexerKernel requires 188 co-resident SMs.*exposes 110",
+        ):
+            fused_indexer.run_fused_paged_indexer(
+                q_bytes=q,
+                weights=w,
+                k_quant_bytes=kq,
+                k_scales=ks,
+                real_page_table=pt,
+                seqlens=sl,
+                num_heads=heads,
+                topk=topk,
+                ctas_per_group=188,
+                merge_threshold=0,
+                launcher=fake_launcher,
+            )
+    assert tracker["min_compute_sms"] == 0
+    assert launched == []
+
+    # 2. Prepared serial (merge_threshold=_FORCE_LAST_CTA) and single-CTA skip the SM floor.
+    for ctas, thresh in ((188, fused_indexer._FORCE_LAST_CTA), (1, 0)):
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            fused_indexer.run_fused_paged_indexer(
+                q_bytes=q,
+                weights=w,
+                k_quant_bytes=kq,
+                k_scales=ks,
+                real_page_table=pt,
+                seqlens=sl,
+                num_heads=heads,
+                topk=topk,
+                ctas_per_group=ctas,
+                merge_threshold=thresh,
+                launcher=fake_launcher,
+            )
+        assert tracker["min_compute_sms"] == 0
+        assert launched == [fake_launcher]
+
+    # 3. Eager cooperative FP8 path records rows * ctas_per_group and rejects oversized live launches.
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        cuda_dev = torch.device("cuda", 0)
+        q_c = torch.empty((rows, heads, 128), dtype=torch.uint8, device=cuda_dev)
+        w_c = torch.empty((rows, heads), dtype=torch.float32, device=cuda_dev)
+        kq_c = torch.empty((pages, 64, 128), dtype=torch.uint8, device=cuda_dev)
+        ks_c = torch.empty((pages, 64), dtype=torch.float32, device=cuda_dev)
+        pt_c = torch.zeros((rows, pages), dtype=torch.int32, device=cuda_dev)
+        sl_c = torch.full((rows,), pages * 64, dtype=torch.int32, device=cuda_dev)
+
+        state["sms"] = 188
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            fused_indexer.run_fused_paged_indexer(
+                q_bytes=q_c,
+                weights=w_c,
+                k_quant_bytes=kq_c,
+                k_scales=ks_c,
+                real_page_table=pt_c,
+                seqlens=sl_c,
+                num_heads=heads,
+                topk=topk,
+                ctas_per_group=128,
+                merge_threshold=0,
+            )
+        assert tracker["min_compute_sms"] == 128
+        assert len(launched) == 1
+
+        # Eager path with stale available_sms=188 on a 110-SM live host must still fail closed.
+        state["sms"] = 110
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            with pytest.raises(
+                ValueError,
+                match=r"DSAFusedIndexerKernel requires 188 co-resident SMs.*exposes 110",
+            ):
+                fused_indexer.run_fused_paged_indexer(
+                    q_bytes=q_c,
+                    weights=w_c,
+                    k_quant_bytes=kq_c,
+                    k_scales=ks_c,
+                    real_page_table=pt_c,
+                    seqlens=sl_c,
+                    num_heads=heads,
+                    topk=topk,
+                    ctas_per_group=188,
+                    merge_threshold=0,
+                    available_sms=188,
+                )
+        assert tracker["min_compute_sms"] == 0
+        assert launched == []
+
+    # 4. MXFP4 _PreparedFusedMXFP4.__call__ enforces and records coop_required_sms before reset/launch.
+    mxfp4_runs: list[object] = []
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(mxfp4, "current_cuda_stream", lambda: 0)
+    import b12x._lib.compiler as b12x_compiler
+
+    monkeypatch.setattr(
+        b12x_compiler,
+        "run_compiled",
+        lambda fn, _args: mxfp4_runs.append(fn),
+    )
+    dummy_state = torch.zeros((4,), dtype=torch.int32)
+    dummy_args = tuple([None] * 15)
+    prep_coop = mxfp4._PreparedFusedMXFP4(
+        launcher="fused_mxfp4",
+        args=dummy_args,
+        scratch=(dummy_state,),
+        owners=(),
+        rows=2,
+        reset_launcher="reset_mxfp4",
+        reset_args=(dummy_state, 2, 2),
+        coop_required_sms=188,
+    )
+    state["sms"] = 188
+    mxfp4_runs.clear()
+    with track_capture_min_compute_sms() as tracker:
+        prep_coop()
+    assert tracker["min_compute_sms"] == 188
+    assert mxfp4_runs == ["reset_mxfp4", "fused_mxfp4"]
+
+    state["sms"] = 110
+    mxfp4_runs.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"DSAFusedIndexerKernel \(MXFP4\) requires 188 co-resident SMs.*exposes 110",
+        ):
+            prep_coop()
+    assert tracker["min_compute_sms"] == 0
+    assert mxfp4_runs == []
+
+    # Serial MXFP4 (coop_required_sms=0) runs on 110-SM with min_compute_sms=0.
+    prep_serial = mxfp4._PreparedFusedMXFP4(
+        launcher="fused_mxfp4_serial",
+        args=dummy_args,
+        scratch=(dummy_state,),
+        owners=(),
+        rows=2,
+        reset_launcher=None,
+        reset_args=(),
+        coop_required_sms=0,
+    )
+    mxfp4_runs.clear()
+    with track_capture_min_compute_sms() as tracker:
+        prep_serial()
+    assert tracker["min_compute_sms"] == 0
+    assert mxfp4_runs == ["fused_mxfp4_serial"]
+
+    # 5. MXFP4PreparedState.run enforces ceil(rows * ctas / resident_blocks).
+    monkeypatch.setattr(mxfp4_prep, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        mxfp4_prep,
+        "run_compiled",
+        lambda fn, _args: mxfp4_runs.append(fn),
+    )
+    fake_state = object.__new__(mxfp4_prep.MXFP4PreparedState)
+    fake_state.caps = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        candidate_topk_blocks=0,
+        max_q_rows=2,
+    )
+    fake_state.multiquery_dense = None
+    fake_state.programs = SimpleNamespace(
+        reset="prep_reset", fused="prep_fused", sort=None
+    )
+    fake_state._fused_coop_ctas_per_group = 188
+    fake_state._fused_coop_resident_blocks = (
+        2  # 2 rows * 188 CTAs / 2 CTAs/SM = 188 SMs.
+    )
+    fake_binding = SimpleNamespace(
+        state=fake_state,
+        rows=2,
+        args=dummy_args,
+        output_indices=dummy_state,
+    )
+
+    state["sms"] = 188
+    mxfp4_runs.clear()
+    with track_capture_min_compute_sms() as tracker:
+        fake_state.run(fake_binding)
+    assert tracker["min_compute_sms"] == 188
+    assert mxfp4_runs == ["prep_reset", "prep_fused"]
+
+    state["sms"] = 110
+    mxfp4_runs.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"DSAFusedIndexerKernel \(MXFP4\) requires 188 co-resident SMs.*exposes 110",
+        ):
+            fake_state.run(fake_binding)
+    assert tracker["min_compute_sms"] == 0
+    assert mxfp4_runs == []
+
+
+def test_micro_moe_and_w4a16_small_m_direct_enforce_and_record_min_compute_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe._shared.kernels.micro import kernel as micro_mod
+    from b12x.moe._shared.kernels.w4a16.kernel import (
+        direct_launch as w4a16_direct,
+        types as w4a16_types,
+    )
+
+    state = _mock_active_sms(monkeypatch, initial=188)
+    monkeypatch.setattr(micro_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(micro_mod, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+    monkeypatch.setattr(w4a16_direct, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+    monkeypatch.setattr(w4a16_direct.cuda, "CUstream", lambda s: s)
+
+    invocations: list[int] = []
+
+    class _FakeCompiled:
+        def __call__(self, *args):
+            invocations.append(len(args))
+
+    t_bf16 = torch.empty((1, 16), dtype=torch.bfloat16)
+    t_u8 = torch.empty((16,), dtype=torch.uint8)
+    t_f32 = torch.empty((16,), dtype=torch.float32)
+    t_u32 = torch.empty((16,), dtype=torch.uint32)
+    t_i32 = torch.empty((1, 2), dtype=torch.int32)
+    t_bar = torch.zeros((1,), dtype=torch.int32)
+
+    def _launch_micro(compiled_fn, grid_x: int, *, cooperative=None):
+        micro_mod.MoEMicroKernelBackend.launch(
+            compiled_fn,
+            x=t_bf16,
+            w1_fp4=t_u8,
+            w1_blockscale=t_u8,
+            w1_alphas=t_f32,
+            a1_gscale=t_f32,
+            a2_gscale=t_f32,
+            inter_fp32=t_u32,
+            w2_fp4=t_u8,
+            w2_blockscale=t_u8,
+            w2_alphas=t_f32,
+            topk_ids=t_i32,
+            topk_weights=t_f32[:2].view(1, 2),
+            out=t_bf16,
+            barrier_count=t_bar,
+            barrier_epoch=t_bar,
+            m=1,
+            grid_x=grid_x,
+            cooperative=cooperative,
+        )
+
+    fused_handle = micro_mod.attach_micro_cooperative_meta(
+        _FakeCompiled(), SimpleNamespace(compile_time_phase=0)
+    )
+    split_handle = micro_mod.attach_micro_cooperative_meta(
+        _FakeCompiled(), SimpleNamespace(compile_time_phase=1)
+    )
+
+    # 1. Fused micro (phase=0) records 188 on 188-SM and rejects 110-SM before launch.
+    state["sms"] = 188
+    invocations.clear()
+    with track_capture_min_compute_sms() as tracker:
+        _launch_micro(fused_handle, 188)
+    assert tracker["min_compute_sms"] == 188
+    assert len(invocations) == 1
+
+    state["sms"] = 110
+    invocations.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEMicroKernelBackend requires 188 co-resident SMs.*exposes 110",
+        ):
+            _launch_micro(fused_handle, 188)
+    assert tracker["min_compute_sms"] == 0
+    assert invocations == []
+
+    # 2. Split micro (phase=1 metadata or explicit cooperative=False) bypasses the SM floor.
+    for handle, coop_kw in ((split_handle, None), (fused_handle, False)):
+        invocations.clear()
+        with track_capture_min_compute_sms() as tracker:
+            _launch_micro(handle, 256, cooperative=coop_kw)
+        assert tracker["min_compute_sms"] == 0
+        assert len(invocations) == 1
+
+    # 3. W4A16 small-M direct launch enforces phase=0 and skips non-cooperative phase=1/3.
+    direct_fused = w4a16_types._W4A16SmallMDirectLaunch(
+        compiled=_FakeCompiled(),
+        grid_x=188,
+        m=1,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=4,
+        topk=2,
+        activation="silu",
+        fast_math=False,
+        topk_ids_dtype=torch.int32,
+        compile_time_phase=0,
+    )
+    direct_split = direct_fused._replace(grid_x=256, compile_time_phase=3)
+
+    def _call_direct(launcher):
+        w4a16_direct._w4a16_small_m_direct_launch_flat(
+            a_input=t_bf16,
+            w13_u8=t_u8,
+            w13_scale_u8=t_u8,
+            w13_global_scale=t_f32,
+            w2_global_scale=t_f32,
+            inter_u32=t_u32,
+            w2_u8=t_u8,
+            w2_scale_u8=t_u8,
+            topk_ids=t_i32,
+            topk_weights=t_f32,
+            output=t_bf16,
+            barrier_count=t_bar,
+            barrier_epoch=t_bar,
+            m=1,
+            hidden_size=128,
+            intermediate_size=128,
+            num_experts=4,
+            topk=2,
+            activation="silu",
+            fast_math=False,
+            scale_format="e4m3_k16",
+            has_swiglu_limit=False,
+            swiglu_limit_value=0.0,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            w13_layout="w13",
+            stream_int=0,
+            launcher=launcher,
+        )
+
+    state["sms"] = 188
+    invocations.clear()
+    with track_capture_min_compute_sms() as tracker:
+        _call_direct(direct_fused)
+    assert tracker["min_compute_sms"] == 188
+    assert len(invocations) == 1
+
+    state["sms"] = 110
+    invocations.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEMicroKernelW4A16SmallMDirect requires 188 co-resident SMs.*exposes 110",
+        ):
+            _call_direct(direct_fused)
+    assert tracker["min_compute_sms"] == 0
+    assert invocations == []
+
+    invocations.clear()
+    with track_capture_min_compute_sms() as tracker:
+        _call_direct(direct_split)
+    assert tracker["min_compute_sms"] == 0
+    assert len(invocations) == 1
+
+
+def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe._shared.kernels.dynamic import kernel as dyn_mod
+    from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+
+    state = _mock_active_sms(monkeypatch, initial=188)
+
+    class _Handle:
+        pass
+
+    def _make_kernel(
+        *,
+        w4a8_repacked: bool = False,
+        w4a8_n64_repacked: bool = False,
+        tile_m: int = 128,
+        trellis_codebook: str = LUT_E4M3,
+        w4a8_m32_materialized: bool = False,
+        external_full_route_plan: bool = False,
+        split_phase_launch: int = 0,
+        external_materialized_fc1: bool = False,
+    ):
+        return SimpleNamespace(
+            w4a8_repacked=w4a8_repacked,
+            w4a8_n64_repacked=w4a8_n64_repacked,
+            tile_shape_mnk=(tile_m, 128, 128),
+            trellis_codebook=trellis_codebook,
+            w4a8_m32_materialized=w4a8_m32_materialized,
+            external_full_route_plan=external_full_route_plan,
+            split_phase_launch=split_phase_launch,
+            external_materialized_fc1=external_materialized_fc1,
+            cluster_shape_mn=(1, 1),
+        )
+
+    # 1. 1-CTA/SM cooperative dynamic kernel (188 CTAs -> 188 SMs).
+    h_1cta = dyn_mod.attach_dynamic_cooperative_meta(_Handle(), _make_kernel())
+    state["sms"] = 188
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_1cta,
+                max_active_clusters=188,
+                reserve_sms=0,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 188
+        )
+    assert tracker["min_compute_sms"] == 188
+
+    state["sms"] = 110
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEDynamicKernelBackend requires 188 co-resident SMs.*exposes 110",
+        ):
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_1cta,
+                max_active_clusters=188,
+                reserve_sms=0,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+    assert tracker["min_compute_sms"] == 0
+
+    # 2. 2-CTA/SM repacked W4A8 M<=32 dynamic kernel (376 CTAs -> 188 SMs, NOT 376).
+    h_2cta = dyn_mod.attach_dynamic_cooperative_meta(
+        _Handle(),
+        _make_kernel(w4a8_repacked=True, tile_m=32),
+    )
+    state["sms"] = 188
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_2cta,
+                max_active_clusters=376,
+                reserve_sms=0,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 188
+        )
+    assert tracker["min_compute_sms"] == 188
+
+    # With reserve_sms=28 -> 376 - 56 = 320 CTAs -> 160 SMs.
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_2cta,
+                max_active_clusters=376,
+                reserve_sms=28,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 160
+        )
+    assert tracker["min_compute_sms"] == 160
+
+    state["sms"] = 110
+    with pytest.raises(
+        ValueError,
+        match=r"MoEDynamicKernelBackend requires 188 co-resident SMs.*exposes 110",
+    ):
+        dyn_mod.require_dynamic_min_compute_sms(
+            h_2cta,
+            max_active_clusters=376,
+            reserve_sms=0,
+            device=torch.device("cuda", 0),
+            stream=0,
+        )
+
+    # 3. External materialized FC1 without full route plan applies the -8 fallback (188 -> 180).
+    h_ext_fc1 = dyn_mod.attach_dynamic_cooperative_meta(
+        _Handle(),
+        _make_kernel(external_materialized_fc1=True),
+    )
+    state["sms"] = 188
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_ext_fc1,
+                max_active_clusters=188,
+                reserve_sms=0,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 180
+        )
+    assert tracker["min_compute_sms"] == 180
+
+    # Negative reserve_sms (-1) disables the -8 fallback (host already applied reservation).
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_ext_fc1,
+                max_active_clusters=160,
+                reserve_sms=-1,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 160
+        )
+    assert tracker["min_compute_sms"] == 160
+
+    # 4. Non-cooperative dynamic arms (external_full_route_plan, split_phase_launch=2, P8 non-coop)
+    #    return 0 and do not enforce or record min_compute_sms.
+    h_full_plan = dyn_mod.attach_dynamic_cooperative_meta(
+        _Handle(),
+        _make_kernel(external_full_route_plan=True, external_materialized_fc1=True),
+    )
+    h_split2 = dyn_mod.attach_dynamic_cooperative_meta(
+        _Handle(),
+        _make_kernel(split_phase_launch=2, external_materialized_fc1=True),
+    )
+    h_p8_noncoop = dyn_mod.attach_dynamic_cooperative_meta(
+        _Handle(),
+        _make_kernel(external_materialized_fc1=True),
+        uses_cooperative_frontend=False,
+    )
+    state["sms"] = 110
+    for handle in (h_full_plan, h_split2, h_p8_noncoop):
+        with track_capture_min_compute_sms() as tracker:
+            assert (
+                dyn_mod.require_dynamic_min_compute_sms(
+                    handle,
+                    max_active_clusters=188,
+                    reserve_sms=0,
+                    device=torch.device("cuda", 0),
+                    stream=0,
+                )
+                == 0
+            )
+        assert tracker["min_compute_sms"] == 0
+
+    # 5. _launch_dynamic_flat enforces require_dynamic_min_compute_sms before launching
+    #    control zeroing or the compiled kernel.
+    from b12x.moe.fused_moe import _impl as fused_impl
+
+    flat_launches: list[int] = []
+    zero_calls: list[int] = []
+
+    class _FakeDynamicCompiled:
+        def __call__(self, *args):
+            flat_launches.append(len(args))
+
+    fake_dyn_handle = dyn_mod.attach_dynamic_cooperative_meta(
+        _FakeDynamicCompiled(),
+        _make_kernel(),
+    )
+    monkeypatch.setattr(
+        fused_impl, "_get_dynamic_kernel", lambda *a, **kw: (fake_dyn_handle, 188)
+    )
+    monkeypatch.setattr(fused_impl, "_get_impl_mac", lambda *a, **kw: 188)
+    monkeypatch.setattr(fused_impl, "get_active_sm_count", lambda _dev: 188)
+    monkeypatch.setattr(fused_impl, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        fused_impl, "_zero_launch_control", lambda *a: zero_calls.append(len(a))
+    )
+    monkeypatch.setattr(fused_impl, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+
+    def _call_dynamic_flat():
+        z_i32 = torch.zeros((4,), dtype=torch.int32)
+        z_u8 = torch.zeros((256,), dtype=torch.uint8)
+        z_u32 = torch.zeros((64,), dtype=torch.uint32)
+        z_f32 = torch.ones((4,), dtype=torch.float32)
+        z_bf16 = torch.zeros((1, 128), dtype=torch.bfloat16)
+        fused_impl._launch_dynamic_flat(
+            packed_a_view=z_u8,
+            packed_a_flat=z_u8,
+            scale_flat=z_u8,
+            materialized_intermediate=z_u32,
+            barrier_count=z_i32[:1],
+            barrier_epoch=z_i32[:1],
+            pair_head=z_i32[:1],
+            producers_done_count=z_i32[:1],
+            all_work_published=z_i32[:1],
+            task_head=z_i32[:1],
+            task_tail=z_i32[:1],
+            task_ready=z_i32,
+            task_expert=z_i32,
+            task_m_tile=z_i32,
+            task_slice_begin=z_i32,
+            task_slice_count=z_i32,
+            task_valid_rows=z_i32,
+            tile_write_count=z_i32,
+            row_counts=z_i32,
+            expert_write_rows=z_i32,
+            expert_tile_base=z_i32,
+            input_gs=z_f32,
+            down_input_scale=z_f32,
+            token_map=z_i32,
+            token_weights=z_f32,
+            w13_fp4=z_u8,
+            w13_sf=z_u8,
+            down_fp4=z_u8,
+            down_sf=z_u8,
+            sfb_w13_mx=z_u8,
+            sfb_down_mx=z_u8,
+            w13_residual=z_u8,
+            down_residual=z_u8,
+            w13_rp=z_u32,
+            w13_sfb_rp=z_u32,
+            down_rp=z_u32,
+            down_sfb_rp=z_u32,
+            w1_alpha=z_f32,
+            w2_alpha=z_f32,
+            a=z_bf16,
+            flat_ids=z_i32[:2],
+            flat_weights=z_f32[:2],
+            scatter_output=z_bf16,
+            E=4,
+            m=1,
+            k=128,
+            n=128,
+            num_topk=2,
+            routed_rows=2,
+            max_rows=2,
+            physical_tiles_capacity=4,
+            task_capacity=4,
+            topk_ids_are_i32=True,
+            fast_math=False,
+            activation="silu",
+            quant_mode="nvfp4",
+            w4a8_repacked=False,
+            w4a8_n64_repacked=False,
+            nvfp4_materialize_intermediate=False,
+            csf_inline_scales=False,
+            share_input_across_experts=False,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            external_route_plan_requested=False,
+            policy_max_active_clusters=0,
+            volatile_launch_state=True,
+            planned_tile_m=128,
+            planned_direct_routing=False,
+            planned_num_tokens=1,
+            reserve_sms=0,
+        )
+
+    state["sms"] = 188
+    flat_launches.clear()
+    zero_calls.clear()
+    with track_capture_min_compute_sms() as tracker:
+        _call_dynamic_flat()
+    assert tracker["min_compute_sms"] == 188
+    assert len(flat_launches) == 1
+    assert len(zero_calls) == 1
+
+    state["sms"] = 110
+    flat_launches.clear()
+    zero_calls.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEDynamicKernelBackend requires 188 co-resident SMs.*exposes 110",
+        ):
+            _call_dynamic_flat()
+    assert tracker["min_compute_sms"] == 0
+    assert flat_launches == []
+    assert zero_calls == []
+
+
+def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.dense_gemm import (
+        _prefill_128x256 as p128,
+        compile as dense_compile,
+    )
+
+    state = _mock_active_sms(monkeypatch, initial=188)
+
+    # 1. Direct helper enforcement & capture recording.
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            p128.require_streamk_min_compute_sms(
+                188,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 188
+        )
+    assert tracker["min_compute_sms"] == 188
+
+    state["sms"] = 110
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"Prefill128x256Mxfp8Kernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
+        ):
+            p128.require_streamk_min_compute_sms(
+                188,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+    assert tracker["min_compute_sms"] == 0
+
+    # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api gates Stream-K launches
+    #    before compiled_kernel executes and leaves pure-DP launches unguarded.
+    launched: list[int] = []
+
+    def _fake_compile(*_args, **_kwargs):
+        def _run(*c_args):
+            launched.append(len(c_args))
+
+        return _run
+
+    monkeypatch.setattr(dense_compile, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(dense_compile, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(dense_compile, "cuda_stream_from_int_or_current", lambda _s: 0)
+    monkeypatch.setattr(dense_compile, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+    monkeypatch.setattr(
+        dense_compile,
+        "_cached_alpha_one",
+        lambda _dev: torch.ones((1,), dtype=torch.float32),
+    )
+    dense_compile._get_compiled_prefill_128x256_swiglu_quant.cache_clear()
+    try:
+        api = dense_compile._get_compiled_prefill_128x256_swiglu_quant(
+            n_half=256,
+            k=512,
+            sm_count=188,
+            use_streamk=True,
+        )
+        m = 128  # 1 * 2 = 2 tiles -> rem_tiles = 2 on sm_count=188.
+        a = torch.empty((m, 512), dtype=torch.uint8)
+        b = torch.empty((512, 512), dtype=torch.uint8)
+        sfa = torch.empty((m, 16), dtype=torch.uint8)
+        sfb = torch.empty((512, 16), dtype=torch.uint8)
+        qv = torch.empty((m, 256), dtype=torch.uint8)
+        qsm = torch.empty((m, 8), dtype=torch.uint8)
+        ws_bytes = p128.streamk_required_bytes(m, 256, 1, 512, 188, tile_n=128)
+        assert ws_bytes > 0
+        ws = torch.empty((ws_bytes,), dtype=torch.uint8)
+
+        # With Stream-K workspace on 188-SM host -> records 188 and launches.
+        state["sms"] = 188
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+        assert tracker["min_compute_sms"] == 188
+        assert len(launched) == 1
+
+        # With Stream-K workspace on 110-SM host -> fails closed before compiled_kernel.
+        state["sms"] = 110
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            with pytest.raises(
+                ValueError,
+                match=r"Prefill128x256SwiGLUQuantKernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
+            ):
+                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+        assert tracker["min_compute_sms"] == 0
+        assert launched == []
+
+        # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> succeeds on 110-SM.
+        launched.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=None)
+        assert tracker["min_compute_sms"] == 0
+        assert len(launched) == 1
+    finally:
+        dense_compile._get_compiled_prefill_128x256_swiglu_quant.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_green_context_rejects_oversized_spin_barrier_and_tracks_capture() -> (
+    None
+):
+    """Real SM120 Green Context rejects full-GPU cooperative fused_indexer & micro MoE before launch."""
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) not in {(12, 0), (12, 1)}:
+        pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
+
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+    from b12x.attention.dsa_indexer import fused_indexer
+    from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+    from b12x.moe.fused_moe import _impl as fused_impl
+
+    device = torch.device("cuda", 0)
+    full_sms = get_num_sm(device)
+    if full_sms < 64:
+        pytest.skip(
+            f"requires >= 64 SMs to split a smaller Green Context, got {full_sms}"
+        )
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [32])
+    small_stream = streams[0]
+    small_sms = int(resources[0].sm.smCount)
+    assert 8 <= small_sms < full_sms
+
+    # 1. Micro MoE compiled for full_sms records min_compute_sms=full_sms on primary stream
+    #    and fails closed before launch inside the smaller Green Context stream.
+    m, k, n, num_experts, topk = 1, 5120, 1024, 16, 8
+    compiled_micro, full_grid_x = fused_impl._get_micro_kernel(
+        num_experts,
+        m,
+        k,
+        n,
+        topk,
+        topk_ids_dtype=torch.int32,
+        fast_math=False,
+        share_input_across_experts=True,
+        share_expert_scales=True,
+        single_token=True,
+        activation="silu",
+        device=device,
+        quant_mode="nvfp4",
+        reserve_sms=0,
+    )
+    assert full_grid_x > small_sms
+
+    x = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+    w1_fp4 = torch.zeros((num_experts, 2 * n, k // 2), dtype=torch.uint8, device=device)
+    w1_bs = torch.full(
+        (num_experts, 2 * n, k // 16), 0x38, dtype=torch.uint8, device=device
+    )
+    w2_fp4 = torch.zeros((num_experts, k, n // 2), dtype=torch.uint8, device=device)
+    w2_bs = torch.full(
+        (num_experts, k, n // 16), 0x38, dtype=torch.uint8, device=device
+    )
+    ones = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    topk_ids = torch.arange(topk, dtype=torch.int32, device=device).view(m, topk)
+    topk_weights = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=device)
+    inter = torch.empty((m * topk * n,), dtype=torch.uint32, device=device)
+    out = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    b_cnt = torch.zeros((1,), dtype=torch.int32, device=device)
+    b_ep = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    with track_capture_min_compute_sms() as tracker:
+        MoEMicroKernelBackend.launch(
+            compiled_micro,
+            x=x,
+            w1_fp4=w1_fp4,
+            w1_blockscale=w1_bs,
+            w1_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            inter_fp32=inter,
+            w2_fp4=w2_fp4,
+            w2_blockscale=w2_bs,
+            w2_alphas=ones,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            out=out,
+            barrier_count=b_cnt,
+            barrier_epoch=b_ep,
+            m=m,
+            grid_x=full_grid_x,
+        )
+    torch.cuda.synchronize(device)
+    assert tracker["min_compute_sms"] == full_grid_x
+
+    with torch.cuda.stream(small_stream):
+        with track_capture_min_compute_sms() as tracker:
+            with pytest.raises(
+                ValueError,
+                match=rf"MoEMicroKernelBackend requires {full_grid_x} co-resident SMs.*exposes {small_sms}",
+            ):
+                MoEMicroKernelBackend.launch(
+                    compiled_micro,
+                    x=x,
+                    w1_fp4=w1_fp4,
+                    w1_blockscale=w1_bs,
+                    w1_alphas=ones,
+                    a1_gscale=ones,
+                    a2_gscale=ones,
+                    inter_fp32=inter,
+                    w2_fp4=w2_fp4,
+                    w2_blockscale=w2_bs,
+                    w2_alphas=ones,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    out=out,
+                    barrier_count=b_cnt,
+                    barrier_epoch=b_ep,
+                    m=m,
+                    grid_x=full_grid_x,
+                )
+        assert tracker["min_compute_sms"] == 0
+
+    # 2. Cooperative FP8 fused_indexer records rows * ctas_per_group on primary stream.
+    rows, heads, idx_topk, pages = 1, 32, 512, max(64, full_sms)
+    q_fp8 = torch.zeros((rows, heads, 128), dtype=torch.uint8, device=device)
+    weights = torch.ones((rows, heads), dtype=torch.float32, device=device)
+    k_fp8 = torch.zeros((pages, 64, 128), dtype=torch.uint8, device=device)
+    k_scales = torch.ones((pages, 64), dtype=torch.float32, device=device)
+    pt = torch.arange(pages, dtype=torch.int32, device=device).view(rows, pages)
+    seqlens = torch.full((rows,), pages * 64, dtype=torch.int32, device=device)
+
+    with track_capture_min_compute_sms() as tracker:
+        fused_indexer.run_fused_paged_indexer(
+            q_bytes=q_fp8,
+            weights=weights,
+            k_quant_bytes=k_fp8,
+            k_scales=k_scales,
+            real_page_table=pt,
+            seqlens=seqlens,
+            num_heads=heads,
+            topk=idx_topk,
+            ctas_per_group=full_sms,
+            merge_threshold=0,
+        )
+    torch.cuda.synchronize(device)
+    assert tracker["min_compute_sms"] == full_sms
+
+    # Replaying a prepared full-SM cooperative launcher inside small_stream fails closed before launch.
+    with torch.cuda.stream(small_stream):
+        with track_capture_min_compute_sms() as tracker:
+            with pytest.raises(
+                ValueError,
+                match=rf"DSAFusedIndexerKernel requires {full_sms} co-resident SMs.*exposes {small_sms}",
+            ):
+                fused_indexer.run_fused_paged_indexer(
+                    q_bytes=q_fp8,
+                    weights=weights,
+                    k_quant_bytes=k_fp8,
+                    k_scales=k_scales,
+                    real_page_table=pt,
+                    seqlens=seqlens,
+                    num_heads=heads,
+                    topk=idx_topk,
+                    ctas_per_group=full_sms,
+                    merge_threshold=0,
+                    launcher=object(),
+                )
+        assert tracker["min_compute_sms"] == 0

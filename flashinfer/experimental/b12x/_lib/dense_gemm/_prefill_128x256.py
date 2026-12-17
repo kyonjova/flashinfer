@@ -84,6 +84,7 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     st_global_release_i32,
 )
+from b12x._lib.utils.device import require_min_compute_sms
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.scale_layout import (
     sm120_make_smem_layout_sfa,
@@ -220,6 +221,29 @@ def split_streamk_workspace(
     sk_locks = ws_u8.narrow(0, partials_bytes, STREAMK_LOCKS_BYTES).view(torch.int32)
     max_sk_slots = int(rem_tiles)
     return sk_partials, sk_locks, max_sk_slots
+
+
+def require_streamk_min_compute_sms(
+    sm_count: int,
+    *,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+    owner: str = "Prefill128x256Mxfp8Kernel (Stream-K)",
+) -> int:
+    """Enforce active SM co-residency and record ``min_compute_sms`` for Stream-K launches.
+
+    Prefill128x256 Stream-K launches ``sm_count`` 1-CTA/SM blocks non-cooperatively
+    and uses turn-ordered ``spin_wait_global_ge_i32`` reductions across CTAs;
+    all ``sm_count`` blocks must be simultaneously resident to prevent deadlock.
+    """
+    required_sms = int(sm_count)
+    require_min_compute_sms(
+        required_sms,
+        device=device,
+        stream=stream,
+        owner=owner,
+    )
+    return required_sms
 
 
 @dsl_user_op

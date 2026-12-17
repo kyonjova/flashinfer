@@ -73,6 +73,7 @@ from b12x._lib.dense_gemm._prefill_128x256 import (
     Prefill128x256Mxfp8Kernel,
     Prefill128x256SwiGLUQuantKernel,
     prefill_128x256_pdl_enabled,
+    require_streamk_min_compute_sms,
     split_streamk_workspace,
     streamk_rem_tiles,
     streamk_should_auto_enable,
@@ -1418,6 +1419,13 @@ def _get_compiled_prefill_128x256_swiglu_quant(
                 sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
                     streamk_workspace_gpu, rem_tiles
                 )
+        if max_sk_slots > 0:
+            require_streamk_min_compute_sms(
+                sm_count,
+                device=a_tensor_gpu.device,
+                stream=resolved_stream,
+                owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
+            )
         ptrs = _ptrs(
             a_tensor_gpu,
             b_tensor_gpu,
@@ -3060,6 +3068,13 @@ def _get_compiled_dense_gemm(
                     sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
                         streamk_workspace_gpu, rem_tiles
                     )
+            if max_sk_slots > 0:
+                require_streamk_min_compute_sms(
+                    launch._max_active_clusters,
+                    device=a_tensor_gpu.device,
+                    stream=resolved_stream,
+                    owner="Prefill128x256Mxfp8Kernel (Stream-K)",
+                )
             ptrs = _make_p128x256_ptrs(
                 [
                     a_tensor_gpu,

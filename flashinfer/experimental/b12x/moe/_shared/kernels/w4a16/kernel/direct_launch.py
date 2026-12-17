@@ -7,7 +7,11 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x.moe._shared.kernels.activations import SWIGLUOAI_UNINTERLEAVE
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
-from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    require_min_compute_sms,
+)
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.pointers import make_ptr
@@ -240,6 +244,7 @@ def _compile_w4a16_small_m_direct(
         activation=activation,
         fast_math=bool(fast_math),
         topk_ids_dtype=topk_ids_dtype,
+        compile_time_phase=int(compile_time_phase),
     )
     _SMALL_M_DIRECT_CACHE[cache_key] = launch
     return launch
@@ -427,6 +432,13 @@ def _w4a16_small_m_direct_launch_flat(
     def ptr(dt, tensor: torch.Tensor):
         return make_ptr(dt, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
+    if int(direct_launch.compile_time_phase) == 0:
+        require_min_compute_sms(
+            int(direct_launch.grid_x),
+            device=a_input.device,
+            stream=stream_int,
+            owner="MoEMicroKernelW4A16SmallMDirect",
+        )
     ids_dtype = cutlass.Int64 if topk_ids.dtype == torch.int64 else cutlass.Int32
     direct_launch.compiled(
         ptr(cutlass.BFloat16, a_input),

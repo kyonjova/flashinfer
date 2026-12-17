@@ -82,7 +82,14 @@ from b12x.moe._shared.kernels.micro.config import (
     _direct_k_segments_for_k,
     _direct_k_segments_supported,
 )
-from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+from b12x.moe._shared.kernels.dynamic.kernel import (
+    attach_dynamic_cooperative_meta,
+    require_dynamic_min_compute_sms,
+)
+from b12x.moe._shared.kernels.micro.kernel import (
+    MoEMicroKernelBackend,
+    attach_micro_cooperative_meta,
+)
 from b12x.moe._shared.execution import (
     MoEExecutionPlan,
     MoERegime,
@@ -14829,6 +14836,7 @@ def _get_micro_kernel(
             _DIRECT_MICRO_SHAPE_ATTR,
             cache_key,
         )
+    attach_micro_cooperative_meta(compiled, kernel)
 
     if reuse_compiled:
         _MICRO_KERNEL_CACHE[cache_key] = compiled
@@ -16338,6 +16346,7 @@ def _get_dynamic_kernel(
     )
     if is_w4a8 and w4a8_repacked and int(trellis_bits) == 0:
         tag_compiled_w4a8_weight_pack(compiled, resolved_w4a8_weight_pack)
+    attach_dynamic_cooperative_meta(compiled, kernel)
 
     if reuse_compiled:
         _DYNAMIC_KERNEL_CACHE[cache_key] = compiled
@@ -16824,6 +16833,40 @@ def _launch_dynamic_flat(
             resolved_w4a8_weight_pack,
             context="_launch_dynamic_flat",
         )
+    launch_stream = current_cuda_stream()
+    fallback_w4a8_split = bool(
+        _is_w4a8_quant_mode(quant_mode)
+        and w4a8_repacked
+        and materialize_intermediate
+        and (selected_tile_m in {16, 64, 128} or w4a8_packed_m32)
+    )
+    fallback_nvfp4_split = bool(
+        quant_mode == "nvfp4"
+        and not w4a8_repacked
+        and materialize_intermediate
+        and selected_tile_m == 128
+        and not direct_routing
+        and not external_route_plan
+    )
+    fallback_external_full_route_plan = bool(
+        external_route_plan
+        and prequantized_input
+        and fallback_w4a8_split
+        and not direct_routing
+        and not w4a8_trellis
+    )
+    require_dynamic_min_compute_sms(
+        compiled,
+        max_active_clusters=mac,
+        reserve_sms=launch_reserve_sms,
+        device=a.device,
+        stream=launch_stream,
+        uses_cooperative_frontend=(
+            not fallback_external_full_route_plan and split_phase_launch != 2
+        ),
+        ctas_per_sm=blocks_per_sm,
+        external_materialized_fc1=(fallback_w4a8_split or fallback_nvfp4_split),
+    )
     if volatile_launch_state and not external_route_plan and split_phase_launch != 2:
         _zero_launch_control(
             barrier_count,
@@ -17095,7 +17138,7 @@ def _launch_dynamic_flat(
         int(bool(skip_zero_scatter)),
         a_row_stride_bytes,
         sfa_row_stride_bytes,
-        current_cuda_stream(),
+        launch_stream,
         *(
             (
                 _gptr(cutlass.Uint8, trellis_lut_tensor),
@@ -18138,6 +18181,7 @@ def _launch_compact_micro_flat(
                 barrier_epoch=barrier_epoch,
                 m=m,
                 grid_x=grid_x,
+                cooperative=False,
             )
         return
     compiled, grid_x = _get_micro_kernel(
@@ -18204,6 +18248,7 @@ def _launch_compact_micro_flat(
         trellis_rotations=trellis_rotations,
         w1_prefill_global=w1_prefill_global,
         w2_prefill_global=w2_prefill_global,
+        cooperative=True,
     )
 
 

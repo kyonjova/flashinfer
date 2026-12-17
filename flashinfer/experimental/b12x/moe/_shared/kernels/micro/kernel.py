@@ -22,7 +22,12 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_trellis_lane_geom
 from b12x._lib.intrinsics.atomics import atomic_add_global_i32
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    get_max_active_clusters,
+    require_min_compute_sms,
+)
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.intrinsics.conversion import cvt_e4m3_to_f32_via_f16
@@ -37,8 +42,6 @@ from b12x._lib.intrinsics.conversion import fp4_decode_4bytes
 from b12x._lib.intrinsics.dot import fp4_dot4_sum_f32acc
 from b12x._lib.intrinsics.dot import fp4_dot8_sum_f32acc
 from b12x._lib.intrinsics.packed import fp8x4_e4m3_to_half2x2
-from b12x._lib.utils.device import effective_cooperative_sms
-from b12x._lib.utils.device import get_max_active_clusters
 from b12x._lib.intrinsics.memory import get_ptr_as_int64
 from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x._lib.intrinsics.sync import ld_global_acquire_i32
@@ -103,6 +106,18 @@ from b12x.moe._shared.kernels.micro.sync import (
     _token_publish_fc1_ready,
     _token_wait_fc1_ready,
 )
+
+
+_MICRO_COOP_META_ATTR = "_b12x_micro_compile_time_phase"
+
+
+def attach_micro_cooperative_meta(compiled, kernel: "MoEMicroKernelBackend"):
+    """Attach compile-time phase metadata to a compiled micro MoE handle."""
+    try:
+        setattr(compiled, _MICRO_COOP_META_ATTR, int(kernel.compile_time_phase))
+    except (AttributeError, TypeError):
+        pass
+    return compiled
 
 
 class MoEMicroKernelBackend:
@@ -6752,12 +6767,29 @@ class MoEMicroKernelBackend:
         trellis_rotations: torch.Tensor | None = None,
         w1_prefill_global: torch.Tensor | None = None,
         w2_prefill_global: torch.Tensor | None = None,
+        cooperative: bool | None = None,
     ):
         def ptr(dt, t):
             return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
 
         ids_dtype = cutlass.Int64 if topk_ids.dtype == torch.int64 else cutlass.Int32
         stream = current_cuda_stream()
+        if cooperative is None:
+            phase = (
+                compiled_fn.__dict__.get(_MICRO_COOP_META_ATTR)
+                if hasattr(compiled_fn, "__dict__")
+                else getattr(compiled_fn, _MICRO_COOP_META_ATTR, None)
+            )
+            is_cooperative = True if phase is None else int(phase) == 0
+        else:
+            is_cooperative = bool(cooperative)
+        if is_cooperative:
+            require_min_compute_sms(
+                int(grid_x),
+                device=x.device,
+                stream=stream,
+                owner="MoEMicroKernelBackend",
+            )
         extra_args = ()
         if trellis_lut is not None:
             extra_args = (
