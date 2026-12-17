@@ -789,9 +789,14 @@ def test_grouped_woa_tc_gemv_splitk_pdl_release_scoped_to_last_cta_cpu() -> None
     )
     assert total_launches == 3
 
-    # Compile spec version must be bumped to invalidate pre-fix cached cubins.
+    # Compile spec version must be at least 16 to invalidate pre-fix cached cubins.
+    import re
+
     compile_src = inspect.getsource(_tc_gemv._compile_grouped_woa_tc_gemv_cached)
-    assert '"gemm.wo_projection.grouped_woa_tc_gemv", 16,' in compile_src
+    version_match = re.search(
+        r'"gemm\.wo_projection\.grouped_woa_tc_gemv",\s*(\d+),', compile_src
+    )
+    assert version_match is not None and int(version_match.group(1)) >= 16
 
 
 @torch.inference_mode()

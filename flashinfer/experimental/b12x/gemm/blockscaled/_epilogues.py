@@ -517,10 +517,15 @@ class TcGemvRopeRunner:
     tc_flags: object
     head_dim: int
     rope_dim: int
+    tc_flags_bytes: int = 0
 
 
 def prepare_tc_gemv_rope(
-    plan: Plan, *, head_dim: int, rope_dim: int = 64
+    plan: Plan,
+    *,
+    head_dim: int,
+    rope_dim: int = 64,
+    flags: torch.Tensor | None = None,
 ) -> TcGemvRopeRunner | None:
     """Compile a fused-RoPE MXFP8 TC-GEMV runner if ``plan`` selected ``tc_gemv``."""
     prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
@@ -543,6 +548,8 @@ def prepare_tc_gemv_rope(
     if head_dim < 128 or (head_dim & (head_dim - 1)) != 0 or rope_dim != 64:
         return None
     device = state.device
+    if flags is not None and flags.device != device:
+        raise ValueError("packed flags must reside on the prepared device")
     runner = compile_mxfp8_tc_gemv_rope(
         int(device.index or 0),
         query.out_features,
@@ -557,11 +564,42 @@ def prepare_tc_gemv_rope(
         use_dsmem=config.tc_gemv_dsmem,
     )
     load_programs(runner)
+    tc_flags = None
+    tc_flags_bytes = 0
+    if config.split_k > 1 and not getattr(runner, "use_dsmem", False):
+        from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+        from ._mxfp8_tc_gemv import (
+            mxfp8_tc_gemv_flags_bytes,
+            mxfp8_tc_gemv_persistent_flags_enabled,
+        )
+
+        if mxfp8_tc_gemv_persistent_flags_enabled():
+            tc_flags_bytes = max(
+                128,
+                align_up(
+                    mxfp8_tc_gemv_flags_bytes(
+                        query.out_features, config.split_k, config.tile_n or 16
+                    ),
+                    SCRATCH_ALIGN_BYTES,
+                ),
+            )
+        if flags is not None:
+            if tc_flags_bytes > 0:
+                if flags.dtype != torch.uint32 or not flags.is_contiguous():
+                    raise ValueError("packed flags must be a contiguous uint32 tensor")
+                actual_bytes = flags.numel() * flags.element_size()
+                if actual_bytes < tc_flags_bytes:
+                    raise ValueError(
+                        f"split_k > 1 requires at least {tc_flags_bytes} flag bytes, "
+                        f"got {actual_bytes}"
+                    )
+            tc_flags = flags
     return TcGemvRopeRunner(
         runner=runner,
-        tc_flags=state.tc_flags,
+        tc_flags=tc_flags,
         head_dim=head_dim,
         rope_dim=rope_dim,
+        tc_flags_bytes=tc_flags_bytes,
     )
 
 
@@ -574,6 +612,7 @@ def run_tc_gemv_rope(
     angles: torch.Tensor,
     workspace: torch.Tensor | None,
     *,
+    flags: torch.Tensor | None = None,
     stream=None,
 ) -> None:
     """Launch a fused-RoPE MXFP8 A16 TC-GEMV runner."""
@@ -584,7 +623,7 @@ def run_tc_gemv_rope(
         output,
         angles,
         workspace if workspace is not None and workspace.numel() > 0 else None,
-        tc_runner.tc_flags,
+        tc_runner.tc_flags if flags is None else flags,
         _stream_to_int(stream),
     )
 
