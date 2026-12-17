@@ -330,30 +330,60 @@ def _automatic_a16(query, device):
 
 
 def _tc_gemv_default_config(query, device=None):
-    from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
+    from ._mxfp8_tc_gemv import (
+        effective_mxfp8_tc_gemv_warps,
+        mxfp8_tc_gemv_active_k,
+    )
 
     active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
     sm120 = device is not None and device.compute_capability == (12, 0)
     sm121 = device is not None and device.compute_capability == (12, 1)
-    # On SM121 (48 SMs, LPDDR5x), n_per_cta=32 halves N-tile parallelism into
-    # split_k=4 partial reductions and doubles per-CTA accumulator registers,
-    # whereas n_per_cta=16 already saturates 48 SMs at N >= 768 without split-K.
+    # On SM121 (48 SMs, LPDDR5x), n_per_cta=32 generally halves N-tile
+    # parallelism into split_k=4 partial reductions, except for sub-wave
+    # 1024 <= N < 1536 high-K decode where 32..47 CTAs run at split_k=1.
+    sm121_subwave_sh1_n32 = (
+        sm121
+        and query.num_tokens <= 16
+        and 1024 <= query.out_features < 1536
+        and active_k >= 4096
+        and (active_k // 64) % 16 == 0
+    )
     n_per_cta = (
         32
         if (
-            sm120
-            and query.num_tokens >= 17
-            and active_k >= 2048
-            and 512 <= query.out_features <= 2560
+            sm121_subwave_sh1_n32
+            or (
+                sm120
+                and query.num_tokens >= 17
+                and active_k >= 2048
+                and 512 <= query.out_features <= 2560
+            )
         )
         else 16
     )
     splits = mxfp8_a16_tc_gemv_splits(query, n_per_cta, device=device)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
-    if n_per_cta == 32 and 4 in splits:
+    if sm121_subwave_sh1_n32 and 1 in splits:
+        # Sub-wave 36-CTA tile_n=32 on 48-SM SM121 (e.g. N=1152, K=5120 TP=4
+        # shared-expert gate-up) runs in 0.75 waves at split_k=1, mma_warps=8
+        # while leaving 12 SMs free for concurrent router and MoE prologues.
+        sk = 1
+    elif n_per_cta == 32 and 4 in splits:
         sk = 4
     elif n_per_cta == 32 and 2 in splits:
         sk = 2
+    elif (
+        sm121
+        and n_per_cta == 16
+        and query.num_tokens <= 16
+        and 1024 <= query.out_features < 2048
+        and active_k >= 4096
+        and (active_k // 64) % 16 == 0
+    ):
+        # L2-prefetched narrow-N high-K decode projections on SM121 (1024 <= N < 2048,
+        # e.g. N=1536 and N=1792) avoid split-K reduction launches at tile_n=16,
+        # split_k=1, mma_warps=8.
+        sk = 1
     elif (
         sm121
         and n_per_cta == 16
@@ -413,11 +443,29 @@ def _tc_gemv_default_config(query, device=None):
     # Require an even chunks_per_warp (chunks_per_split % 16 == 0) for warps=8
     # so warps avoid the unpaired v4 tail loop and odd-warp 128B straddling.
     warps8_div = 16 if (sm121 and n_per_cta == 16) else 8
-    if (
+    eff_w8 = effective_mxfp8_tc_gemv_warps(active_k, sk, 8)
+    sm121_short_k_wide_w8 = (
+        sm121
+        and n_per_cta == 16
+        and sk == 1
+        and query.num_tokens <= 16
+        and query.out_features >= 8192
+        and active_k < 1536
+        and eff_w8 > 4
+        and (chunks_per_split // eff_w8) >= 2
+        and (chunks_per_split // eff_w8) % 2 == 0
+    )
+    if sm121_short_k_wide_w8 or (
         chunks_per_split > 4
         and chunks_per_split % warps8_div == 0
         and (query.num_tokens <= 16 or (device is not None and device.sm_count <= 64))
-        and not (sm121 and n_per_cta == 16 and sk in (2, 4) and active_k <= 2048)
+        and not (
+            sm121
+            and n_per_cta == 16
+            and sk in (2, 4)
+            and active_k <= 2048
+            and not (active_k == 2048 and sk == 2 and query.out_features >= 4096)
+        )
     ):
         warps = 8
     else:
@@ -921,8 +969,15 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
     sm121_dsmem = (
         device is not None and device.compute_capability == (12, 1) and n_per_cta == 16
     )
+    sm121_subwave_n32 = (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and n_per_cta == 32
+        and 32 <= n_blocks < 48
+        and query.num_tokens <= 16
+    )
     cands = []
-    if n_blocks >= 48 or chunks <= 2:
+    if n_blocks >= 48 or chunks <= 2 or sm121_subwave_n32:
         cands.append(1)
     for sk in (2, 3, 4, 5, 7, 8, 10, 16):
         if chunks % sk != 0:
@@ -1539,7 +1594,10 @@ def _tuning_parameters(query, device):
                 if config.prefill_variant is None
             )
 
-    from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
+    from ._mxfp8_tc_gemv import (
+        effective_mxfp8_tc_gemv_warps,
+        mxfp8_tc_gemv_active_k,
+    )
 
     expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
     mxfp8_tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device)
@@ -1551,6 +1609,9 @@ def _tuning_parameters(query, device):
     tc_gemv = mxfp8_tc_gemv or nvfp4_tc_gemv or q8_tc_gemv or prq_tc_gemv
     if mxfp8_tc_gemv:
         tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16, device=device)
+        tc_active_k = mxfp8_tc_gemv_active_k(
+            query.in_features, query.padded_in_features
+        )
         tc_n32_ok = (
             query.num_tokens
             >= (
@@ -1562,15 +1623,18 @@ def _tuning_parameters(query, device):
                 else 17
             )
             and query.out_features >= 512
+        ) or (
+            _is_sm121_device(device)
+            and query.num_tokens <= 16
+            and 1024 <= query.out_features < 1536
+            and tc_active_k >= 4096
+            and (tc_active_k // 64) % 16 == 0
         )
         tc_splits_32 = (
             mxfp8_a16_tc_gemv_splits(query, 32, device=device) if tc_n32_ok else ()
         )
         tc_n64_ok = False
         tc_splits_64 = ()
-        tc_active_k = mxfp8_tc_gemv_active_k(
-            query.in_features, query.padded_in_features
-        )
     elif nvfp4_tc_gemv:
         if query.num_tokens > 32:
             tc_splits_16 = ()
@@ -1751,17 +1815,31 @@ def _tuning_parameters(query, device):
                     return False
                 if chunks_per_split <= 4:
                     return parameters["mma_warps"] in (2, 4)
+                if sm121_n16:
+                    eff_w8 = effective_mxfp8_tc_gemv_warps(
+                        tc_active_k, parameters["split_k"], 8
+                    )
+                    allowed_warps = [4]
+                    if (
+                        chunks_per_split % 8 == 0
+                        and (
+                            query.num_tokens <= 16
+                            or (device is not None and device.sm_count <= 64)
+                        )
+                    ) or (
+                        eff_w8 > 4
+                        and (chunks_per_split // eff_w8) >= 2
+                        and (chunks_per_split // eff_w8) % 2 == 0
+                    ):
+                        allowed_warps.append(8)
+                    if chunks_per_split % 4 == 0 and chunks_per_split % 8 != 0:
+                        allowed_warps.append(2)
+                    return parameters["mma_warps"] in allowed_warps
                 if chunks_per_split % 8 == 0 and (
                     query.num_tokens <= 16
                     or (device is not None and device.sm_count <= 64)
                 ):
                     return parameters["mma_warps"] in (4, 8)
-                if (
-                    sm121_n16
-                    and chunks_per_split % 4 == 0
-                    and chunks_per_split % 8 != 0
-                ):
-                    return parameters["mma_warps"] in (2, 4)
                 return parameters["mma_warps"] == 4
             if q8_tc_gemv:
                 if parameters["tc_gemv_dsmem"] is not None:

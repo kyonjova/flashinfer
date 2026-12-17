@@ -101,14 +101,21 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
             autotune_effort="default",
         )
 
-    def _check(m: int, n: int, k: int, exp_sk: int, exp_warps: int) -> None:
+    def _check(
+        m: int,
+        n: int,
+        k: int,
+        exp_sk: int,
+        exp_warps: int,
+        exp_tile_n: int = 16,
+    ) -> None:
         q = _q(m, n, k)
         cfg = TUNING.default_config(q, sm121)
         TUNING.validate_config(q, cfg, sm121)
         assert cfg == BlockscaledConfig(
             mode="a16",
             tile_m=16,
-            tile_n=16,
+            tile_n=exp_tile_n,
             tile_k=64,
             split_k=exp_sk,
             mma_warps=exp_warps,
@@ -131,6 +138,14 @@ def test_sm121_mxfp8_tc_gemv_paired_k_and_m32_defaults() -> None:
     _check(1, 4096, 6144, 4, 4)
     _check(16, 4096, 6144, 4, 4)
     _check(8, 8192, 7168, 2, 4)
+    # Sub-wave TP=4 shared-expert gate-up (N=1152, K=5120 -> tile_n=32, sk=1, warps=8),
+    # narrow-N high-K decode (N in {1536, 1792}, K=5120 -> tile_n=16, sk=1, warps=8),
+    # wide K=2048 sk=2 (N=5120, K=2048 -> warps=8), and short-K wide N>=8192 (K=1280 -> warps=8).
+    _check(8, 1152, 5120, 1, 8, exp_tile_n=32)
+    _check(8, 1536, 5120, 1, 8)
+    _check(8, 1792, 5120, 1, 8)
+    _check(8, 5120, 2048, 2, 8)
+    _check(8, 8192, 1280, 1, 8)
     # Power-of-two multiples with chunks_per_split % 16 == 0 retain warps=8.
     _check(1, 4096, 4096, 4, 8)
     _check(8, 4096, 8192, 4, 8)
@@ -353,14 +368,18 @@ def test_sm121_mxfp8_tc_gemv_small_n_split_k1_defaults() -> None:
         )
 
     def _check(
-        q: BlockscaledQuery, dev: DeviceIdentity, exp_sk: int, exp_warps: int
+        q: BlockscaledQuery,
+        dev: DeviceIdentity,
+        exp_sk: int,
+        exp_warps: int,
+        exp_tile_n: int = 16,
     ) -> None:
         cfg = TUNING.default_config(q, dev)
         TUNING.validate_config(q, cfg, dev)
         assert cfg == BlockscaledConfig(
             mode="a16",
             tile_m=16,
-            tile_n=16,
+            tile_n=exp_tile_n,
             tile_k=64,
             split_k=exp_sk,
             mma_warps=exp_warps,
@@ -382,16 +401,20 @@ def test_sm121_mxfp8_tc_gemv_small_n_split_k1_defaults() -> None:
             for n in (1024, 1536, 2048, 2560, 3072):
                 _check(_q(m, n, k), sm121, 1, 4)
 
-    # Negative boundaries on SM121 retain split_k=2 / split_k=4.
+    # Sub-wave 1024 <= N < 1536 high-K selects tile_n=32, split_k=1, warps=8;
+    # N >= 2048 high-K and non-16-chunk boundaries retain split_k=2 / split_k=4.
     _check(_q(8, 2560, 2048), sm121, 2, 4)
     _check(_q(8, 3072, 2048), sm121, 2, 4)
+    _check(_q(8, 4096, 2048), sm121, 2, 8)
     _check(_q(8, 4096, 2560), sm121, 2, 4)
     _check(_q(24, 4096, 2560), sm121, 2, 4)
     _check(_q(32, 4096, 2560), sm121, 2, 4)
     _check(_q(8, 4096, 3584), sm121, 2, 4)
     _check(_q(8, 1024, 3072), sm121, 2, 4)
-    _check(_q(8, 1024, 4096), sm121, 4, 8)
-    _check(_q(8, 1024, 5120), sm121, 2, 4)
+    _check(_q(8, 1024, 4096), sm121, 1, 8, exp_tile_n=32)
+    _check(_q(8, 1024, 5120), sm121, 1, 8, exp_tile_n=32)
+    _check(_q(8, 2048, 4096), sm121, 4, 8)
+    _check(_q(8, 2048, 5120), sm121, 2, 4)
 
     # SM120 and device=None remain unchanged.
     _check(_q(8, 1024, 2048), sm120, 1, 8)
@@ -626,7 +649,7 @@ def test_sm121_mxfp8_tc_gemv_warps2_candidates_and_evict_v4_tail_loads() -> None
         assert (2, 8) in _tc_choices(q_5120, sm120)
 
     # K=1280 (20 chunks): sk=1 gives chunks_per_split=20 (% 4 == 0, % 8 != 0),
-    # so SM121 includes warps=2 alongside warps=4.
+    # so SM121 includes warps=2, warps=4, and warps=8 (eff_w8=5 -> cpw=4 even).
     q_1280 = BlockscaledQuery(
         recipe="mxfp8",
         num_tokens=8,
@@ -638,7 +661,9 @@ def test_sm121_mxfp8_tc_gemv_warps2_candidates_and_evict_v4_tail_loads() -> None
     choices_1280 = _tc_choices(q_1280, sm121)
     assert (1, 2) in choices_1280
     assert (1, 4) in choices_1280
+    assert (1, 8) in choices_1280
     assert (1, 2) not in _tc_choices(q_1280, sm120)
+    assert (1, 8) not in _tc_choices(q_1280, sm120)
 
     # K=1536 (24 chunks): SM121 retains warps=8 alongside warps=4.
     q_1536 = BlockscaledQuery(
