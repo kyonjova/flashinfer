@@ -106,12 +106,6 @@ def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_tile_n(device, out_features)
                     and rows >= 17
                     and in_features >= 2048
                     and 512 <= out_features <= 2560
-                ) or (
-                    device == GB10
-                    and rows <= 16
-                    and 1024 <= out_features < 1536
-                    and in_features >= 4096
-                    and (in_features // 64) % 16 == 0
                 )
                 assert default.tile_n == (32 if want_n32 else 16)
 
@@ -1232,7 +1226,7 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         def_rtx_m6.mma_warps,
     ) == ("tc_gemv", 16, 1, 8)
 
-    # M=1 at K=2048, N>=4096 defaults to split_k=2, warps=8 on SM121.
+    # M=1 at K=2048 defaults to split_k=2, warps=4 on SM121.
     q_qkvz_m1 = replace(q_qkvz_m6, num_tokens=1)
     def_gb10_m1 = BLOCKSCALED_TUNING.default_config(q_qkvz_m1, GB10)
     assert (
@@ -1240,7 +1234,7 @@ def test_sm121_mxfp8_and_nvfp4_tc_gemv_defaults_and_splits():
         def_gb10_m1.tile_n,
         def_gb10_m1.split_k,
         def_gb10_m1.mma_warps,
-    ) == ("tc_gemv", 16, 2, 8)
+    ) == ("tc_gemv", 16, 2, 4)
     _assert_valid_choice(q_qkvz_m1, def_gb10_m1, GB10)
 
     # K=4096 output projection [2048, 4096] defaults to split_k=4, warps=8 on SM121.

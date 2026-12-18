@@ -169,7 +169,7 @@ def _packed_pdl_key(
     )
     dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
     if (
-        isinstance(config_payload, dict)
+        isinstance(config_payload, Mapping)
         and config_payload.get("tc_gemv_dsmem") is True
         and not dsmem_key[0]
     ):

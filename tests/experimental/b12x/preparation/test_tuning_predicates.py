@@ -547,6 +547,7 @@ def test_a16_small_m_mxfp8_wide_tile_remains_eligible():
         mma_warps=4,
         dense_config=None,
         a16_backend="auto",
+        tc_gemv_dsmem=None,
         fuse_swiglu=False,
         prefill_variant=None,
     )
@@ -579,6 +580,7 @@ def test_iq2_transposed_tiles_are_raced_without_split_k():
         mma_warps=None,
         dense_config=None,
         a16_backend="auto",
+        tc_gemv_dsmem=None,
         fuse_swiglu=False,
         prefill_variant=None,
     )
@@ -624,6 +626,7 @@ def test_nvfp4_a16_races_k256_tiles():
             mma_warps=None,
             dense_config=None,
             a16_backend="auto",
+            tc_gemv_dsmem=None,
             fuse_swiglu=False,
             prefill_variant=None,
         )

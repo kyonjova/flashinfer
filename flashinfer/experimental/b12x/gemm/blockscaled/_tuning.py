@@ -329,61 +329,41 @@ def _automatic_a16(query, device):
     )
 
 
-def _tc_gemv_default_config(query, device=None):
-    from ._mxfp8_tc_gemv import (
-        effective_mxfp8_tc_gemv_warps,
-        mxfp8_tc_gemv_active_k,
-    )
-
-    active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
-    sm120 = device is not None and device.compute_capability == (12, 0)
-    sm121 = device is not None and device.compute_capability == (12, 1)
-    # On SM121 (48 SMs, LPDDR5x), n_per_cta=32 generally halves N-tile
-    # parallelism into split_k=4 partial reductions, except for sub-wave
-    # 1024 <= N < 1536 high-K decode where 32..47 CTAs run at split_k=1.
-    sm121_subwave_sh1_n32 = (
-        sm121
+def _is_sm121_subwave_n32(query, active_k: int, device=None) -> bool:
+    return (
+        _is_sm121_device(device)
         and query.num_tokens <= 16
         and 1024 <= query.out_features < 1536
         and active_k >= 4096
         and (active_k // 64) % 16 == 0
     )
+
+
+def _tc_gemv_default_config(query, device=None):
+    from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
+
+    active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
+    sm120 = device is not None and device.compute_capability == (12, 0)
+    sm121 = device is not None and device.compute_capability == (12, 1)
+    # On SM121 (48 SMs, LPDDR5x), n_per_cta=32 halves N-tile parallelism into
+    # split_k=4 partial reductions and doubles per-CTA accumulator registers,
+    # whereas n_per_cta=16 already saturates 48 SMs at N >= 768 without split-K.
     n_per_cta = (
         32
         if (
-            sm121_subwave_sh1_n32
-            or (
-                sm120
-                and query.num_tokens >= 17
-                and active_k >= 2048
-                and 512 <= query.out_features <= 2560
-            )
+            sm120
+            and query.num_tokens >= 17
+            and active_k >= 2048
+            and 512 <= query.out_features <= 2560
         )
         else 16
     )
     splits = mxfp8_a16_tc_gemv_splits(query, n_per_cta, device=device)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
-    if sm121_subwave_sh1_n32 and 1 in splits:
-        # Sub-wave 36-CTA tile_n=32 on 48-SM SM121 (e.g. N=1152, K=5120 TP=4
-        # shared-expert gate-up) runs in 0.75 waves at split_k=1, mma_warps=8
-        # while leaving 12 SMs free for concurrent router and MoE prologues.
-        sk = 1
-    elif n_per_cta == 32 and 4 in splits:
+    if n_per_cta == 32 and 4 in splits:
         sk = 4
     elif n_per_cta == 32 and 2 in splits:
         sk = 2
-    elif (
-        sm121
-        and n_per_cta == 16
-        and query.num_tokens <= 16
-        and 1024 <= query.out_features < 2048
-        and active_k >= 4096
-        and (active_k // 64) % 16 == 0
-    ):
-        # L2-prefetched narrow-N high-K decode projections on SM121 (1024 <= N < 2048,
-        # e.g. N=1536 and N=1792) avoid split-K reduction launches at tile_n=16,
-        # split_k=1, mma_warps=8.
-        sk = 1
     elif (
         sm121
         and n_per_cta == 16
@@ -443,29 +423,11 @@ def _tc_gemv_default_config(query, device=None):
     # Require an even chunks_per_warp (chunks_per_split % 16 == 0) for warps=8
     # so warps avoid the unpaired v4 tail loop and odd-warp 128B straddling.
     warps8_div = 16 if (sm121 and n_per_cta == 16) else 8
-    eff_w8 = effective_mxfp8_tc_gemv_warps(active_k, sk, 8)
-    sm121_short_k_wide_w8 = (
-        sm121
-        and n_per_cta == 16
-        and sk == 1
-        and query.num_tokens <= 16
-        and query.out_features >= 8192
-        and active_k < 1536
-        and eff_w8 > 4
-        and (chunks_per_split // eff_w8) >= 2
-        and (chunks_per_split // eff_w8) % 2 == 0
-    )
-    if sm121_short_k_wide_w8 or (
+    if (
         chunks_per_split > 4
         and chunks_per_split % warps8_div == 0
         and (query.num_tokens <= 16 or (device is not None and device.sm_count <= 64))
-        and not (
-            sm121
-            and n_per_cta == 16
-            and sk in (2, 4)
-            and active_k <= 2048
-            and not (active_k == 2048 and sk == 2 and query.out_features >= 4096)
-        )
+        and not (sm121 and n_per_cta == 16 and sk in (2, 4) and active_k <= 2048)
     ):
         warps = 8
     else:
@@ -964,17 +926,14 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
 
     n_per_cta = int(n_per_cta)
     n_blocks = (query.out_features + n_per_cta - 1) // n_per_cta
-    chunks = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features) // 64
+    active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
+    chunks = active_k // 64
     activation_bytes = _tc_gemv_activation_staging_bytes(query)
     sm121_dsmem = (
         device is not None and device.compute_capability == (12, 1) and n_per_cta == 16
     )
-    sm121_subwave_n32 = (
-        device is not None
-        and device.compute_capability == (12, 1)
-        and n_per_cta == 32
-        and 32 <= n_blocks < 48
-        and query.num_tokens <= 16
+    sm121_subwave_n32 = n_per_cta == 32 and _is_sm121_subwave_n32(
+        query, active_k, device
     )
     cands = []
     if n_blocks >= 48 or chunks <= 2 or sm121_subwave_n32:
@@ -1623,13 +1582,7 @@ def _tuning_parameters(query, device):
                 else 17
             )
             and query.out_features >= 512
-        ) or (
-            _is_sm121_device(device)
-            and query.num_tokens <= 16
-            and 1024 <= query.out_features < 1536
-            and tc_active_k >= 4096
-            and (tc_active_k // 64) % 16 == 0
-        )
+        ) or _is_sm121_subwave_n32(query, tc_active_k, device)
         tc_splits_32 = (
             mxfp8_a16_tc_gemv_splits(query, 32, device=device) if tc_n32_ok else ()
         )
@@ -2378,7 +2331,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=81,
+    candidate_contract_version=82,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
