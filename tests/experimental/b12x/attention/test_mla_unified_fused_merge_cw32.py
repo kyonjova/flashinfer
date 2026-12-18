@@ -369,6 +369,140 @@ def test_unified_fused_merge_and_cw32_validation_errors() -> None:
         )
 
 
+@pytest.mark.parametrize("use_fake_tensors", [False, True])
+def test_sparse_mla_decode_grid_flat_launch_zero_width_main_cpu(
+    monkeypatch: pytest.MonkeyPatch, use_fake_tensors: bool
+) -> None:
+    """Zero-width-main dual-cache decode (swa_indices shape (rows, 0)) must pack
+    valid launch arguments for both default fused_merge=False and fused_merge=True,
+    including non-contiguous mid_lse views and FakeTensor preparation mode."""
+    from contextlib import nullcontext
+
+    from b12x._lib.compile_plan import compile_only_launches
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    rows, heads, num_splits, extra_topk = 2, 16, 2, 128
+    orig_to_cute = mla_kernel._to_cute
+    recorded_tensors: list[tuple[torch.Tensor, object, int]] = []
+    recorded_calls: list[tuple[object, tuple]] = []
+
+    def _recording_to_cute(x, dtype, align=16, dynamic_layout=False):
+        recorded_tensors.append((x, dtype, align))
+        return orig_to_cute(x, dtype, align=align, dynamic_layout=dynamic_layout)
+
+    def _recording_run_compiled(prepared, args):
+        recorded_calls.append((prepared, args))
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(mla_kernel, "_to_cute", _recording_to_cute)
+    monkeypatch.setattr(mla_kernel, "run_compiled", _recording_run_compiled)
+
+    fake_ctx = FakeTensorMode() if use_fake_tensors else nullcontext()
+    compile_ctx = compile_only_launches() if use_fake_tensors else nullcontext()
+
+    with compile_ctx, fake_ctx:
+        q_all = torch.empty((rows, heads, 512), dtype=torch.bfloat16)
+        kv_flat = torch.empty((2 * 64 * 528,), dtype=torch.uint8)
+        swa_indices = torch.empty((rows, 0), dtype=torch.int32)
+        mid_out = torch.empty((rows, heads, num_splits, 512), dtype=torch.bfloat16)
+        # Non-contiguous mid_lse slice verifies as_strided((1,), (1,)).view(int32).
+        mid_lse_backing = torch.empty(
+            (rows, heads, num_splits * 2), dtype=torch.float32
+        )
+        mid_lse = mid_lse_backing[:, :, ::2]
+        assert not mid_lse.is_contiguous()
+        swa_len_t = torch.zeros((rows,), dtype=torch.int32)
+        extra_kv_flat = torch.empty((4 * 64 * 288,), dtype=torch.uint8)
+        extra_indices_t = torch.zeros((rows, extra_topk), dtype=torch.int32)
+        extra_len_t = torch.full((rows,), extra_topk, dtype=torch.int32)
+        final_out = torch.empty((rows, heads, 512), dtype=torch.bfloat16)
+        final_lse = torch.empty((rows, heads), dtype=torch.float32)
+        arrive_elems = rows * mla_kernel._UNIFIED_FUSED_MERGE_ARRIVE_STRIDE
+        split_arrive = torch.zeros((arrive_elems,), dtype=torch.int32)
+
+        common_kw = dict(
+            q_all=q_all,
+            kv_flat=kv_flat,
+            swa_indices=swa_indices,
+            mid_out=mid_out,
+            mid_lse=mid_lse,
+            swa_len_t=swa_len_t,
+            extra_kv_flat=extra_kv_flat,
+            extra_indices_t=extra_indices_t,
+            extra_len_t=extra_len_t,
+            sm_scale=512**-0.5,
+            latent_scale=1.0,
+            model_type=int(ModelType.DSV41),
+            compute_mode=int(ComputeMode.BF16),
+            scale_format=int(ScaleFormat.NVFP4_E4M3),
+            fp8_rope=False,
+            swa_page_size=64,
+            topk=0,
+            extra_topk=extra_topk,
+            num_main_chunks=0,
+            num_splits=num_splits,
+            chunks_per_split=1,
+            stride_kv_block=64 * 528,
+            pbs_extra=64,
+            stride_extra_kv_block=64 * 288,
+            grid_h_blocks=1,
+            valid_hpb=16,
+            head_block_offset=0,
+            has_extra=True,
+            per_token_len=True,
+            vector_q_override=True if use_fake_tensors else None,
+            total_h_blocks=1,
+            _prepared=object(),
+        )
+
+        # Default fused_merge=False path must not view zero-width swa_indices as (1,).
+        recorded_tensors.clear()
+        recorded_calls.clear()
+        mla_kernel._sparse_mla_decode_grid_flat_launch(**common_kw)
+        assert len(recorded_calls) == 1
+        final_lse_tensor, _, _ = recorded_tensors[-2]
+        arrive_tensor, _, arrive_align = recorded_tensors[-1]
+        assert arrive_tensor.shape == (1,)
+        assert arrive_tensor.stride() == (1,)
+        assert arrive_tensor.dtype == torch.int32
+        assert arrive_align == 4
+        if not use_fake_tensors:
+            assert arrive_tensor.data_ptr() == final_lse_tensor.data_ptr()
+            assert arrive_tensor.data_ptr() == mid_lse.data_ptr()
+
+        # Explicit fused_merge=True path with write_lse=False and write_lse=True.
+        for write_lse in (False, True):
+            recorded_tensors.clear()
+            recorded_calls.clear()
+            mla_kernel._sparse_mla_decode_grid_flat_launch(
+                **common_kw,
+                fused_merge=True,
+                write_lse=write_lse,
+                final_out=final_out,
+                final_lse=final_lse if write_lse else None,
+                split_arrive=split_arrive,
+            )
+            assert len(recorded_calls) == 1
+            out_tensor, _, _ = recorded_tensors[-3]
+            lse_tensor, _, _ = recorded_tensors[-2]
+            arrive_tensor, _, arrive_align = recorded_tensors[-1]
+            assert out_tensor is final_out
+            assert arrive_tensor.shape == (arrive_elems,)
+            assert arrive_tensor.dtype == torch.int32
+            assert arrive_align == 4
+            if write_lse:
+                assert lse_tensor is final_lse
+            else:
+                assert lse_tensor.shape == (1,)
+                assert lse_tensor.dtype == torch.float32
+            if not use_fake_tensors:
+                assert arrive_tensor.data_ptr() == split_arrive.data_ptr()
+                if not write_lse:
+                    assert lse_tensor.data_ptr() == mid_lse.data_ptr()
+
+
 def test_dual_tc_split_k_wave_selection_and_empty_row_dtype_guards() -> None:
     assert bf16_gemv.DUAL_TC_SUPPORTS_FP32_OUT_A is True
     # Backward-compatible default when sm_count is omitted.

@@ -3673,7 +3673,7 @@ def _sparse_mla_decode_grid_flat_launch(
     else:
         final_out_t = mid_out.as_strided((1,), (1,))
         final_lse_t = mid_lse.as_strided((1,), (1,))
-        arrive_t = swa_indices.as_strided((1,), (1,))
+        arrive_t = final_lse_t.view(torch.int32)
     final_out_aligned_16 = (
         (
             int(final_out_t.storage_offset()) * int(final_out_t.element_size()) % 16
