@@ -1991,18 +1991,19 @@ def _sm121_csf_default_config(
             )
             if _csf_inline_eligible(query, promoted):
                 config = promoted
-        if (
+        w4a8_inline_ok = query.quant_mode == "w4a8_mx" and (
             (
-                nvfp4
-                or (
-                    query.quant_mode == "w4a8_mx"
-                    and not _compact_n64_w4a8_query(query)
-                    and not query.prequantized_input
-                )
+                not _compact_n64_w4a8_query(query)
+                and not query.prequantized_input
+                and config.dynamic_tile_m in {16, 32}
             )
+            or config.dynamic_tile_m == 128
+        )
+        if (
+            ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= 8
-            and config.dynamic_tile_m in {16, 32}
+            and config.dynamic_tile_m is not None
             and query.routed_rows <= config.dynamic_tile_m * query.num_experts
         ):
             return replace(config, csf_inline_scales=True)
@@ -2048,7 +2049,15 @@ def _csf_default_config(query, config, device):
             result = replace(result, csf_inline_phase2=True)
         return result
     if device.compute_capability == (12, 1):
-        return _sm121_csf_default_config(query, config)
+        result = _sm121_csf_default_config(query, config)
+        if (
+            not result.csf_inline_scales
+            and query.quant_mode == "w4a8_mx"
+            and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+            and _csf_inline_phase2_eligible(query, result)
+        ):
+            result = replace(result, csf_inline_phase2=True)
+        return result
     if device.compute_capability != (12, 0):
         return config
     if config.backend == "micro" and config.nvfp4_decode_tc:
@@ -2197,12 +2206,14 @@ def _sm121_w4a8_mx_default_config(
     config: MoeDecodeConfig,
     device: DeviceIdentity | None,
 ) -> MoeDecodeConfig:
-    """Promote eligible SM121 non-CSF W4A8-MX plans to split-materialized M128.
+    """Promote eligible SM121 W4A8-MX plans to split-materialized M128.
 
     On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), the three-stage
     split-materialized W4A8-MX M128 kernels dynamically narrow active-row
     execution across 16..128 rows while streaming repacked weights once per
-    expert tile:
+    expert tile. CSF-weighted gated (``silu``/``situ``) plans join the M128
+    prefill promotion at ``num_tokens >= 1024`` while preserving prior CSF
+    defaults below 1024 tokens and for ``clamped_relu2``:
 
     - Non-compact gated W4A8-MX BF16 decode (``1 <= num_tokens <= 4``,
       ``intermediate_size >= 256``, ``hidden_size >= 1024``,
@@ -2234,7 +2245,7 @@ def _sm121_w4a8_mx_default_config(
         or device.compute_capability != (12, 1)
         or query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
-        or query.csf_inline_scales
+        or (query.csf_inline_scales and (is_clamped_relu2 or query.num_tokens < 1024))
         or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.io_dtype != "bfloat16"
         or query.output_layout != "token"
@@ -3219,6 +3230,11 @@ def _tuning_parameters(query, device):
         )
         return (mac * min_blocks) % device.sm_count == 0
 
+    def large_prefill_w4a8_guard(p):
+        if launch_query.quant_mode != "w4a8_mx" or launch_query.num_tokens < 512:
+            return True
+        return p["backend"] != "micro"
+
     return ParameterSpace.create(
         space.knobs,
         values=extra_values,
@@ -3255,6 +3271,7 @@ def _tuning_parameters(query, device):
             compact_w4a8_search,
             uniform_trellis_search,
             compact_small_sm_grid_exact,
+            large_prefill_w4a8_guard,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -3543,7 +3560,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=91,
+    candidate_contract_version=92,
     knobs=(
         Knob(
             name="backend",
