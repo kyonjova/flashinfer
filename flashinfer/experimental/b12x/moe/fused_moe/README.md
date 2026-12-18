@@ -141,7 +141,9 @@ presence-routed capacities with `64 <= routes <= min(num_experts // 2, 192)`
 default to `direct_routes=True` (with `bitmap_routes=False`) on both SM120 and
 SM121, which also enables fused route packing (`csf_route_pack`) on packed
 W4A16 plans with `csf_inline_scales=False`; SM120 keeps `groups_per_task=8` and
-`shared_exceptions=False`. On SM121, four-bit (NVFP4) scale plane pairs
+`shared_exceptions=False`. On SM121, direct-route 1-bit (MXFP4) scale plane
+pairs default to `groups_per_task=16` while 4-bit (NVFP4) and non-direct
+schedules retain `groups_per_task=8`, and four-bit (NVFP4) scale plane pairs
 additionally enable shared-memory exception staging (`shared_exceptions=True`)
 when the active expanded scale output footprint (`min(routes, num_experts)`
 experts) is at most 24 MiB.
