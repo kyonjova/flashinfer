@@ -46,16 +46,3 @@ and FlashInfer PR #4266 provenance. The fixed-order batched GEMM retains
 code derived from batch_invariant_ops, Copyright 2025 Thinking Machines Lab,
 under the MIT License (licenses/LICENSE.batch-invariant-ops.txt).
 Pinned sources and modifications: flashinfer/experimental/hc_sum_sm100/SOURCES.md.
-
-The SM120 persistent post-attention decoder megakernels
-(flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_persistent_layer.py,
-w4a8_persistent_ffn.py, trellismx_persistent_layer.py, and persistent_layer/)
-derive their fused post-attention pipeline architecture (J_WOA through J_XF),
-40x128 chunk-pipelined PCIe AllReduce overlap, 160-slice mHC and Sinkhorn-20
-stages, 16x8 MMA fragment transpose, and lock-free route-table coalescing from
-Fraser Price's persistent SM120 DeepSeek-V4.1 decoder implementation
-(src/brrr/kernels/decoder.cu, revision e23ec13ccbe2), Copyright 2026 Fraser
-Price, under Apache-2.0, rewritten into CuTe DSL and extended with 8 uniform
-warps, Push-v2 sentinels, J_PN next-layer norm fusion, inline CSF scales,
-TP3/TP2/Draft support, and TrellisMX P8 split execution.
-Source: https://huggingface.co/fraserprice/DeepSeek-4.1-Flash-1017-BRRR
