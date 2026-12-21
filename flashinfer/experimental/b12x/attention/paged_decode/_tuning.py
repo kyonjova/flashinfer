@@ -275,6 +275,13 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     consumer warps (num_stages=12, <= 64 packed query rows per CTA via
     head_splits) whenever a legal head split fits, avoiding SM12x register
     spills at 8 consumer warps.
+    For FP8 KV caches with head_dim_vo <= 128 and at least 64 KV-head work
+    items (max_batch * num_kv_heads >= 64), single-split budgets
+    (max_splits <= 1, e.g. >= 95 KV-head work items on 188-SM SM120) also run
+    unsplit to avoid allocating partial buffers and launching
+    PagedDecodeMergeKernel for one split. Non-causal high-batch decode
+    (max_batch > 12) likewise uses head_splits=1 once
+    max_batch * num_kv_heads >= 128 to avoid redundant KV reads.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     is_sm121 = _is_sm121(device)
@@ -293,7 +300,10 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
         elif query.max_batch <= 12:
             split, hs = True, 1
         else:
-            split, hs = False, 1 if is_sm121 else 2
+            split, hs = (
+                False,
+                1 if (is_sm121 or query.max_batch * query.num_kv_heads >= 128) else 2,
+            )
     elif query.window_left < 0 or (
         query.window_left >= 1024 and query.max_batch * query.num_kv_heads <= 8
     ):
@@ -325,7 +335,18 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     while stages > 2 and _stage_bytes(query, 16, stages) + 2048 > SMEM_LIMIT:
         stages -= 1
     splits = _split_budget(query, hs) if split else 1
-    if is_sm121 and split and splits <= 1:
+    if (
+        split
+        and splits <= 1
+        and (
+            is_sm121
+            or (
+                query.kv_dtype == "float8_e4m3fn"
+                and query.head_dim_vo <= 128
+                and query.max_batch * query.num_kv_heads >= 64
+            )
+        )
+    ):
         split = False
     return PagedDecodeConfig(
         split_kv=split,
