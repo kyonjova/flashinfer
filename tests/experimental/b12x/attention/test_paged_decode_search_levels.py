@@ -337,7 +337,8 @@ def test_sm120_fp8_single_split_budget_defaults_unsplit():
         cfg_other = _tuning.TUNING.default_config(q_other, DEVICE)
         assert cfg_other.split_kv is True
 
-    # Non-causal high-batch decode uses hs=2 below 128 work items and hs=1 at >= 128.
+    # Non-causal high-batch FP8 (head_dim_vo <= 128) decode uses hs=2 below 128 work
+    # items and hs=1 at >= 128, while BF16 and head_dim_vo=256 remain unchanged (hs=2).
     q_nc_low = query(
         kv_dtype="float8_e4m3fn",
         num_q_heads=16,
@@ -351,3 +352,14 @@ def test_sm120_fp8_single_split_budget_defaults_unsplit():
     assert _tuning.TUNING.default_config(q_nc_low, DEVICE).head_splits == 2
     q_nc_high = replace(q_nc_low, max_batch=64)
     assert _tuning.TUNING.default_config(q_nc_high, DEVICE).head_splits == 1
+
+    for kv_dtype, dqk, dvo in (
+        ("bfloat16", 128, 128),
+        ("float8_e4m3fn", 256, 256),
+        ("bfloat16", 256, 256),
+    ):
+        q_nc_other = replace(
+            q_nc_high, kv_dtype=kv_dtype, head_dim_qk=dqk, head_dim_vo=dvo
+        )
+        cfg_nc_other = _tuning.TUNING.default_config(q_nc_other, DEVICE)
+        assert (cfg_nc_other.split_kv, cfg_nc_other.head_splits) == (False, 2)

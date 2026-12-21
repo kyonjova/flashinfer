@@ -307,5 +307,10 @@ def test_valid_head_dim_has_distinct_and_canonical_jit_names(monkeypatch):
         assert "_d128_vd72_" in vd72_name
         assert "_d128_vd96_" in vd96_name
         assert len({default_name, vd72_name, vd96_name}) == 3
+        # valid_head_dim=None and valid_head_dim=head_dim share one in-memory cache entry.
+        assert len(observed) == 3
+        cache_info = compile_sm120_fmha_fp8_ragged_kernel.cache_info()
+        assert cache_info.misses == 3
+        assert cache_info.hits == 1
     finally:
         compile_sm120_fmha_fp8_ragged_kernel.cache_clear()

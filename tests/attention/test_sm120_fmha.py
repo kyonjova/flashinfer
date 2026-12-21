@@ -746,19 +746,28 @@ def test_sm120_ragged_invalid_lse_raises(make_lse, match):
         sm120_fmha_fp8_ragged_prefill(q, k, v, o, cu, cu, lse=make_lse(q))
 
 
-@pytest.mark.parametrize("valid_head_dim", [72, 96])
+@pytest.mark.parametrize(
+    ("head_tile", "valid_head_dim"),
+    [
+        pytest.param(128, 72, id="d128-vd72-rem8"),
+        pytest.param(128, 80, id="d128-vd80-rem16"),
+        pytest.param(128, 88, id="d128-vd88-rem24"),
+        pytest.param(128, 96, id="d128-vd96-rem0"),
+        pytest.param(256, 136, id="d256-vd136-rem8"),
+        pytest.param(256, 152, id="d256-vd152-rem24"),
+    ],
+)
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
 def test_sm120_ragged_valid_head_dim_matches_reference(
-    valid_head_dim, is_causal, out_dtype
+    head_tile, valid_head_dim, is_causal, out_dtype
 ):
     from cutlass.cute.typing import Float32, Int32
     from flashinfer.cute_dsl.attention.fmha.sm120 import (
         compile_sm120_fmha_fp8_ragged_kernel,
     )
 
-    torch.manual_seed(120 + valid_head_dim + int(is_causal))
-    head_tile = 128
+    torch.manual_seed(120 + head_tile + valid_head_dim + int(is_causal))
     Hq, Hkv = 16, 16 if not is_causal else 4
     sm_scale = 1.0 / math.sqrt(valid_head_dim)
     # Include a zero-length K/V request in the non-causal case to exercise the
@@ -774,13 +783,22 @@ def test_sm120_ragged_valid_head_dim_matches_reference(
     k_valid_parts = [_make_fp8((length, Hkv, valid_head_dim)) for length in kv_lens]
     v_valid_parts = [_make_fp8((length, Hkv, valid_head_dim)) for length in kv_lens]
 
-    # Fill padded columns [valid_head_dim, head_tile) with non-zero finite FP8
-    # values to verify Q masking and bounded output writes.
-    def _pad_with_nonzero(parts, heads):
+    # Fill padded columns [valid_head_dim, head_tile) with alternating FP8 E4M3FN
+    # NaN bytes (0x7F and 0xFF) in Q, K, and V to verify NaN-safe tail masking
+    # across both mma_qk (head_tile=256) and mma_qk_single_buffer (head_tile=128).
+    def _pad_with_nan(parts, heads):
         total = sum(p.shape[0] for p in parts)
-        padded = torch.full(
-            (total, heads, head_tile), 2.0, device="cuda", dtype=torch.float8_e4m3fn
+        tail_width = head_tile - valid_head_dim
+        nan_pattern = torch.tensor(
+            [0x7F if i % 2 == 0 else 0xFF for i in range(tail_width)],
+            device="cuda",
+            dtype=torch.uint8,
         )
+        padded_u8 = torch.empty(
+            (total, heads, head_tile), device="cuda", dtype=torch.uint8
+        )
+        padded_u8[:, :, valid_head_dim:] = nan_pattern
+        padded = padded_u8.view(torch.float8_e4m3fn)
         offset = 0
         for part in parts:
             n = part.shape[0]
@@ -789,9 +807,9 @@ def test_sm120_ragged_valid_head_dim_matches_reference(
                 offset += n
         return padded
 
-    q = _pad_with_nonzero(q_valid_parts, Hq)
-    k = _pad_with_nonzero(k_valid_parts, Hkv)
-    v = _pad_with_nonzero(v_valid_parts, Hkv)
+    q = _pad_with_nan(q_valid_parts, Hq)
+    k = _pad_with_nan(k_valid_parts, Hkv)
+    v = _pad_with_nan(v_valid_parts, Hkv)
 
     total_q = sum(q_lens)
     canary_elems = 64
@@ -892,12 +910,16 @@ def test_sm120_ragged_valid_head_dim_matches_reference(
     expected_lse = torch.cat(ref_lses, dim=0)
 
     if not is_causal:
-        # Zero-KV request rows must be exact zero with -inf LSE.
+        # Zero-KV request rows must be exact zero with -inf LSE; all other rows finite.
         n0 = q_lens[0]
+        assert torch.isfinite(o).all()
         assert torch.equal(o[:n0], torch.zeros_like(o[:n0]))
         assert torch.isneginf(lse[:n0]).all()
+        assert torch.isfinite(lse[n0:]).all()
         torch.testing.assert_close(o[n0:], expected_o[n0:], **_tol(out_dtype))
         torch.testing.assert_close(lse[n0:], expected_lse[n0:], atol=2e-3, rtol=2e-3)
     else:
+        assert torch.isfinite(o).all()
+        assert torch.isfinite(lse).all()
         torch.testing.assert_close(o, expected_o, **_tol(out_dtype))
         torch.testing.assert_close(lse, expected_lse, atol=2e-3, rtol=2e-3)

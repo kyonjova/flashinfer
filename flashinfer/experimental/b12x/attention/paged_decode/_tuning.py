@@ -279,8 +279,8 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     items (max_batch * num_kv_heads >= 64), single-split budgets
     (max_splits <= 1, e.g. >= 95 KV-head work items on 188-SM SM120) also run
     unsplit to avoid allocating partial buffers and launching
-    PagedDecodeMergeKernel for one split. Non-causal high-batch decode
-    (max_batch > 12) likewise uses head_splits=1 once
+    PagedDecodeMergeKernel for one split. Non-causal high-batch FP8 decode
+    (max_batch > 12, head_dim_vo <= 128) likewise uses head_splits=1 once
     max_batch * num_kv_heads >= 128 to avoid redundant KV reads.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
@@ -302,7 +302,16 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
         else:
             split, hs = (
                 False,
-                1 if (is_sm121 or query.max_batch * query.num_kv_heads >= 128) else 2,
+                1
+                if (
+                    is_sm121
+                    or (
+                        query.kv_dtype == "float8_e4m3fn"
+                        and query.head_dim_vo <= 128
+                        and query.max_batch * query.num_kv_heads >= 128
+                    )
+                )
+                else 2,
             )
     elif query.window_left < 0 or (
         query.window_left >= 1024 and query.max_batch * query.num_kv_heads <= 8
