@@ -422,6 +422,19 @@ def _tc_gemv_default_config(query, device=None):
         sm121
         and n_per_cta == 16
         and 2 in splits
+        and active_k in (1024, 1280)
+        and 256 <= n_blocks <= 1536
+        and query.num_tokens <= 16
+    ):
+        # Wide short-K projections (4096 <= N <= 24576, K in {1024, 1280},
+        # M <= 16) pair split_k=2 with automatic SM121 DSMEM cluster reduction
+        # and even 256-bit v8 weight loads (eff_warps=4 at K=1024, eff_warps=5
+        # via mma_warps=8 at K=1280).
+        sk = 2
+    elif (
+        sm121
+        and n_per_cta == 16
+        and 2 in splits
         and active_k >= 2048
         and n_blocks >= 64
         # On SM121 small-N/moderate-K decode (M <= 16), split_k=1 avoids the
@@ -506,6 +519,12 @@ def _tc_gemv_default_config(query, device=None):
                 and chunks_per_split == 12
                 and 96 <= n_blocks <= 384
                 and query.num_tokens <= 24
+            )
+            or (
+                sk == 2
+                and active_k == 1280
+                and 256 <= n_blocks <= 1536
+                and query.num_tokens <= 16
             )
         )
     ):
