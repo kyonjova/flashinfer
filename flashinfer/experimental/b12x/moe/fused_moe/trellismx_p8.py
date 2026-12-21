@@ -93,7 +93,6 @@ from b12x.preparation.types import (
 )
 
 from b12x.moe._shared.p8.launch import (
-    P8_MAX_DIRECT_TOKENS,
     P8LaunchConfig,
     default_rp2_stride,
 )
@@ -103,6 +102,7 @@ from b12x.moe._shared.p8.plan import (
     launch_spec,
     p8_capacity_scratch_nbytes,
     supports_grouped_m16_1plane,
+    validate_direct_arm_request,
 )
 from b12x.moe._shared.p8.rates import (
     decode_csf_block_payload_expert_chunk,
@@ -2148,6 +2148,8 @@ class TrellisMxP8Query:
 
 #: Largest token count where preparation races the RP2 direct arm against the
 #: grouped arm when the runtime's serving ``direct_tokens`` cutoff is smaller.
+#: Caps the search and compile budget to the small-M crossover band (``M <= 32``);
+#: larger batches can still select ``arm="direct"`` via an explicit config override.
 _P8_DIRECT_ARM_RACE_MAX_TOKENS = 32
 
 #: The launch axes a P8 capacity races, at their policy values. ``parameters``
@@ -2417,39 +2419,22 @@ def _validate_p8_config(query, config, device) -> None:
     if config.backend != P8_BACKEND:
         raise ValueError(f"unsupported moe.decode backend {config.backend!r}")
     if config.arm == "direct":
-        if int(query.direct_tokens) <= 0:
-            raise ValueError(
-                "arm='direct' requires small_m_scheduler enabled (direct_tokens > 0)"
-            )
-        if int(query.num_tokens) > P8_MAX_DIRECT_TOKENS:
-            raise ValueError(
-                f"arm='direct' supports at most {P8_MAX_DIRECT_TOKENS} tokens; "
-                f"got {int(query.num_tokens)}"
-            )
-        if int(query.num_tokens) > 1 and int(query.direct_tokens) <= 1:
-            raise ValueError(
-                "arm='direct' for num_tokens > 1 requires RP2 direct support "
-                "(direct_tokens > 1)"
-            )
-        if (
-            int(query.top_k) <= 0
-            or int(query.hidden_size) % 512 != 0
-            or int(query.intermediate_size) % 128 != 0
-        ):
-            raise ValueError(
-                "arm='direct' requires top_k > 0, hidden_size % 512 == 0, "
-                "and intermediate_size % 128 == 0"
-            )
-        routed = int(query.num_tokens) * int(query.top_k)
-    elif config.arm == "grouped":
-        routed = 0
-    else:
-        routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
-    if routed and config.rp2_stride <= routed:
-        raise ValueError(
-            f"the RP2 carrier stride {config.rp2_stride} must exceed the {routed} "
-            "routed rows of a direct call"
+        validate_direct_arm_request(
+            rows=int(query.num_tokens),
+            small_m_scheduler=int(query.direct_tokens) > 0,
+            rp2_enabled=int(query.direct_tokens) > 1,
+            rp2_stride=int(config.rp2_stride),
+            topk=int(query.top_k),
+            hidden=int(query.hidden_size),
+            intermediate=int(query.intermediate_size),
         )
+    elif config.arm == "auto":
+        routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
+        if routed and config.rp2_stride <= routed:
+            raise ValueError(
+                f"the RP2 carrier stride {config.rp2_stride} must exceed the {routed} "
+                "routed rows of a direct call"
+            )
     if int(query.mac_pin) and config.mac:
         raise ValueError(
             f"the runtime pins its resident-grid cap to {int(query.mac_pin)}; a "

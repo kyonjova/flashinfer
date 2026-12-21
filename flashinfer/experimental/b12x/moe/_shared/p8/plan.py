@@ -35,6 +35,7 @@ __all__ = [
     "select_arm",
     "supports_grouped_m16_1plane",
     "use_fp16_route_output",
+    "validate_direct_arm_request",
 ]
 
 P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE = 256
@@ -284,6 +285,56 @@ def launch_spec(
     )
 
 
+def validate_direct_arm_request(
+    *,
+    rows: int,
+    small_m_scheduler: bool,
+    rp2_enabled: bool,
+    rp2_stride: int,
+    topk: int,
+    hidden: int | None = None,
+    intermediate: int | None = None,
+) -> None:
+    """Validate preconditions for forcing ``arm="direct"`` on ``rows`` tokens.
+
+    Shared by :func:`select_arm` (runtime/planning path) and
+    ``P8_TUNING.validate_config`` so planner and runtime guard rails stay aligned.
+    """
+
+    rows = int(rows)
+    if rows < 1:
+        raise ValueError(f"arm='direct' requires at least one row; got {rows}")
+    if not small_m_scheduler:
+        raise ValueError("arm='direct' requires small_m_scheduler=True")
+    if rows > P8_MAX_DIRECT_TOKENS:
+        raise ValueError(
+            f"arm='direct' supports at most {P8_MAX_DIRECT_TOKENS} rows; got {rows}"
+        )
+    if rows > 1 and not rp2_enabled:
+        raise ValueError(
+            f"arm='direct' for {rows} rows requires down_remainder='rp2' "
+            "(p8_input_rowpack=True)"
+        )
+    if int(topk) <= 0:
+        raise ValueError(f"arm='direct' requires top_k > 0; got {int(topk)}")
+    if hidden is not None and int(hidden) % 512 != 0:
+        raise ValueError(
+            f"arm='direct' requires hidden_size % 512 == 0; got {int(hidden)}"
+        )
+    if intermediate is not None and int(intermediate) % 128 != 0:
+        raise ValueError(
+            "arm='direct' requires intermediate_size % 128 == 0; "
+            f"got {int(intermediate)}"
+        )
+    if rp2_enabled:
+        routed = rows * int(topk)
+        if int(rp2_stride) <= routed:
+            raise ValueError(
+                f"the RP2 carrier stride {int(rp2_stride)} must exceed the {routed} "
+                "routed rows of a direct call"
+            )
+
+
 def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     """``(materialized, small_m)`` for a launch of ``rows`` rows.
 
@@ -292,10 +343,10 @@ def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     ``spec.rp2_direct_max_tokens``, and the grouped arm owns the rest.
     ``spec.arm == "direct"`` selects the RP2 direct arm up to
     ``P8_MAX_DIRECT_TOKENS`` rows (requiring ``small_m_scheduler`` and, above
-    one row, ``p8_input_rowpack``); ``spec.arm == "grouped"`` selects the
-    grouped arm. A full-coupled runtime runs the split materialized kernels
-    either way, the identity-boundary runtime the monolithic ones, and
-    ``force_materialized`` overrides the latter.
+    one row, ``p8_input_rowpack`` with non-overlapping ``rp2_stride``);
+    ``spec.arm == "grouped"`` selects the grouped arm. A full-coupled runtime
+    runs the split materialized kernels either way, the identity-boundary
+    runtime the monolithic ones, and ``force_materialized`` overrides the latter.
     """
 
     rows = int(rows)
@@ -304,17 +355,15 @@ def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     if spec.arm == "grouped":
         small_m = False
     elif spec.arm == "direct":
-        if not spec.small_m_scheduler:
-            raise ValueError("arm='direct' requires small_m_scheduler=True")
-        if rows > P8_MAX_DIRECT_TOKENS:
-            raise ValueError(
-                f"arm='direct' supports at most {P8_MAX_DIRECT_TOKENS} rows; got {rows}"
-            )
-        if rows > 1 and not spec.p8_input_rowpack:
-            raise ValueError(
-                f"arm='direct' for {rows} rows requires down_remainder='rp2' "
-                "(p8_input_rowpack=True)"
-            )
+        validate_direct_arm_request(
+            rows=rows,
+            small_m_scheduler=bool(spec.small_m_scheduler),
+            rp2_enabled=bool(spec.p8_input_rowpack),
+            rp2_stride=int(spec.rp2_stride),
+            topk=int(spec.topk),
+            hidden=int(spec.hidden),
+            intermediate=int(spec.intermediate),
+        )
         small_m = True
     else:
         small_m = bool(spec.small_m_scheduler) and (

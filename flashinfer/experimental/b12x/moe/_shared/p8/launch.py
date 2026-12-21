@@ -136,8 +136,8 @@ class P8LaunchConfig:
         missing = expected - keys - optional
         if extra or missing:
             raise ValueError(
-                "P8 launch config fields must be exactly "
-                f"{sorted(expected)}; got {sorted(payload)}"
+                "P8 launch config fields must match "
+                f"{sorted(expected)} (with 'arm' optional); got {sorted(payload)}"
             )
         kwargs = {name: payload[name] for name in keys}
         kwargs.setdefault("arm", "auto")

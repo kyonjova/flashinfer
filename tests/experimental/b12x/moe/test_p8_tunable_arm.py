@@ -135,13 +135,13 @@ def test_p8_launch_config_arm_validation_and_round_trip() -> None:
         with pytest.raises(TypeError, match="P8 launch axis arm must be a string"):
             P8LaunchConfig(arm=bad)  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="P8 launch config fields must be"):
+    with pytest.raises(ValueError, match="optional"):
         P8LaunchConfig.from_config(
             FrozenMapping({**P8LaunchConfig.serving().to_dict(), "extra": 1})
         )
     missing_mac = P8LaunchConfig.serving().to_dict()
     missing_mac.pop("mac")
-    with pytest.raises(ValueError, match="P8 launch config fields must be"):
+    with pytest.raises(ValueError, match="optional"):
         P8LaunchConfig.from_config(FrozenMapping(missing_mac))
 
 
@@ -196,6 +196,13 @@ def test_plan_select_arm_and_capacity_declaration() -> None:
 
     with pytest.raises(ValueError, match=f"at most {P8_MAX_DIRECT_TOKENS}"):
         select_arm(direct_spec_32, P8_MAX_DIRECT_TOKENS + 1)
+
+    # select_arm enforces non-overlapping rp2_stride for direct P8NativeTPMoE callers too.
+    with pytest.raises(ValueError, match="RP2 carrier stride 192 must exceed the 192"):
+        select_arm(direct_spec_24, 32)
+    narrow_stride_spec = launch_spec(spec, P8LaunchConfig(arm="direct", rp2_stride=128))
+    with pytest.raises(ValueError, match="RP2 carrier stride 128 must exceed the 774"):
+        select_arm(narrow_stride_spec, 129)
 
 
 def test_parameter_space_crossover_band_disjoint_union_and_stride_scaling() -> None:
@@ -300,13 +307,20 @@ def test_default_config_and_full_space_invariants() -> None:
                                     assert {c.arm for c in choices} == {"auto"}
 
     # validate_config rejects invalid direct overrides and accepts legal grouped overrides.
-    with pytest.raises(ValueError, match="small_m_scheduler enabled"):
+    for bad_tokens in (0, -1):
+        with pytest.raises(ValueError, match="at least one row"):
+            P8_TUNING.validate_config(
+                _make_query(num_tokens=bad_tokens, direct_tokens=16),
+                P8LaunchConfig(arm="direct"),
+                _SM121_48,
+            )
+    with pytest.raises(ValueError, match="small_m_scheduler=True"):
         P8_TUNING.validate_config(
             _make_query(num_tokens=8, direct_tokens=0),
             P8LaunchConfig(arm="direct"),
             _SM121_48,
         )
-    with pytest.raises(ValueError, match="RP2 direct support"):
+    with pytest.raises(ValueError, match="p8_input_rowpack=True"):
         P8_TUNING.validate_config(
             _make_query(num_tokens=4, direct_tokens=1),
             P8LaunchConfig(arm="direct"),
@@ -765,3 +779,242 @@ def test_p8_tunable_arm_end_to_end_autotuner_race_cuda(tmp_path) -> None:
             win_out.float().flatten(), ref_out.float().flatten(), dim=0
         ).item()
         assert cos >= 0.9985, (plan.selection.config, cos)
+
+
+def test_p8_direct_cooperative_phase0_grid_stride_mac1_cuda() -> None:
+    """Cooperative direct-arm Phase 0 handles M*top_k > frontend_clusters*192 (mac=1).
+
+    At M=32, top_k=8 with direct_tile_m=32 (which takes the cooperative
+    MoEDynamicKernelBackend Phase-0 path instead of standalone P8DecodePrologueRP2Kernel)
+    and mac=1 (frontend_clusters=1, flat_stride=192 < total_pairs=256), Phase 0 must
+    grid-stride across all 256 routes so tokens 24..31 are populated and token 0 is not
+    clobbered by dropped routes.
+    """
+    dev = _require_sm12x()
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        P8TensorSource,
+        compile_p8_programs,
+    )
+    from tests.experimental.b12x.moe.test_sm121_trellismx_p8_defaults import (
+        _build_per_expert_csf_sidecar,
+    )
+
+    experts, hidden, intermediate, topk, tokens = 64, 2048, 512, 8, 32
+    rates = ("k2", "p25", "k3", "k4")
+    tensors, metadata = _build_per_expert_csf_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        rates_order=rates,
+        alphabet="e4m3",
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=False,
+        rp2_direct_max_tokens=16,
+    )
+    rt = P8NativeTPMoE(
+        P8TensorSource(tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+
+    cfg_direct = P8LaunchConfig(
+        arm="direct",
+        direct_tile_m=32,
+        rp2_stride=default_rp2_stride(tokens * topk),
+        mac=1,
+    )
+    cfg_grouped = P8LaunchConfig(arm="grouped")
+    assert cfg_direct.rp2_stride == 320
+    assert select_arm(rt.launch_spec(cfg_direct), tokens) == (True, True)
+    assert select_arm(rt.launch_spec(cfg_grouped), tokens) == (True, False)
+
+    for cfg in (cfg_direct, cfg_grouped):
+        progs = compile_p8_programs(
+            rt.launch_spec(cfg), tokens, torch.cuda.current_device()
+        )
+        rt.install_compiled_programs(progs, tokens, cfg)
+
+    torch.manual_seed(7032)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+    ids = (
+        torch.stack([torch.randperm(experts, device=dev)[:topk] for _ in range(tokens)])
+        .to(torch.int32)
+        .contiguous()
+    )
+    w = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    ).contiguous()
+    (sp_direct,) = rt.scratch_specs(dev, tokens, cfg_direct)
+    (sp_grouped,) = rt.scratch_specs(dev, tokens, cfg_grouped)
+    out_direct = torch.full(
+        (tokens, hidden), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    out_grouped = torch.full(
+        (tokens, hidden), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    rt(
+        x,
+        w,
+        ids,
+        out_direct,
+        scratch=torch.full((sp_direct.nbytes,), 0x5A, dtype=torch.uint8, device=dev),
+        config=cfg_direct,
+    )
+    rt(
+        x,
+        w,
+        ids,
+        out_grouped,
+        scratch=torch.full((sp_grouped.nbytes,), 0x5A, dtype=torch.uint8, device=dev),
+        config=cfg_grouped,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_direct).all(), "non-finite direct output at M=32 mac=1"
+    assert torch.isfinite(out_grouped).all(), "non-finite grouped output at M=32"
+    # Verify every token individually, especially token 0 (previously clobbered) and
+    # tokens 24..31 (routes 192..255, previously dropped by single-pass Phase 0).
+    for tok in range(tokens):
+        cos_tok = torch.nn.functional.cosine_similarity(
+            out_direct[tok].float(), out_grouped[tok].float(), dim=0
+        ).item()
+        assert cos_tok >= 0.998, f"token {tok} cosine={cos_tok:.6f}"
+
+
+def test_p8_tunable_arm_direct_override_plan_m32_cuda() -> None:
+    """Direct-arm Plan override at M=32 materializes, sizes rp2_stride=256 scratch, and matches auto."""
+    dev = _require_sm12x()
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.p8.p8_native_kernel import P8NativeTPMoE, P8TensorSource
+    from b12x.moe.fused_moe import trellismx
+    from b12x.moe.fused_moe.trellismx_p8 import attach_trellismx_p8_runtime
+    from tests.experimental.b12x.moe.test_sm121_trellismx_p8_defaults import (
+        _build_per_expert_csf_sidecar,
+    )
+
+    experts, hidden, intermediate, topk, tokens = 128, 2048, 512, 6, 32
+    rates = ("k2", "p25", "k3", "k4")
+    host_tensors, metadata = _build_per_expert_csf_sidecar(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        rates_order=rates,
+        alphabet="e2m1",
+    )
+    dev_tensors = {name: t.to(dev) for name, t in host_tensors.items()}
+    prepared = trellismx.prepare_trellismx_experts(
+        dev_tensors,
+        metadata,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        top_k=topk,
+        device=dev,
+    )
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+        csf_inline_scales=True,
+        rp2_direct_max_tokens=16,
+    )
+    runtime = P8NativeTPMoE(
+        P8TensorSource(host_tensors, metadata),
+        device=dev,
+        tp_rank=0,
+        world_size=2,
+        layer=0,
+        topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        options=opts,
+    )
+    attached = attach_trellismx_p8_runtime(prepared, runtime)
+
+    cap = moe.ExecutionCapacity(
+        max_tokens=tokens,
+        top_k=topk,
+        route_num_experts=0,
+        warmup_token_counts=(),
+    )
+    direct_override = P8LaunchConfig(
+        arm="direct",
+        fc1_warps=8,
+        rp2_stride=default_rp2_stride(tokens * topk),
+    )
+    assert direct_override.rp2_stride == 256
+    direct_plan = moe.plan_execution(
+        experts=attached,
+        capacity=cap,
+        override=direct_override,
+    )
+    auto_plan = moe.plan_execution(
+        experts=attached,
+        capacity=cap,
+        override=P8LaunchConfig(arm="auto"),
+    )
+    assert direct_plan.scratch_specs() == runtime.scratch_specs(
+        runtime.device, tokens, direct_override
+    )
+
+    torch.manual_seed(8032)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16) * 0.25
+    ids = (
+        torch.stack([torch.randperm(experts, device=dev)[:topk] for _ in range(tokens)])
+        .to(torch.int32)
+        .contiguous()
+    )
+    w = torch.softmax(
+        torch.randn(tokens, topk, device=dev, dtype=torch.float32), dim=-1
+    ).contiguous()
+
+    direct_out = torch.full(
+        (tokens, hidden), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    auto_out = torch.full(
+        (tokens, hidden), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    direct_binding = moe.bind(
+        direct_plan,
+        a=x,
+        topk_ids=ids,
+        topk_weights=w,
+        output=direct_out,
+        scratch=tuple(
+            torch.full(spec.shape, 0x5A, dtype=spec.dtype, device=dev)
+            for spec in direct_plan.scratch_specs()
+        ),
+        input_scales_static=True,
+    )
+    auto_binding = moe.bind(
+        auto_plan,
+        a=x,
+        topk_ids=ids,
+        topk_weights=w,
+        output=auto_out,
+        scratch=tuple(
+            torch.full(spec.shape, 0x5A, dtype=spec.dtype, device=dev)
+            for spec in auto_plan.scratch_specs()
+        ),
+        input_scales_static=True,
+    )
+    moe.run(binding=direct_binding)
+    moe.run(binding=auto_binding)
+    torch.cuda.synchronize()
+    assert direct_plan.selection.config == direct_override
+    assert auto_plan.selection.config == P8LaunchConfig(arm="auto")
+
+    assert torch.isfinite(direct_out).all() and torch.isfinite(auto_out).all()
+    cos = torch.nn.functional.cosine_similarity(
+        direct_out.float().flatten(), auto_out.float().flatten(), dim=0
+    ).item()
+    assert cos >= 0.9985, f"M=32 Plan direct override cosine={cos:.6f}"
