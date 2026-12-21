@@ -92,7 +92,11 @@ from b12x.preparation.types import (
     _CompositePlan,
 )
 
-from b12x.moe._shared.p8.launch import P8LaunchConfig, default_rp2_stride
+from b12x.moe._shared.p8.launch import (
+    P8_MAX_DIRECT_TOKENS,
+    P8LaunchConfig,
+    default_rp2_stride,
+)
 from b12x.moe._shared.p8.p8_coupled_scales import packed_boundary_views
 from b12x.moe._shared.p8.plan import (
     P8ProgramSpec,
@@ -2142,10 +2146,15 @@ class TrellisMxP8Query:
     )
 
 
+#: Largest token count where preparation races the RP2 direct arm against the
+#: grouped arm when the runtime's serving ``direct_tokens`` cutoff is smaller.
+_P8_DIRECT_ARM_RACE_MAX_TOKENS = 32
+
 #: The launch axes a P8 capacity races, at their policy values. ``parameters``
 #: widens the axes that can change the call a capacity is measured at.
 _P8_KNOBS = (
     Knob(name="backend", values=(P8_BACKEND,)),
+    Knob(name="arm", values=("auto",), binding=ParameterBinding.COMPILE),
     Knob(
         name="direct_tile_m",
         values=(0,),
@@ -2280,20 +2289,35 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     """The launch configurations one capacity races.
 
     The direct arm's axes are raced when the capacity's own call lands on that
-    arm; otherwise they keep their serving values, because a race measures the
-    capacity's token count and those axes cannot change it there. The grouped
-    tile races the policy against one alternative, which is the other tile the
-    kernels accept for that row count. A runtime that pins its resident-grid cap
-    keeps the cap axis at ``0`` (the runtime's own cap), because a raced cap
-    could not change what such a runtime launches.
+    arm. In the crossover band above ``direct_tokens`` up to
+    ``_P8_DIRECT_ARM_RACE_MAX_TOKENS`` (when the runtime supports multi-token
+    RP2 direct), preparation also races ``arm="direct"`` against ``arm="auto"``
+    (grouped), keeping each arm's inactive axes pinned to their serving values
+    so the search space stays a disjoint union rather than a cartesian product.
+    The grouped tile races the policy against one alternative, which is the
+    other tile the kernels accept for that row count. A runtime that pins its
+    resident-grid cap keeps the cap axis at ``0`` (the runtime's own cap),
+    because a raced cap could not change what such a runtime launches.
     """
 
-    direct = 0 < int(query.num_tokens) <= int(query.direct_tokens)
+    tokens = int(query.num_tokens)
+    direct_tokens = int(query.direct_tokens)
+    top_k = int(query.top_k)
+    direct = 0 < tokens <= direct_tokens
+    race_direct_arm = bool(
+        not direct
+        and direct_tokens > 1
+        and 1 < tokens <= _P8_DIRECT_ARM_RACE_MAX_TOKENS
+        and top_k > 0
+        and int(query.hidden_size) % 512 == 0
+        and int(query.intermediate_size) % 128 == 0
+    )
+    direct_capable = direct or race_direct_arm
     grouped_m32_supported = _query_grouped_m32_supported(query)
     if direct or int(query.grouped_tile_pin) or not grouped_m32_supported:
         grouped_tiles: tuple[int, ...] = (0,)
     else:
-        grouped_tile = 32 if int(query.num_tokens) > 256 else 64
+        grouped_tile = 32 if tokens > 256 else 64
         grouped_tiles = (0, grouped_tile)
     macs = (
         (0,)
@@ -2301,32 +2325,71 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
         else _mac_ladder(0 if device is None else device.sm_count)
     )
     top = macs[-1]
-    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
-    default_stride = default_rp2_stride(routed)
-    rp2_strides = (
-        (192, 128) if (direct and default_stride == 192) else (default_stride,)
-    )
+    auto_routed = min(tokens, direct_tokens) * top_k
+    default_stride = default_rp2_stride(auto_routed)
+    direct_routed = tokens * top_k
+    direct_default_stride = default_rp2_stride(direct_routed)
+
+    if direct:
+        arms: tuple[str, ...] = ("auto",)
+        rp2_strides: tuple[int, ...] = (
+            (192, 128) if default_stride == 192 else (default_stride,)
+        )
+    elif race_direct_arm:
+        arms = ("auto", "direct")
+        rp2_strides = (
+            (default_stride,)
+            if direct_default_stride == default_stride
+            else (default_stride, direct_default_stride)
+        )
+    else:
+        arms = ("auto",)
+        rp2_strides = (default_stride,)
 
     def stride_fits(assignment) -> bool:
         # A direct call's high and residual carriers must not overlap.
-        return routed <= 0 or assignment["rp2_stride"] > routed
+        if assignment["arm"] == "direct":
+            return assignment["rp2_stride"] > direct_routed
+        return auto_routed <= 0 or assignment["rp2_stride"] > auto_routed
+
+    def arm_axes_consistent(assignment) -> bool:
+        # Keep inactive arm axes pinned in the crossover band so direct and
+        # grouped candidates do not form a cross product.
+        if not race_direct_arm:
+            return True
+        if assignment["arm"] == "direct":
+            return (
+                assignment["grouped_tile_m"] == 0
+                and assignment["rp2_stride"] == direct_default_stride
+            )
+        return (
+            assignment["direct_tile_m"] == 0
+            and assignment["fc1_pipeline_stages"] == 2
+            and assignment["fc1_warps"] == 4
+            and assignment["rp2_stride"] == default_stride
+        )
 
     return ParameterSpace.create(
         _P8_KNOBS,
         values={
             "backend": (P8_BACKEND,),
+            "arm": arms,
             "direct_tile_m": (
                 (0, 32)
-                if (direct and not query.csf_inline_scales and query.alphabet == "e4m3")
+                if (
+                    direct_capable
+                    and not query.csf_inline_scales
+                    and query.alphabet == "e4m3"
+                )
                 else (0,)
             ),
             "grouped_tile_m": grouped_tiles,
-            "fc1_pipeline_stages": (2, 3) if direct else (2,),
-            "fc1_warps": (4, 8) if direct else (4,),
+            "fc1_pipeline_stages": (2, 3) if direct_capable else (2,),
+            "fc1_warps": (4, 8) if direct_capable else (4,),
             "rp2_stride": rp2_strides,
             "mac": macs,
         },
-        predicates=(stride_fits,),
+        predicates=(stride_fits, arm_axes_consistent),
         efficiency_predicates=(
             # The serving grid policy and the full residency bound; the audit
             # effort races every rung between them.
@@ -2353,7 +2416,35 @@ def _validate_p8_config(query, config, device) -> None:
         raise TypeError("config must be a P8LaunchConfig")
     if config.backend != P8_BACKEND:
         raise ValueError(f"unsupported moe.decode backend {config.backend!r}")
-    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
+    if config.arm == "direct":
+        if int(query.direct_tokens) <= 0:
+            raise ValueError(
+                "arm='direct' requires small_m_scheduler enabled (direct_tokens > 0)"
+            )
+        if int(query.num_tokens) > P8_MAX_DIRECT_TOKENS:
+            raise ValueError(
+                f"arm='direct' supports at most {P8_MAX_DIRECT_TOKENS} tokens; "
+                f"got {int(query.num_tokens)}"
+            )
+        if int(query.num_tokens) > 1 and int(query.direct_tokens) <= 1:
+            raise ValueError(
+                "arm='direct' for num_tokens > 1 requires RP2 direct support "
+                "(direct_tokens > 1)"
+            )
+        if (
+            int(query.top_k) <= 0
+            or int(query.hidden_size) % 512 != 0
+            or int(query.intermediate_size) % 128 != 0
+        ):
+            raise ValueError(
+                "arm='direct' requires top_k > 0, hidden_size % 512 == 0, "
+                "and intermediate_size % 128 == 0"
+            )
+        routed = int(query.num_tokens) * int(query.top_k)
+    elif config.arm == "grouped":
+        routed = 0
+    else:
+        routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
     if routed and config.rp2_stride <= routed:
         raise ValueError(
             f"the RP2 carrier stride {config.rp2_stride} must exceed the {routed} "
@@ -2388,7 +2479,8 @@ def _validate_p8_config(query, config, device) -> None:
 P8_TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=39,
-    config_schema_version=32,
+    config_schema_version=33,
+    candidate_contract_version=2,
     query_fields=frozenset(field.name for field in fields(TrellisMxP8Query)),
     config_fields=frozenset(field.name for field in fields(P8LaunchConfig)),
     encode_query=lambda query: {

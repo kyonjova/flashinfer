@@ -11,7 +11,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .launch import P8LaunchConfig, default_rp2_stride
+from .launch import (
+    P8_ARM_MODES,
+    P8_MAX_DIRECT_TOKENS,
+    P8LaunchConfig,
+    default_rp2_stride,
+)
 from .rates import max_tile_u32, normalize_rate_set, rate_set_bits
 from .scratch import p8_launch_layout, use_small_m
 from .tile_policy import select_tile
@@ -79,8 +84,10 @@ class P8ProgramSpec:
     p8_input_rowpack: bool
     p8_epi_par: bool
     fc1_tile_n: int
-    #: Launch axes (``P8LaunchConfig``): the tile of each arm, the direct
-    #: carrier stride, the direct arm's FC1 schedule and the resident-grid cap.
+    #: Launch axes (``P8LaunchConfig``): the execution-arm override, the tile of
+    #: each arm, the direct carrier stride, the direct arm's FC1 schedule and
+    #: the resident-grid cap.
+    arm: str = "auto"
     rp2_direct_tile_m: int
     grouped_tile_m: int
     rp2_stride: int
@@ -111,6 +118,10 @@ class P8ProgramSpec:
         resolved_bits = (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
         object.__setattr__(self, "rate_set", normalized)
         object.__setattr__(self, "trellis_bits", resolved_bits)
+        if type(self.arm) is not str or self.arm not in P8_ARM_MODES:
+            raise ValueError(f"P8 arm must be one of {P8_ARM_MODES}; got {self.arm!r}")
+        if self.arm == "direct" and not self.small_m_scheduler:
+            raise ValueError("arm='direct' requires small_m_scheduler=True")
         if self.small_m_scheduler and normalized == ("k2",):
             raise ValueError(
                 "uniform rate_set=('k2',) is unsupported with small_m_scheduler=True; "
@@ -264,6 +275,7 @@ def launch_spec(
         )
     return replace(
         spec,
+        arm=config.arm,
         rp2_direct_tile_m=config.direct_tile_m,
         grouped_tile_m=spec.grouped_tile_m or config.grouped_tile_m,
         rp2_stride=config.rp2_stride,
@@ -275,9 +287,13 @@ def launch_spec(
 def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     """``(materialized, small_m)`` for a launch of ``rows`` rows.
 
-    The small-M owner is the historical M1 arm; RP2's direct kernels extend it
-    to every row count up to the speculative-verify limit, and the grouped arm
-    owns the rest. A full-coupled runtime runs the split materialized kernels
+    Under ``spec.arm == "auto"``, the small-M owner is the historical M1 arm,
+    RP2's direct kernels extend it to every row count up to
+    ``spec.rp2_direct_max_tokens``, and the grouped arm owns the rest.
+    ``spec.arm == "direct"`` selects the RP2 direct arm up to
+    ``P8_MAX_DIRECT_TOKENS`` rows (requiring ``small_m_scheduler`` and, above
+    one row, ``p8_input_rowpack``); ``spec.arm == "grouped"`` selects the
+    grouped arm. A full-coupled runtime runs the split materialized kernels
     either way, the identity-boundary runtime the monolithic ones, and
     ``force_materialized`` overrides the latter.
     """
@@ -285,10 +301,26 @@ def select_arm(spec: P8ProgramSpec, rows: int) -> tuple[bool, bool]:
     rows = int(rows)
     if rows < 1:
         raise ValueError(f"a P8 launch has at least one row; got {rows}")
-    small_m = bool(spec.small_m_scheduler) and (
-        use_small_m(True, rows)
-        or (spec.p8_input_rowpack and rows <= spec.rp2_direct_max_tokens)
-    )
+    if spec.arm == "grouped":
+        small_m = False
+    elif spec.arm == "direct":
+        if not spec.small_m_scheduler:
+            raise ValueError("arm='direct' requires small_m_scheduler=True")
+        if rows > P8_MAX_DIRECT_TOKENS:
+            raise ValueError(
+                f"arm='direct' supports at most {P8_MAX_DIRECT_TOKENS} rows; got {rows}"
+            )
+        if rows > 1 and not spec.p8_input_rowpack:
+            raise ValueError(
+                f"arm='direct' for {rows} rows requires down_remainder='rp2' "
+                "(p8_input_rowpack=True)"
+            )
+        small_m = True
+    else:
+        small_m = bool(spec.small_m_scheduler) and (
+            use_small_m(True, rows)
+            or (spec.p8_input_rowpack and rows <= spec.rp2_direct_max_tokens)
+        )
     if spec.force_materialized is not None:
         return bool(spec.force_materialized), small_m
     return bool(spec.full_coupled or small_m), small_m
