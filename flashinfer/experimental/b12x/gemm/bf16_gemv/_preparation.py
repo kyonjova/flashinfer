@@ -13,7 +13,12 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
-from ._tuning import TUNING, GemvConfig, GemvQuery
+from ._tuning import (
+    TUNING,
+    GemvConfig,
+    GemvQuery,
+    bf16_prefill_default_evict_b,
+)
 
 
 def _is_aligned(tensor):
@@ -83,6 +88,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.output_dtype,
             has_alpha=has_alpha,
             prefill_tile=config.prefill_tile,
+            evict_b=config.prefill_evict_b,
         )
     elif config.backend == "tc":
         from ._tensor_core import compile_tc_projection
@@ -96,6 +102,7 @@ def compile_gemv(query_payload, config_payload, ordinal):
             query.output_dtype,
             query.bias_dtype,
             has_alpha=has_alpha,
+            use_dsmem=config.tc_gemv_dsmem,
         )
     else:
         from ._kernel import compile_projection
@@ -377,6 +384,19 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         raise ValueError("projection invocation semantics belong in GemvQuery")
     compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
 
+    def _compile_config(config, device):
+        if config.backend == "prefill" and config.prefill_evict_b is None:
+            return replace(
+                config,
+                prefill_evict_b=bf16_prefill_default_evict_b(
+                    query.out_features,
+                    query.in_features,
+                    prefill_tile=config.prefill_tile,
+                    device=device,
+                ),
+            )
+        return config
+
     def compile_jobs(config, device):
         if config.backend == "torch":
             return ()
@@ -384,7 +404,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
             CompileJob.create(
                 "b12x.gemm.bf16_gemv._preparation:compile_gemv",
                 compile_query,
-                TUNING.encode_config(config),
+                TUNING.encode_config(_compile_config(config, device)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -395,13 +415,18 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
             from b12x._lib.scratch import scratch_buffer_spec
             from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_workspace_bytes
 
-            if tc_gemv_auto_dsmem(
-                device.ordinal,
-                query.max_rows,
-                config.split_k,
-                query.out_features,
-                query.in_features,
-            ):
+            use_dsmem = (
+                config.tc_gemv_dsmem
+                if config.tc_gemv_dsmem is not None
+                else tc_gemv_auto_dsmem(
+                    device.ordinal,
+                    query.max_rows,
+                    config.split_k,
+                    query.out_features,
+                    query.in_features,
+                )
+            )
+            if use_dsmem:
                 return MemoryRequirements()
             total = tc_splitk_workspace_bytes(
                 query.max_rows, query.out_features, config.split_k
@@ -424,7 +449,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
             )
         programs = compile_gemv(
             compile_query,
-            TUNING.encode_config(selection.config),
+            TUNING.encode_config(_compile_config(selection.config, device)),
             device.ordinal,
         )
         load_programs(programs)
