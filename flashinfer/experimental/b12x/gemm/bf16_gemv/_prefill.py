@@ -724,11 +724,14 @@ def _kernel(
     t_m, t_n, t_k, m_w, n_w = prefill_tile
     use_dv = bool(direct_vec)
     if evict_b is None:
-        from ._tuning import bf16_prefill_default_evict_b
+        if not use_dv:
+            resolved_evict_b = int(n) * int(k) * 2 >= (4 << 20)
+        else:
+            from ._tuning import bf16_prefill_default_evict_b
 
-        resolved_evict_b = bf16_prefill_default_evict_b(
-            n, k, prefill_tile=prefill_tile, direct_vec=use_dv
-        )
+            resolved_evict_b = bf16_prefill_default_evict_b(
+                n, k, prefill_tile=prefill_tile
+            )
     else:
         resolved_evict_b = bool(evict_b)
     return Bf16PrefillKernel(
@@ -854,11 +857,14 @@ def compile_prefill(
         prefill_tile = tuple(int(v) for v in prefill_tile)
     use_dv = bool(direct_vec)
     if evict_b is None:
-        from ._tuning import bf16_prefill_default_evict_b
+        if not use_dv:
+            resolved_evict_b = int(n) * int(k) * 2 >= (4 << 20)
+        else:
+            from ._tuning import bf16_prefill_default_evict_b
 
-        resolved_evict_b = bf16_prefill_default_evict_b(
-            n, k, prefill_tile=prefill_tile, direct_vec=use_dv, device=ordinal
-        )
+            resolved_evict_b = bf16_prefill_default_evict_b(
+                n, k, prefill_tile=prefill_tile, device=ordinal
+            )
     else:
         resolved_evict_b = bool(evict_b)
     with torch.cuda.device(ordinal), FakeTensorMode():

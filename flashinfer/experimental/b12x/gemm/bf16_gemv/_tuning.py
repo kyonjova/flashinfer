@@ -234,6 +234,20 @@ def _device_compute_capability(device) -> tuple[int, int] | None:
     return None
 
 
+def _tc_dsmem_env_disabled() -> bool:
+    """Return True when DSMEM cluster split-K is explicitly disabled via env kill switch."""
+    import os
+    from b12x._lib.utils.pdl import parse_pdl_env
+
+    specific = parse_pdl_env(os.environ.get("B12X_TC_GEMV_DSMEM_SPLIT"))
+    if specific is not None:
+        return not specific
+    global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
+    if global_override is not None:
+        return not global_override
+    return False
+
+
 def bf16_prefill_l2_size_bytes(device=None) -> int:
     """Return the L2 cache byte size used for automatic BF16 prefill weight eviction.
 
@@ -249,37 +263,21 @@ def bf16_prefill_l2_size_bytes(device=None) -> int:
             if cap == (12, 1)
             else _BF16_PREFILL_L2_SIZE_BYTES
         )
-    from b12x._lib import compiler
-    from b12x._lib.utils.dsmem import _cuda_device_ordinal
-
-    ordinal = _cuda_device_ordinal(device)
+    ordinal: int | None = None
+    if type(device) is int and device >= 0:
+        ordinal = device
+    elif getattr(device, "type", None) == "cuda":
+        idx = getattr(device, "index", None)
+        if type(idx) is int and idx >= 0:
+            ordinal = idx
     if ordinal is None:
         return _BF16_PREFILL_L2_SIZE_BYTES
-    arch_key = compiler._DEVICE_ARCH_KEYS.get(ordinal)
-    if arch_key is not None:
-        return (
-            _BF16_PREFILL_SM121_L2_SIZE_BYTES
-            if arch_key[1] == (12, 1)
-            else _BF16_PREFILL_L2_SIZE_BYTES
-        )
-    if compiler._OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
-        return _BF16_PREFILL_L2_SIZE_BYTES
-    import torch
+    from b12x._lib.compiler import _device_arch_key
 
-    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
-        return _BF16_PREFILL_L2_SIZE_BYTES
-    try:
-        props = torch.cuda.get_device_properties(ordinal)
-    except (RuntimeError, TypeError, ValueError):
-        return _BF16_PREFILL_L2_SIZE_BYTES
-    l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
-    if l2_bytes > 0:
-        return l2_bytes
-    return (
-        _BF16_PREFILL_SM121_L2_SIZE_BYTES
-        if (props.major, props.minor) == (12, 1)
-        else _BF16_PREFILL_L2_SIZE_BYTES
-    )
+    arch_key = _device_arch_key(ordinal)
+    if arch_key is not None and arch_key[1] == (12, 1):
+        return _BF16_PREFILL_SM121_L2_SIZE_BYTES
+    return _BF16_PREFILL_L2_SIZE_BYTES
 
 
 def bf16_prefill_default_evict_b(
@@ -287,35 +285,33 @@ def bf16_prefill_default_evict_b(
     in_features: int,
     *,
     prefill_tile: tuple[int, int, int, int, int] | None = None,
-    direct_vec: bool = True,
     device=None,
 ) -> bool:
     """Resolve automatic ``evict_b`` policy for ``Bf16PrefillKernel``.
 
-    Default-tile launches (``prefill_tile is None``) and non-``direct_vec``
-    launches preserve the 4 MiB threshold. Explicit ``direct_vec=True`` tiles
-    use ``l2_bytes // 2`` (12 MiB) on <= 24 MiB L2 devices (SM121) and preserve
-    32 MiB on larger L2 devices (SM120, SM103) and unspecified devices.
+    Default-tile launches (``prefill_tile is None``) preserve the 4 MiB
+    threshold. Explicit tiles use ``l2_bytes // 2`` (12 MiB) on <= 24 MiB L2
+    devices (SM121) and preserve 32 MiB on larger L2 devices (SM120, SM103) and
+    unspecified devices.
     """
     weight_bytes = int(out_features) * int(in_features) * 2
-    if prefill_tile is None or not bool(direct_vec):
+    if prefill_tile is None:
         return weight_bytes >= (4 << 20)
     l2_bytes = bf16_prefill_l2_size_bytes(device)
     evict_thresh = (l2_bytes // 2) if l2_bytes <= (24 << 20) else (32 << 20)
     return weight_bytes >= evict_thresh
 
 
-def _tc_dsmem_race_eligible(
+def _tc_dsmem_default_race_eligible(
     query: GemvQuery,
     split_k: int,
-    cap: tuple[int, int] | None,
+    sm121: bool,
     sm_count: int | None,
 ) -> bool:
     from b12x._lib.utils.dsmem import SM120_DSMEM_AUTO_CLUSTER_SIZES
 
     return (
-        cap is not None
-        and cap[0] >= 12
+        sm121
         and sm_count is not None
         and sm_count >= split_k
         and split_k in SM120_DSMEM_AUTO_CLUSTER_SIZES
@@ -833,7 +829,7 @@ def _parameters(query, device):
     sm120_plus = cap is not None and cap[0] >= 12
     prefill_large = (
         query.max_rows >= 17
-        and query.out_features >= (1024 if sm120_plus else 8192)
+        and query.out_features >= (1024 if sm121 else 8192)
         and query.in_features >= 1024
     )
     candidate_prefill_tiles = (
@@ -851,12 +847,18 @@ def _parameters(query, device):
     if _torch_eligible(query):
         backends.append("torch")
     split_values = tuple(dict.fromkeys((1, *tc_splits)))
+    dsmem_env_disabled = _tc_dsmem_env_disabled()
     dsmem_splits_present = (
         sm120_plus
         and sm_count is not None
         and any(sk in SM120_DSMEM_CLUSTER_SIZES and sm_count >= sk for sk in tc_splits)
     )
-    tc_dsmem_values = (None, False, True) if dsmem_splits_present else (None,)
+    if not dsmem_splits_present:
+        tc_dsmem_values = (None,)
+    elif dsmem_env_disabled:
+        tc_dsmem_values = (None, False)
+    else:
+        tc_dsmem_values = (None, False, True)
 
     def eligible(choice):
         if choice["backend"] in ("simt", "mixed_vector"):
@@ -869,6 +871,8 @@ def _parameters(query, device):
             ):
                 return False
             if choice["tc_gemv_dsmem"] is not None:
+                if choice["tc_gemv_dsmem"] is True and dsmem_env_disabled:
+                    return False
                 return (
                     sm120_plus
                     and sm_count is not None
@@ -960,7 +964,7 @@ def _parameters(query, device):
                         )
                         and (
                             choice["prefill_evict_b"] is None
-                            if not in_prefill_evict_band
+                            if not (sm121 and in_prefill_evict_band)
                             else choice["prefill_evict_b"]
                             != bf16_prefill_default_evict_b(
                                 query.out_features,
@@ -974,7 +978,12 @@ def _parameters(query, device):
                 and (
                     choice["backend"] != "tc"
                     or choice["tc_gemv_dsmem"] is None
-                    or _tc_dsmem_race_eligible(query, choice["split_k"], cap, sm_count)
+                    or (
+                        choice["tc_gemv_dsmem"] is False
+                        and _tc_dsmem_default_race_eligible(
+                            query, choice["split_k"], sm121, sm_count
+                        )
+                    )
                 )
                 and not (smalln_prefer_tc and choice["backend"] == "simt")
                 and not (

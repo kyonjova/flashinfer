@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from b12x._lib.compile_plan import plan_compilations
 from b12x.gemm import bf16_gemv
 from b12x.gemm.bf16_gemv import _preparation as bf16_prep
 from b12x.gemm.bf16_gemv import _tensor_core as bf16_tc
@@ -28,7 +29,7 @@ from b12x.preparation import (
     PreparedCall,
 )
 from b12x.preparation.device import detect_device
-from b12x.preparation.types import require_prepared
+from b12x.preparation.types import CandidateResourceIneligibleError, require_prepared
 from b12x.testing.reference.helpers import require_b12x
 
 SM121_48 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
@@ -36,6 +37,7 @@ SM121_44 = DeviceIdentity("nvidia", (12, 1), 44, "NVIDIA GB10 44SM")
 SM121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10 40SM")
 SM121_GC24 = DeviceIdentity("nvidia", (12, 1), 24, "NVIDIA GB10 GC24")
 SM121_GC16 = DeviceIdentity("nvidia", (12, 1), 16, "NVIDIA GB10 GC16")
+SM121_2SM = DeviceIdentity("nvidia", (12, 1), 2, "Synthetic SM121 2SM")
 SM120_188 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
 SM120_110 = DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell")
 SM120_GC48 = DeviceIdentity("nvidia", (12, 0), 48, "SM120 GC48")
@@ -150,7 +152,7 @@ def test_bf16_prefill_l2_size_and_auto_evict_b_thresholds():
             is True
         )
 
-    # Default prefill_tile=None and direct_vec=False preserve the 4 MiB threshold on all devices.
+    # Default prefill_tile=None preserves the 4 MiB threshold on all devices.
     for dev in (SM121_48, SM120_188, None):
         assert (
             bf16_prefill_default_evict_b(384, 5120, prefill_tile=None, device=dev)
@@ -160,12 +162,39 @@ def test_bf16_prefill_l2_size_and_auto_evict_b_thresholds():
             bf16_prefill_default_evict_b(512, 4096, prefill_tile=None, device=dev)
             is True
         )
-        assert (
-            bf16_prefill_default_evict_b(
-                512, 4096, prefill_tile=tile, direct_vec=False, device=dev
-            )
-            is True
-        )
+
+
+def test_bf16_prefill_l2_size_consistent_before_and_after_arch_cache(monkeypatch):
+    """Ordinal lookups resolve identically before and after _DEVICE_ARCH_KEYS is populated."""
+    from b12x._lib import compiler
+
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # Non-SM121 GPU with a 64 MiB L2 must consistently resolve to 96 MiB before and after caching.
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(
+            major=12, minor=0, multi_processor_count=84, L2_cache_size=64 << 20
+        ),
+    )
+    assert bf16_prefill_l2_size_bytes(0) == 96 << 20
+    assert 0 in compiler._DEVICE_ARCH_KEYS
+    assert bf16_prefill_l2_size_bytes(0) == 96 << 20
+    assert bf16_prefill_l2_size_bytes(torch.device("cuda", 0)) == 96 << 20
+
+    # SM121 GPU resolves consistently to 24 MiB before and after caching.
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(
+            major=12, minor=1, multi_processor_count=48, L2_cache_size=24 << 20
+        ),
+    )
+    assert bf16_prefill_l2_size_bytes(0) == 24 << 20
+    assert bf16_prefill_l2_size_bytes(0) == 24 << 20
+    assert bf16_prefill_l2_size_bytes(torch.device("cuda", 0)) == 24 << 20
 
 
 def test_offline_compile_jobs_resolve_prefill_evict_b_without_cuda_queries(monkeypatch):
@@ -270,43 +299,55 @@ def test_prefill_evict_b_validation_and_l2_transition_band_choices():
     ]
     assert {c.prefill_evict_b for c in sm121_lm_prefill} == {None}
 
-    # SM120 (96 MiB L2 -> transition band [24 MiB, 192 MiB]):
-    # 32 MiB is inside band -> races (None, False) = 2x per tile; 16 MiB is below band -> 1x.
-    q_32m = _q(max_rows=256, out_features=4096, in_features=4096)
-    assert _assert_contract_invariants(q_32m, SM120_188) == GemvConfig(backend="torch")
-    sm120_32m_prefill = [
-        c for _, c in TUNING.choices(q_32m, SM120_188) if c.backend == "prefill"
-    ]
-    assert sm120_32m_prefill
-    for tile in _PREFILL_TK128_TILES:
-        assert {
-            c.prefill_evict_b for c in sm120_32m_prefill if c.prefill_tile == tile
-        } == {None, False}
 
-    q_16m = _q(max_rows=256, out_features=2048, in_features=4096)
-    assert _assert_contract_invariants(q_16m, SM120_188) == GemvConfig(backend="torch")
-    sm120_16m_prefill = [
-        c for _, c in TUNING.choices(q_16m, SM120_188) if c.backend == "prefill"
-    ]
-    assert sm120_16m_prefill
-    assert {c.prefill_evict_b for c in sm120_16m_prefill} == {None}
-
-
-def test_prefill_large_lowered_to_1024_on_sm120_plus_without_changing_defaults():
+def test_sm120_default_space_remains_unchanged_while_audit_exposes_knobs():
+    # On SM120, prefill_large keeps its existing N >= 8192 floor at default effort.
     for n in (1024, 2048, 4096):
         q = _q(max_rows=256, out_features=n, in_features=4096)
-        for dev in (SM120_188, SM120_110, SM120_GC48, SM120_GC24):
-            assert _assert_contract_invariants(q, dev) == GemvConfig(backend="torch")
-            backends = {c.backend for _, c in TUNING.choices(q, dev)}
-            assert {"prefill", "torch"} <= backends
-        # SM103, SM89, and device=None keep the 8192 threshold.
-        for dev in (SM103, SM89, None):
+        for dev in (SM120_188, SM120_110, SM120_GC48, SM120_GC24, SM103, SM89, None):
             assert _assert_contract_invariants(q, dev) == GemvConfig(backend="torch")
             backends = {c.backend for _, c in TUNING.choices(q, dev)}
             assert "prefill" not in backends
 
+    # On SM120 for N >= 8192 inside the 96 MiB L2 band (80 MiB), default keeps prefill_evict_b=None
+    # only (1x, unchanged), while audit exposes (None, False, True).
+    q_sm120_80m = _q(max_rows=256, out_features=8192, in_features=5120)
+    assert _assert_contract_invariants(q_sm120_80m, SM120_188) == GemvConfig(
+        backend="torch"
+    )
+    default_prefill = [
+        c for _, c in TUNING.choices(q_sm120_80m, SM120_188) if c.backend == "prefill"
+    ]
+    assert default_prefill
+    assert {c.prefill_evict_b for c in default_prefill} == {None}
+    audit_prefill = [
+        c
+        for _, c in TUNING.choices(
+            replace(q_sm120_80m, autotune_effort="audit"), SM120_188
+        )
+        if c.backend == "prefill"
+    ]
+    assert {c.prefill_evict_b for c in audit_prefill} == {None, False, True}
 
-def test_tc_gemv_dsmem_validation_choices_and_memory_requirements(monkeypatch):
+    # On SM120 for TC split_k in (2, 4), default keeps tc_gemv_dsmem=None only (1x, unchanged),
+    # while audit exposes (None, False, True).
+    q_tc = _q(max_rows=8, out_features=512, in_features=2048)
+    for dev in (SM120_188, SM120_110, SM120_GC24):
+        _assert_contract_invariants(q_tc, dev)
+        default_tc = [c for _, c in TUNING.choices(q_tc, dev) if c.backend == "tc"]
+        assert default_tc
+        assert {c.tc_gemv_dsmem for c in default_tc} == {None}
+        audit_tc = [
+            c
+            for _, c in TUNING.choices(replace(q_tc, autotune_effort="audit"), dev)
+            if c.backend == "tc" and c.split_k in (2, 4)
+        ]
+        assert {c.tc_gemv_dsmem for c in audit_tc} == {None, False, True}
+
+
+def test_tc_gemv_dsmem_validation_choices_kill_switches_and_memory(monkeypatch):
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
     q_m8 = _q(max_rows=8, out_features=512, in_features=2048)
     q_m16 = _q(max_rows=16, out_features=512, in_features=2048)
 
@@ -337,38 +378,54 @@ def test_tc_gemv_dsmem_validation_choices_and_memory_requirements(monkeypatch):
             SM121_48,
         )
 
-    # SM121 (40/44/48 SMs) and SM120 (110/188/GC24 SMs) race tc_gemv_dsmem on split_k in (2, 4).
-    for dev in (SM121_48, SM121_44, SM121_40, SM120_110, SM120_188, SM120_GC24):
+    # SM121 (40/44/48 SMs): default races ONLY (None, False) on split_k in (2, 4) (no explicit True);
+    # audit exposes (None, False, True) when sm_count >= split_k.
+    for dev in (SM121_48, SM121_44, SM121_40):
         cfg8 = _assert_contract_invariants(q_m8, dev)
         assert cfg8.tc_gemv_dsmem is None
         tc8 = [c for _, c in TUNING.choices(q_m8, dev) if c.backend == "tc"]
+        assert not any(c.tc_gemv_dsmem is True for c in tc8)
         assert {c.tc_gemv_dsmem for c in tc8 if c.split_k == 1} == {None}
-        if any(c.split_k == 2 for c in tc8):
-            assert {c.tc_gemv_dsmem for c in tc8 if c.split_k == 2} == {
-                None,
-                False,
-                True,
-            }
-        if any(c.split_k == 4 for c in tc8):
-            assert {c.tc_gemv_dsmem for c in tc8 if c.split_k == 4} == {
-                None,
-                False,
-                True,
-            }
-        if any(c.split_k == 8 for c in tc8):
-            assert {c.tc_gemv_dsmem for c in tc8 if c.split_k == 8} == {None}
+        assert {c.tc_gemv_dsmem for c in tc8 if c.split_k == 2} == {None, False}
+        assert {c.tc_gemv_dsmem for c in tc8 if c.split_k == 4} == {None, False}
 
-        # At M=16 (> 8), split_k=4 does not race DSMEM in default, while split_k=2 does.
+        audit8 = [
+            c
+            for _, c in TUNING.choices(replace(q_m8, autotune_effort="audit"), dev)
+            if c.backend == "tc" and c.split_k in (2, 4)
+        ]
+        assert {c.tc_gemv_dsmem for c in audit8} == {None, False, True}
+
+        # At M=16 (> 8), split_k=4 does not race DSMEM at default effort, while split_k=2 races (None, False).
         _assert_contract_invariants(q_m16, dev)
         tc16 = [c for _, c in TUNING.choices(q_m16, dev) if c.backend == "tc"]
-        if any(c.split_k == 2 for c in tc16):
-            assert {c.tc_gemv_dsmem for c in tc16 if c.split_k == 2} == {
-                None,
-                False,
-                True,
-            }
-        if any(c.split_k == 4 for c in tc16):
-            assert {c.tc_gemv_dsmem for c in tc16 if c.split_k == 4} == {None}
+        assert not any(c.tc_gemv_dsmem is True for c in tc16)
+        assert {c.tc_gemv_dsmem for c in tc16 if c.split_k == 2} == {None, False}
+        assert {c.tc_gemv_dsmem for c in tc16 if c.split_k == 4} == {None}
+
+    # On 2-SM SM121, audit allows split_k=2 tc_gemv_dsmem=True but excludes split_k=4 tc_gemv_dsmem=True.
+    audit_2sm = [
+        c
+        for _, c in TUNING.choices(replace(q_m8, autotune_effort="audit"), SM121_2SM)
+        if c.backend == "tc"
+    ]
+    assert any(c.split_k == 2 and c.tc_gemv_dsmem is True for c in audit_2sm)
+    assert not any(c.split_k == 4 and c.tc_gemv_dsmem is True for c in audit_2sm)
+
+    # Env kill switches disable tc_gemv_dsmem=True across BOTH default and audit efforts.
+    for env_var in ("B12X_TC_GEMV_DSMEM_SPLIT", "B12X_SM120_DSMEM_SPLIT"):
+        with monkeypatch.context() as mp:
+            mp.setenv(env_var, "0")
+            for dev in (SM121_48, SM120_188):
+                for effort in ("default", "audit"):
+                    cands = [
+                        c
+                        for _, c in TUNING.choices(
+                            replace(q_m8, autotune_effort=effort), dev
+                        )
+                        if c.backend == "tc"
+                    ]
+                    assert not any(c.tc_gemv_dsmem is True for c in cands)
 
     # SM103, SM89, device=None, and partial stubs without sm_count keep tc_gemv_dsmem=(None,).
     for dev in (SM103, SM89, None, SimpleNamespace(compute_capability=(12, 0))):
@@ -409,6 +466,72 @@ def test_tc_gemv_dsmem_validation_choices_and_memory_requirements(monkeypatch):
         GemvConfig(backend="tc", split_k=2, tc_gemv_dsmem=None), dev_det
     )
     assert mem_auto_off.scratch_nbytes == mem_forced_off.scratch_nbytes
+
+
+def test_infeasible_tc_gemv_dsmem_raises_candidate_resource_ineligible(monkeypatch):
+    """Infeasible DSMEM cluster / occupancy checks raise CandidateResourceIneligibleError."""
+    dummy = SimpleNamespace(use_dsmem=True)
+    monkeypatch.setattr(bf16_tc, "sm120_consumer_pdl_enabled", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        bf16_tc, "_compile_tc_projection_cached", lambda *_a, **_kw: dummy
+    )
+
+    # 1. Invalid static split_k still raises ValueError.
+    with pytest.raises(ValueError, match=r"split_k in \(2, 4, 8\)"):
+        bf16_tc.compile_tc_projection(0, 8, 3, 512, 2048, "bfloat16", use_dsmem=True)
+
+    # 2. Cluster-infeasible context outside planning() raises CandidateResourceIneligibleError,
+    #    while planning() discovery does not crash.
+    monkeypatch.setattr(
+        bf16_tc, "sm120_dsmem_cluster_feasible", lambda *_a, **_kw: False
+    )
+    with pytest.raises(CandidateResourceIneligibleError, match="split_k=2"):
+        bf16_tc.compile_tc_projection(0, 8, 2, 512, 2048, "bfloat16", use_dsmem=True)
+    with plan_compilations():
+        fn_planned = bf16_tc.compile_tc_projection(
+            0, 8, 2, 512, 2048, "bfloat16", use_dsmem=True
+        )
+        assert fn_planned is dummy
+
+    # 3. Live occupancy validation failure raises CandidateResourceIneligibleError (not plain RuntimeError).
+    monkeypatch.setattr(
+        bf16_tc, "sm120_dsmem_cluster_feasible", lambda *_a, **_kw: True
+    )
+    monkeypatch.setattr(
+        bf16_tc, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+    with pytest.raises(CandidateResourceIneligibleError, match="cluster_size=4"):
+        bf16_tc.compile_tc_projection(0, 8, 4, 512, 2048, "bfloat16", use_dsmem=True)
+
+
+def test_bf16_gemv_pdl_key_tracks_active_sms_and_no_compile_for_explicit_dsmem(
+    monkeypatch,
+):
+    """Explicit tc_gemv_dsmem=True preserves SM-partition & no-compile discriminators in cache key."""
+    monkeypatch.setattr(
+        bf16_prep, "sm120_consumer_pdl_enabled", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(
+        bf16_prep, "sm120_dsmem_context_key", lambda *_a, **_kw: (False, 0)
+    )
+
+    active_sms = [48]
+    no_compile = [False]
+    monkeypatch.setattr(bf16_prep, "get_active_sm_count", lambda _ord: active_sms[0])
+    monkeypatch.setattr(bf16_prep, "_is_no_compile_phase", lambda: no_compile[0])
+
+    k_48 = bf16_prep._bf16_gemv_pdl_key({}, {"tc_gemv_dsmem": True}, 0)
+    active_sms[0] = 24
+    k_24 = bf16_prep._bf16_gemv_pdl_key({}, {"tc_gemv_dsmem": True}, 0)
+    no_compile[0] = True
+    k_24_nc = bf16_prep._bf16_gemv_pdl_key({}, {"tc_gemv_dsmem": True}, 0)
+    k_none = bf16_prep._bf16_gemv_pdl_key({}, {"tc_gemv_dsmem": None}, 0)
+
+    assert k_48 == (False, False, (True, 48), False)
+    assert k_24 == (False, False, (True, 24), False)
+    assert k_24_nc == (False, False, (True, 24), True)
+    assert k_none == (False, False, (False, 0), False)
+    assert len({k_48, k_24, k_24_nc, k_none}) == 4
 
 
 def test_tc_split_k_candidates_scale_for_40_44_48_sm121_and_green_contexts():
@@ -592,19 +715,30 @@ def test_tc_gemv_dsmem_cuda_parity_and_cudagraph_replay(tmp_path):
             torch.testing.assert_close(out.float(), ref, atol=1.0, rtol=2e-2)
 
 
-def test_live_preparation_session_autotune_races_prefill_evict_b_and_tc_dsmem(tmp_path):
+def test_live_preparation_session_autotune_races_prefill_evict_b_and_tc_dsmem(
+    tmp_path, monkeypatch
+):
     device = require_b12x()
     detected = detect_device(device)
-    if detected.identity.compute_capability[0] < 12:
-        pytest.skip("SM120+ required for live prefill_evict_b / tc_gemv_dsmem race")
+    if detected.identity.compute_capability != (12, 1):
+        pytest.skip(
+            "SM121 required for default-effort prefill_evict_b / tc_gemv_dsmem race"
+        )
 
-    # 1. Live autotune race for prefill_evict_b in the L2 transition band.
-    # Use 20 MiB on SM121 (24 MiB L2) or 32 MiB on SM120 (96 MiB L2).
-    m_p, n_p, k_p = (
-        (256, 2048, 5120)
-        if detected.identity.compute_capability == (12, 1)
-        else (256, 4096, 4096)
-    )
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+
+    def _make_call(state, src_t, w_t, out_t):
+        binding = state.bind(src_t, w_t, out=out_t)
+        return PreparedCall(
+            run=binding.run,
+            output=out_t,
+            produce=lambda: None,
+            owners=(binding,),
+        )
+
+    # 1. Live autotune race for prefill_evict_b in the SM121 L2 transition band (20 MiB).
+    m_p, n_p, k_p = 256, 2048, 5120
     torch.manual_seed(2)
     x_p = torch.randn((m_p, k_p), device=device, dtype=torch.bfloat16)
     w_p = torch.randn((n_p, k_p), device=device, dtype=torch.bfloat16)
@@ -618,15 +752,6 @@ def test_live_preparation_session_autotune_races_prefill_evict_b_and_tc_dsmem(tm
         c.backend == "prefill" and c.prefill_evict_b is False
         for c in prefill_candidates
     )
-
-    def _make_call(state, src_t, w_t, out_t):
-        binding = state.bind(src_t, w_t, out=out_t)
-        return PreparedCall(
-            run=binding.run,
-            output=out_t,
-            produce=lambda: None,
-            owners=(binding,),
-        )
 
     plan_p = bf16_gemv.plan(q_p)
     out_p = torch.full((m_p, n_p), float("nan"), device=device, dtype=torch.bfloat16)
@@ -653,7 +778,7 @@ def test_live_preparation_session_autotune_races_prefill_evict_b_and_tc_dsmem(tm
         assert torch.isfinite(out_p).all()
         torch.testing.assert_close(out_p.float(), ref_p, atol=1.5, rtol=2e-2)
 
-    # 2. Live autotune race for tc_gemv_dsmem on split_k=2.
+    # 2. Live autotune race for tc_gemv_dsmem on split_k=2: default races (None, False).
     m_t, n_t, k_t = 8, 512, 2048
     x_t = torch.randn((m_t, k_t), device=device, dtype=torch.bfloat16)
     w_t = torch.randn((n_t, k_t), device=device, dtype=torch.bfloat16)
@@ -661,13 +786,14 @@ def test_live_preparation_session_autotune_races_prefill_evict_b_and_tc_dsmem(tm
     q_t = replace(bf16_gemv.query_from_call(x_t, w_t), autotune_effort="default")
     tc_candidates = [c for _, c in TUNING.choices(q_t, detected)]
     assert any(
-        c.backend == "tc" and c.split_k == 2 and c.tc_gemv_dsmem is False
+        c.backend == "tc" and c.split_k == 2 and c.tc_gemv_dsmem is None
         for c in tc_candidates
     )
     assert any(
-        c.backend == "tc" and c.split_k == 2 and c.tc_gemv_dsmem is True
+        c.backend == "tc" and c.split_k == 2 and c.tc_gemv_dsmem is False
         for c in tc_candidates
     )
+    assert not any(c.tc_gemv_dsmem is True for c in tc_candidates)
 
     plan_t = bf16_gemv.plan(q_t)
     out_t = torch.full((m_t, n_t), float("nan"), device=device, dtype=torch.bfloat16)
@@ -693,6 +819,33 @@ def test_live_preparation_session_autotune_races_prefill_evict_b_and_tc_dsmem(tm
         torch.cuda.synchronize(device)
         assert torch.isfinite(out_t).all()
         torch.testing.assert_close(out_t.float(), ref_t, atol=1.0, rtol=2e-2)
+
+    # 3. With B12X_TC_GEMV_DSMEM_SPLIT=0, live autotune must NEVER select a DSMEM kernel.
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    plan_ks = bf16_gemv.plan(q_t)
+    out_ks = torch.full((m_t, n_t), float("nan"), device=device, dtype=torch.bfloat16)
+    with PreparationSession(
+        device=device,
+        autotune=True,
+        compile_workers=0,
+        cache_dir=tmp_path / "live_race_tc_killswitch",
+    ) as session:
+        session.prepare(
+            (
+                plan_ks.request(
+                    name="bf16-tc-dsmem-killswitch",
+                    prepare_call=lambda state: _make_call(state, x_t, w_t, out_ks),
+                    benchmark_call=lambda state: _make_call(state, x_t, w_t, out_ks),
+                ),
+            )
+        )
+        state_ks = require_prepared(plan_ks, "gemm.bf16_gemv", x_t.device)
+        assert getattr(state_ks.launcher, "use_dsmem", False) is False
+        assert plan_ks.selection.config.tc_gemv_dsmem is not True
+        bf16_gemv.mm(x_t, w_t, plan=plan_ks, out=out_ks)
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_ks).all()
+        torch.testing.assert_close(out_ks.float(), ref_t, atol=1.0, rtol=2e-2)
 
 
 def test_offline_compile_workers_match_live_prefill_evict_b_on_gpu(tmp_path):

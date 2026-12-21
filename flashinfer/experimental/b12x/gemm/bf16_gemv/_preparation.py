@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.dsmem import sm120_dsmem_context_key
+from b12x._lib.utils.dsmem import (
+    _is_no_compile_phase,
+    get_active_sm_count,
+    sm120_dsmem_context_key,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
@@ -57,13 +62,21 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None, alpha=
 
 
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
-    del query_payload, config_payload
+    del query_payload
+    dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+    if (
+        isinstance(config_payload, Mapping)
+        and config_payload.get("tc_gemv_dsmem") is True
+        and not dsmem_key[0]
+    ):
+        dsmem_key = (True, get_active_sm_count(ordinal))
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True),
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_BF16_GEMV_PDL", default=False
         ),
-        sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
+        dsmem_key,
+        _is_no_compile_phase() if dsmem_key[0] else False,
     )
 
 
