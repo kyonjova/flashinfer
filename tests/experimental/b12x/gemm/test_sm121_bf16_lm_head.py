@@ -87,7 +87,7 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
             262144,
         ):
             for k in (1024, 2048, 3072, 4096, 5120):
-                for rows in (9, 12, 16, 17, 24, 32, 48, 49, 64):
+                for rows in (9, 12, 16, 17, 24, 32, 33, 48, 49, 64):
                     q = _lm_query(
                         max_rows=rows,
                         out_features=n,
@@ -130,6 +130,28 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
                     choices_121 = {c for _, c in TUNING.choices(q, SM121)}
                     assert GemvConfig(backend="torch") in choices_121
 
+    # Literal assertions pinning key measured SM121 row/K tier transitions.
+    for rows, n, k, expected_cfg in (
+        (32, 32320, 3072, GemvConfig(backend="tc", split_k=2)),
+        (
+            33,
+            32320,
+            3072,
+            GemvConfig(backend="prefill", prefill_tile=(48, 64, 128, 3, 2)),
+        ),
+        (48, 32320, 5120, GemvConfig(backend="tc", split_k=2)),
+        (
+            49,
+            32320,
+            5120,
+            GemvConfig(backend="prefill", prefill_tile=(64, 64, 128, 4, 2)),
+        ),
+        (64, 32320, 4096, GemvConfig(backend="tc", split_k=2)),
+        (64, 131072, 3072, GemvConfig(backend="tc", split_k=2)),
+    ):
+        q = _lm_query(max_rows=rows, out_features=n, in_features=k)
+        assert _assert_contract_invariants(q, SM121) == expected_cfg
+
     # _CUDA_MAX_GRID_Y * 16 = 1048560 boundary: non-DSMEM split-K uses grid.y = ceil(N / 16).
     q_max_ok = _lm_query(max_rows=16, out_features=1048560, in_features=3072)
     assert _assert_contract_invariants(q_max_ok, SM121) == GemvConfig(
@@ -152,6 +174,7 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
     # Boundary exclusions stay on torch (or pre-existing defaults).
     for overrides in (
         {"max_rows": 16, "out_features": 16384},
+        {"max_rows": 16, "out_features": 32319},
         {"max_rows": 16, "in_features": 1024},
         {"max_rows": 16, "in_features": 6144},
         {"max_rows": 257},
