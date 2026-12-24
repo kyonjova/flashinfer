@@ -446,8 +446,21 @@ def _fake_binding(
 ):
     caps = _caps(query, config, ordinal)
     device = torch.device("cuda", ordinal)
+    if torch.cuda.is_available():
+        from b12x._lib.utils.device import get_active_sm_count
+
+        cap: tuple[int, int] | None = tuple(torch.cuda.get_device_capability(device))
+        active_sms: int | None = int(
+            get_active_sm_count(device, available_sms=sm_count)
+        )
+    else:
+        cap = None
+        active_sms = sm_count
     scratch_plan = plan_compressed_sparse_mla_scratch(
-        caps, execution_config=config, sm_count=sm_count
+        caps,
+        execution_config=config,
+        compute_capability=cap,
+        sm_count=active_sms,
     )
     (spec,) = scratch_plan.scratch_specs()
     scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
@@ -1379,13 +1392,20 @@ def plan(
     def state_caps(config, device):
         return _caps(query, config, device.ordinal)
 
-    def scratch_plan(config, device):
+    def scratch_plan(config, device, *, sm_count: int | None = None):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
+        resolved_sms = (
+            resolve_active_sm_count(device) if sm_count is None else sm_count
+        )
+        identity = getattr(device, "identity", device)
+        raw_cap = getattr(identity, "compute_capability", None)
+        cap = None if raw_cap is None else (int(raw_cap[0]), int(raw_cap[1]))
         return plan_compressed_sparse_mla_scratch(
             state_caps(config, device),
             execution_config=config,
-            sm_count=resolve_active_sm_count(device),
+            compute_capability=cap,
+            sm_count=resolved_sms,
         )
 
     def compile_jobs(config, device):
@@ -1459,7 +1479,9 @@ def plan(
             _PreparedCompressedSparseMla(
                 query=query,
                 config=selection.config,
-                scratch_plan=scratch_plan(selection.config, device),
+                scratch_plan=scratch_plan(
+                    selection.config, device, sm_count=sm_count
+                ),
                 launch=programs.launch,
                 mapper=programs.mapper,
                 split_arrive=split_arrive,

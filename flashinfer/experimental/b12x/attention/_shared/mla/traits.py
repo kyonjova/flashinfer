@@ -113,6 +113,17 @@ def _resolve_sm121_h24_prefill_splits(
     )
 
 
+def _sm121_compact_sm_count(
+    compute_capability: tuple[int, int] | None,
+    sm_count: int | None,
+) -> int | None:
+    """Return validated active SM count for compact SM121 targets (<= 64 SMs), else None."""
+    if compute_capability != (12, 1) or sm_count is None:
+        return None
+    sms = int(sm_count)
+    return sms if 0 < sms <= 64 else None
+
+
 def resolve_h24_adaptive_s1_min_live(
     default_min_live: int,
     *,
@@ -121,10 +132,9 @@ def resolve_h24_adaptive_s1_min_live(
 ) -> int:
     """Resolve runtime adaptive S=1 live-row threshold (SM121 caps at active SMs)."""
     base = max(1, int(default_min_live))
-    if compute_capability == (12, 1):
-        sms = 48 if (sm_count is None or int(sm_count) <= 0) else int(sm_count)
-        if 0 < sms <= 64:
-            return min(base, sms)
+    sms = _sm121_compact_sm_count(compute_capability, sm_count)
+    if sms is not None:
+        return min(base, sms)
     return base
 
 
@@ -151,12 +161,11 @@ def resolve_h24_prefill_splits(
         return min(target, n_tiles, H24_FUSED_MERGE_MAX_SPLITS)
     if not bool(split_kv) or int(rows) > int(max_rows):
         return 1
-    if compute_capability == (12, 1):
-        sms = 48 if (sm_count is None or int(sm_count) <= 0) else int(sm_count)
-        if 0 < sms <= 64:
-            return _resolve_sm121_h24_prefill_splits(
-                int(rows), n_tiles, sms=sms, max_rows=int(max_rows)
-            )
+    sms = _sm121_compact_sm_count(compute_capability, sm_count)
+    if sms is not None:
+        return _resolve_sm121_h24_prefill_splits(
+            int(rows), n_tiles, sms=sms, max_rows=int(max_rows)
+        )
     target = int(default_splits)
     if target <= 1:
         return 1

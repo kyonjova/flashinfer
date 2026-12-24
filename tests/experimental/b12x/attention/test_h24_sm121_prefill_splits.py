@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from b12x._lib.utils.device import limit_active_sm_count
+from b12x._lib.utils.device import get_active_sm_count, limit_active_sm_count
 from b12x.attention import compressed_sparse_mla as csm
 from b12x.attention._shared.mla.compressed_reference import (
     pack_deepseek_v41_cache_reference,
@@ -16,6 +16,10 @@ from b12x.attention._shared.mla.traits import (
     resolve_h24_adaptive_s1_min_live,
     resolve_h24_prefill_splits,
 )
+from b12x.attention.compressed_sparse_mla._scratch import (
+    plan_compressed_sparse_mla_scratch,
+)
+from b12x.attention.compressed_sparse_mla._tuning import SparseMlaConfig
 from b12x.preparation import PreparationSession, PreparedCall
 
 from ..conftest import require_b12x
@@ -79,6 +83,8 @@ def test_non_sm121_and_explicit_overrides_invariant() -> None:
         ((12, 0), 170),
         ((12, 0), 188),
         ((10, 3), 148),
+        ((12, 1), None),
+        ((12, 1), 0),
         ((12, 1), 96),
     ]:
         for rows in (1, 8, 16, 32, 48, 64, 96, 128):
@@ -120,6 +126,108 @@ def test_non_sm121_and_explicit_overrides_invariant() -> None:
                 48, 40, num_splits=explicit, compute_capability=(12, 1), sm_count=48
             )
             == explicit
+        )
+
+
+def test_offline_cpu_scratch_plan_and_split_buffer_validation() -> None:
+    """Offline scratch planning honors explicit (compute_capability, sm_count) without CUDA,
+    and split-KV buffer validation rejects mismatched split counts/dtypes/devices."""
+    from b12x.attention._shared.mla.h24_prefill import _validate_h24_split_buffers
+
+    caps = csm.Caps(
+        device="cpu",
+        num_q_heads=24,
+        max_q_rows=4,
+        max_width=2560,
+        max_page_table_width=32,
+        dtype=torch.bfloat16,
+        kv_dtype=torch.uint8,
+        head_dim=512,
+        v_head_dim=512,
+        max_batch=1,
+        max_kv_rows=2048,
+        page_size=64,
+        layout="compressed_dsv4",
+        cache_format="deepseek_v41",
+        mode="verify",
+        swa_width=512,
+        indexed_width=2048,
+        swa_page_size=64,
+        indexed_page_size=64,
+        use_cuda_graph=True,
+        output_mode="provided",
+    )
+    cfg = SparseMlaConfig(
+        max_chunks_per_row=1,
+        split_chunk_size=128,
+        single_pass=True,
+        v41_compute_mode="bf16",
+    )
+    plan_sm121 = plan_compressed_sparse_mla_scratch(
+        caps,
+        execution_config=cfg,
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    plan_sm120 = plan_compressed_sparse_mla_scratch(
+        caps,
+        execution_config=cfg,
+        compute_capability=(12, 0),
+        sm_count=170,
+    )
+    assert plan_sm121.layout.h24_prefill_splits == 10
+    assert plan_sm120.layout.h24_prefill_splits == 4
+    assert plan_sm121.layout.nbytes > plan_sm120.layout.nbytes
+
+    # Validator accepts exact S=10 buffers and rejects legacy S=4, wrong dtype, and short rows.
+    ok_out = torch.empty((4, 24, 10, 512), dtype=torch.bfloat16)
+    ok_lse = torch.empty((4, 24, 10), dtype=torch.float32)
+    _validate_h24_split_buffers(
+        ok_out,
+        ok_lse,
+        rows=4,
+        num_splits=10,
+        device=torch.device("cpu"),
+        context="H24 split-KV",
+    )
+    bad_out_splits = torch.empty((4, 24, 4, 512), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="mid_out must be bfloat16"):
+        _validate_h24_split_buffers(
+            bad_out_splits,
+            ok_lse,
+            rows=4,
+            num_splits=10,
+            device=torch.device("cpu"),
+            context="H24 split-KV",
+        )
+    bad_lse_splits = torch.empty((4, 24, 4), dtype=torch.float32)
+    with pytest.raises(ValueError, match="mid_lse must be float32"):
+        _validate_h24_split_buffers(
+            ok_out,
+            bad_lse_splits,
+            rows=4,
+            num_splits=10,
+            device=torch.device("cpu"),
+            context="H24 split-KV",
+        )
+    bad_out_dtype = torch.empty((4, 24, 10, 512), dtype=torch.float32)
+    with pytest.raises(ValueError, match="mid_out must be bfloat16"):
+        _validate_h24_split_buffers(
+            bad_out_dtype,
+            ok_lse,
+            rows=4,
+            num_splits=10,
+            device=torch.device("cpu"),
+            context="H24 split-KV",
+        )
+    with pytest.raises(ValueError, match="mid_out must be bfloat16"):
+        _validate_h24_split_buffers(
+            ok_out,
+            ok_lse,
+            rows=8,
+            num_splits=10,
+            device=torch.device("cpu"),
+            context="H24 split-KV",
         )
 
 
@@ -201,7 +309,7 @@ def test_sm121_prepared_h24_prefill_parity_scratch_and_cudagraph(
     torch.cuda.synchronize(device)
 
     with limit_active_sm_count(active_sms, device=device):
-        eff_sms = 48 if active_sms is None else active_sms
+        eff_sms = int(get_active_sm_count(device))
         n_tiles = swa_w // 64 + (idx_w // 64 if idx_w > 0 else 0)
         expected_splits = resolve_h24_prefill_splits(
             rows, n_tiles, compute_capability=(12, 1), sm_count=eff_sms
