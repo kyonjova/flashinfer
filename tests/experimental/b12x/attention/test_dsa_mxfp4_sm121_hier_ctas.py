@@ -41,6 +41,7 @@ def _hier_query(
     single_row_page_table: bool = True,
     broadcast_page_table: bool = False,
     explicit_request_pt: bool = False,
+    max_kv_len: int = 0,
     effort: AutotuneEffort = AutotuneEffort.DEFAULT,
 ):
     num_pages = width // 64
@@ -55,6 +56,7 @@ def _hier_query(
         cache_format="mxfp4",
         candidate_topk_blocks=2048,
         max_candidates=0,
+        max_kv_len=max_kv_len,
     )
     base_q = dsa_indexer.plan(caps).query
     operands = dict(base_q.operands)
@@ -122,7 +124,9 @@ def test_sm121_small_q_routes_to_direct_multiquery_hierarchical(
         expected_qt = 1 if rows == 1 else rows
         assert qt == expected_qt
         assert max_blocks == (width + 7) // 8
-        assert ctas == multiquery_ctas(rows, width, sm_count, qt, hierarchical=True)
+        assert ctas == multiquery_ctas(
+            rows, width, sm_count, qt, hierarchical=True, compute_capability=(12, 1)
+        )
 
 
 def test_sm121_mq_hierarchical_cta_caps_for_groups1() -> None:
@@ -134,23 +138,62 @@ def test_sm121_mq_hierarchical_cta_caps_for_groups1() -> None:
         )
         == 1
     )
-    assert multiquery_ctas(1, 16384, 48, 1, hierarchical=True) == 32
-    assert multiquery_ctas(1, 32768, 48, 1, hierarchical=True) == 32
-    assert multiquery_ctas(1, 131072, 48, 1, hierarchical=True) == 32
-    assert multiquery_ctas(1, 262144, 48, 1, hierarchical=True) == 32
+    assert (
+        multiquery_ctas(1, 16384, 48, 1, hierarchical=True, compute_capability=(12, 1))
+        == 32
+    )
+    assert (
+        multiquery_ctas(1, 32768, 48, 1, hierarchical=True, compute_capability=(12, 1))
+        == 32
+    )
+    assert (
+        multiquery_ctas(1, 131072, 48, 1, hierarchical=True, compute_capability=(12, 1))
+        == 32
+    )
+    assert (
+        multiquery_ctas(1, 262144, 48, 1, hierarchical=True, compute_capability=(12, 1))
+        == 32
+    )
 
     # R=4 / R=8 (q_tile=4/8): unlock full 48 SMs from 32K upward.
-    assert multiquery_ctas(4, 16384, 48, 4, hierarchical=True) == 32
-    assert multiquery_ctas(4, 32768, 48, 4, hierarchical=True) == 48
-    assert multiquery_ctas(4, 65536, 48, 4, hierarchical=True) == 48
-    assert multiquery_ctas(8, 32768, 48, 8, hierarchical=True) == 48
-    assert multiquery_ctas(8, 65536, 48, 8, hierarchical=True) == 48
-    assert multiquery_ctas(8, 131072, 48, 8, hierarchical=True) == 48
+    assert (
+        multiquery_ctas(4, 16384, 48, 4, hierarchical=True, compute_capability=(12, 1))
+        == 32
+    )
+    assert (
+        multiquery_ctas(4, 32768, 48, 4, hierarchical=True, compute_capability=(12, 1))
+        == 48
+    )
+    assert (
+        multiquery_ctas(4, 65536, 48, 4, hierarchical=True, compute_capability=(12, 1))
+        == 48
+    )
+    assert (
+        multiquery_ctas(8, 32768, 48, 8, hierarchical=True, compute_capability=(12, 1))
+        == 48
+    )
+    assert (
+        multiquery_ctas(8, 65536, 48, 8, hierarchical=True, compute_capability=(12, 1))
+        == 48
+    )
+    assert (
+        multiquery_ctas(8, 131072, 48, 8, hierarchical=True, compute_capability=(12, 1))
+        == 48
+    )
 
     # Multi-group (C=2..8) stays wave-aligned (48 // groups).
-    assert multiquery_ctas(16, 65536, 48, 8, hierarchical=True) == 24
-    assert multiquery_ctas(32, 65536, 48, 8, hierarchical=True) == 12
-    assert multiquery_ctas(64, 65536, 48, 8, hierarchical=True) == 6
+    assert (
+        multiquery_ctas(16, 65536, 48, 8, hierarchical=True, compute_capability=(12, 1))
+        == 24
+    )
+    assert (
+        multiquery_ctas(32, 65536, 48, 8, hierarchical=True, compute_capability=(12, 1))
+        == 12
+    )
+    assert (
+        multiquery_ctas(64, 65536, 48, 8, hierarchical=True, compute_capability=(12, 1))
+        == 6
+    )
 
 
 @pytest.mark.parametrize("rows", (1, 2, 4))
@@ -178,9 +221,21 @@ def test_sm121_streaming_fallback_above_1m_retains_cta_cap(rows: int) -> None:
     assert cfg_single.ctas_per_row == min(default_ctas(rows, width_over_1m, 48), 16)
     assert cfg_single.ctas_per_row in configuration_values(q_single, dev, sms=48)
 
+    # Short-context graph over a >1M static KV pool exercises #740's width <= 32768 cap=8 arm.
+    q_short = _hier_query(
+        rows=rows,
+        width=width_over_1m,
+        single_row_page_table=True,
+        max_kv_len=16384,
+    )
+    assert not _multiquery_hierarchical_eligible(q_short, dev)
+    assert default_fused_config(q_short, dev).ctas_per_row == min(
+        default_ctas(rows, 16384, 48), 8
+    )
+
 
 def test_non_sm121_regimes_unchanged() -> None:
-    """SM120/SM103 and >64-SM SM121 dispatch contracts remain unchanged."""
+    """SM120/SM103 (including low-SM Green Context profiles) and >64-SM SM121 remain unchanged."""
     for cap, sm_count in [((12, 0), 170), ((12, 0), 188), ((10, 3), 148)]:
         dev = DeviceIdentity(
             vendor="nvidia",
@@ -194,6 +249,26 @@ def test_non_sm121_regimes_unchanged() -> None:
                 cfg = default_fused_config(q, dev)
                 assert cfg.ctas_per_row == default_ctas(rows, width, sm_count)
                 assert _multiquery_hierarchical_eligible(q, dev) is (cap == (12, 0))
+
+    # Non-SM121 low-SM (33..63) profiles (e.g. Green Context / reserve_sms) preserve prior
+    # min(wave, 48 if width >= 131072 else 32) fallback without triggering SM121 overrides.
+    for cap in ((12, 0), (10, 3), None):
+        assert (
+            multiquery_ctas(1, 131072, 40, 1, hierarchical=True, compute_capability=cap)
+            == 40
+        )
+        assert (
+            multiquery_ctas(4, 65536, 40, 4, hierarchical=True, compute_capability=cap)
+            == 32
+        )
+        assert (
+            multiquery_ctas(8, 65536, 40, 8, hierarchical=True, compute_capability=cap)
+            == 32
+        )
+        assert (
+            multiquery_ctas(4, 131072, 40, 4, hierarchical=True, compute_capability=cap)
+            == 40
+        )
 
     dev_96 = DeviceIdentity(
         vendor="nvidia",
@@ -309,7 +384,12 @@ def test_sm121_direct_mq_hierarchical_cuda_parity_and_cudagraph(
             expected_qt = 1 if rows == 1 else rows
             assert state.multiquery_hierarchical[0] == expected_qt
             assert state.multiquery_hierarchical[1] == multiquery_ctas(
-                rows, width, dev_id.sm_count, expected_qt, hierarchical=True
+                rows,
+                width,
+                dev_id.sm_count,
+                expected_qt,
+                hierarchical=True,
+                compute_capability=(12, 1),
             )
             # Direct eager run + CUDAGraph capture/replay parity
             state.run(binding)
@@ -318,6 +398,7 @@ def test_sm121_direct_mq_hierarchical_cuda_parity_and_cudagraph(
             eager_c, eager_l = cand_out.clone(), cand_len.clone()
 
             out_i.zero_()
+            out_v.fill_(float("nan"))
             cand_out.fill_(-1)
             cand_len.zero_()
             graph = torch.cuda.CUDAGraph()

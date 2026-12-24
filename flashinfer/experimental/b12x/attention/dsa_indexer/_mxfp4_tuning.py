@@ -624,6 +624,7 @@ def multiquery_ctas(
     *,
     hierarchical: bool = False,
     num_groups: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> int:
     """Choose K-split CTA count per query group for 1024-thread multi-query scoring."""
     groups = (
@@ -639,9 +640,9 @@ def multiquery_ctas(
                 cap = min(wave, sms if width >= 98304 else 128)
             elif sms >= 64:
                 cap = min(wave, 96 if width >= 98304 else 64)
-            elif q_tile == 1:
+            elif compute_capability == (12, 1) and q_tile == 1:
                 cap = min(wave, 32)
-            elif q_tile >= 4:
+            elif compute_capability == (12, 1) and q_tile >= 4:
                 cap = min(wave, 48 if width >= 32768 else 32)
             else:
                 cap = min(wave, 48 if width >= 131072 else 32)
