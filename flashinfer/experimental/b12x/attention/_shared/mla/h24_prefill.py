@@ -7302,8 +7302,7 @@ def _validate_h24_split_buffers(
             or mid_out.dtype != torch.bfloat16
             or mid_out.device != device
             or int(mid_out.shape[0]) < rows
-            or tuple(int(d) for d in mid_out.shape[1:])
-            != (HEADS, num_splits, D_NOPE)
+            or tuple(int(d) for d in mid_out.shape[1:]) != (HEADS, num_splits, D_NOPE)
         ):
             raise ValueError(
                 f"{context} mid_out must be bfloat16 on q.device with shape "
@@ -7383,6 +7382,7 @@ def launch_h24_prefill(
     mid_lse: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
     prepared: H24PrefillLaunch | None = None,
+    planned_q_rows: int | None = None,
     sm_count: int | None = None,
 ):
     """Compile (or replay ``prepared``) and launch native SM120 H24 prefill kernels.
@@ -7604,11 +7604,12 @@ def launch_h24_prefill(
         else max(1, int(adaptive_s1_min_live))
     )
 
+    split_rows = rows if planned_q_rows is None else int(planned_q_rows)
     num_splits_i = (
         1
         if fuse_mxfp8_wo
         else resolve_prefill_splits(
-            rows,
+            split_rows,
             int(num_tiles),
             num_splits=num_splits,
             use_v2=use_v2,
@@ -8004,6 +8005,7 @@ def run_h24_prefill(
     mid_lse: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
     prepared: H24PrefillLaunch | None = None,
+    planned_q_rows: int | None = None,
     sm_count: int | None = None,
 ):
     """High-level typed entrypoint for native SM120 24-head DSV4.1 BF16 MLA prefill."""
@@ -8138,6 +8140,7 @@ def run_h24_prefill(
         mid_lse=mid_lse,
         split_arrive=split_arrive,
         prepared=prepared,
+        planned_q_rows=planned_q_rows,
         sm_count=sm_count,
     )
     if compile_only_launches_enabled():

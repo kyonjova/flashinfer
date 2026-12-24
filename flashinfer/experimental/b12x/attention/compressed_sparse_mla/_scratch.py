@@ -985,6 +985,7 @@ def plan_compressed_sparse_mla_scratch(
     compute_capability: tuple[int, int] | None = None,
     sm_count: int | None = None,
 ) -> B12XCompressedSparseMLAScratchPlan:
+    """Plan scratch layout; direct H24 single-pass SM121 callers should pass compute_capability and sm_count."""
     if caps.max_chunks_per_row is None:
         caps = replace(
             caps,

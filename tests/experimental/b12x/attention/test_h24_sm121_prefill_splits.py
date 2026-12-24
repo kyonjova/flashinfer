@@ -85,6 +85,7 @@ def test_non_sm121_and_explicit_overrides_invariant() -> None:
         ((10, 3), 148),
         ((12, 1), None),
         ((12, 1), 0),
+        ((12, 1), True),
         ((12, 1), 96),
     ]:
         for rows in (1, 8, 16, 32, 48, 64, 96, 128):

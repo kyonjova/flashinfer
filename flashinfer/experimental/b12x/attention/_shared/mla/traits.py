@@ -101,10 +101,9 @@ def _resolve_sm121_h24_prefill_splits(
     if rows_i < sms and sms % rows_i == 0:
         return min(max_s, sms // rows_i)
     # Non-divisor rows (e.g. 32, 64, 128 on 48 SMs): minimize wave-tile work +
-    # split merge penalty (ties prefer fewer splits).
-    candidates = tuple(s for s in (1, 2, 3, 4) if s <= max_s)
+    # split merge penalty (ties prefer fewer splits). Here n_tiles > 12 so max_s == 10.
     return min(
-        candidates,
+        (1, 2, 3, 4),
         key=lambda s: (
             ((rows_i * s + sms - 1) // sms) * ((n_tiles + s - 1) // s)
             + (2 * s if s > 1 else 0),
@@ -118,7 +117,7 @@ def _sm121_compact_sm_count(
     sm_count: int | None,
 ) -> int | None:
     """Return validated active SM count for compact SM121 targets (<= 64 SMs), else None."""
-    if compute_capability != (12, 1) or sm_count is None:
+    if compute_capability != (12, 1) or sm_count is None or isinstance(sm_count, bool):
         return None
     sms = int(sm_count)
     return sms if 0 < sms <= 64 else None
