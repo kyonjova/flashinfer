@@ -248,15 +248,16 @@ def configuration_values(query, device, *, sms: int | None = None):
         base_ctas,
     }
     tuning_width = query_tuning_width(query)
-    hier_ctas = _sm121_streaming_hierarchical_ctas(
-        query,
-        device,
-        width=tuning_width,
-        sms=sms,
-        base_ctas=default_ctas(rows, tuning_width, sms),
-    )
-    if hier_ctas is not None:
-        values.add(hier_ctas)
+    tuning_ctas = default_ctas(rows, tuning_width, sms)
+    if getattr(query, "candidate_topk_blocks", 0):
+        hier_ctas = _sm121_streaming_hierarchical_ctas(
+            query,
+            device,
+            width=tuning_width,
+            sms=sms,
+            base_ctas=tuning_ctas,
+        )
+        values.add(tuning_ctas if hier_ctas is None else hier_ctas)
     return tuple(sorted(values))
 
 

@@ -234,6 +234,35 @@ def test_sm121_streaming_fallback_above_1m_retains_cta_cap(rows: int) -> None:
     )
 
 
+@pytest.mark.parametrize("rows", (1, 4, 8))
+def test_sm121_in_capacity_short_graph_retains_default_in_choices(rows: int) -> None:
+    """In-capacity short-context graphs (e.g. max_kv_len=16K over a 256K pool) keep default in choices."""
+    dev = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="nvidia gb10",
+    )
+    q_off = _hier_query(
+        rows=rows,
+        width=262144,
+        single_row_page_table=True,
+        max_kv_len=16384,
+        effort=AutotuneEffort.OFF,
+    )
+    assert _multiquery_hierarchical_eligible(q_off, dev)
+    expected_ctas = default_ctas(rows, 16384, 48)
+    default_cfg = DSA_TUNING.default_config(q_off, dev)
+    assert default_cfg.mxfp4 is not None
+    assert default_cfg.mxfp4.ctas_per_row == expected_ctas
+    assert expected_ctas in configuration_values(q_off, dev, sms=48)
+    DSA_TUNING.validate_config(q_off, default_cfg, dev)
+    assert [c for _, c in DSA_TUNING.choices(q_off, dev)] == [default_cfg]
+    for effort in (AutotuneEffort.DEFAULT, AutotuneEffort.AUDIT):
+        q_eff = replace(q_off, autotune_effort=effort)
+        assert default_cfg in [c for _, c in DSA_TUNING.choices(q_eff, dev)]
+
+
 def test_non_sm121_regimes_unchanged() -> None:
     """SM120/SM103 (including low-SM Green Context profiles) and >64-SM SM121 remain unchanged."""
     for cap, sm_count in [((12, 0), 170), ((12, 0), 188), ((10, 3), 148)]:
