@@ -437,10 +437,18 @@ def _fake(shape, *, dtype, device, stride=None):
     return torch.empty_strided(shape, stride, dtype=dtype, device=device)
 
 
-def _fake_binding(query: SparseMlaQuery, config: SparseMlaConfig, ordinal: int):
+def _fake_binding(
+    query: SparseMlaQuery,
+    config: SparseMlaConfig,
+    ordinal: int,
+    *,
+    sm_count: int | None = None,
+):
     caps = _caps(query, config, ordinal)
     device = torch.device("cuda", ordinal)
-    scratch_plan = plan_compressed_sparse_mla_scratch(caps, execution_config=config)
+    scratch_plan = plan_compressed_sparse_mla_scratch(
+        caps, execution_config=config, sm_count=sm_count
+    )
     (spec,) = scratch_plan.scratch_specs()
     scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
     q = _fake(
@@ -533,7 +541,9 @@ def _lower_launch(
     )
 
     with torch.cuda.device(ordinal), FakeTensorMode():
-        device, binding, swa, indexed = _fake_binding(query, config, ordinal)
+        device, binding, swa, indexed = _fake_binding(
+            query, config, ordinal, sm_count=sm_count
+        )
         sink = (
             _fake((query.num_q_heads,), dtype=torch.float32, device=device)
             if query.attn_sink_present
@@ -684,7 +694,9 @@ def _lower_prefill_launch(
     )
 
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
-        device, binding, swa, indexed = _fake_binding(query, config, ordinal)
+        device, binding, swa, indexed = _fake_binding(
+            query, config, ordinal, sm_count=sm_count
+        )
         sink = (
             _fake((query.num_q_heads,), dtype=torch.float32, device=device)
             if query.attn_sink_present
@@ -1368,9 +1380,12 @@ def plan(
         return _caps(query, config, device.ordinal)
 
     def scratch_plan(config, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         return plan_compressed_sparse_mla_scratch(
             state_caps(config, device),
             execution_config=config,
+            sm_count=resolve_active_sm_count(device),
         )
 
     def compile_jobs(config, device):

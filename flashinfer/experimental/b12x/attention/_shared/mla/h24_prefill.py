@@ -74,6 +74,7 @@ from b12x._lib.intrinsics.packed import (
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
 )
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -92,6 +93,7 @@ from b12x.attention._shared.mla.prefill_mg import (
 from b12x.attention._shared.mla.traits import (
     H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS as DEFAULT_PREFILL_SPLITKV_MAX_ROWS,
     H24_DEFAULT_PREFILL_SPLITS as DEFAULT_PREFILL_SPLITS,
+    resolve_h24_adaptive_s1_min_live as resolve_adaptive_s1_min_live,
     resolve_h24_prefill_splits as resolve_prefill_splits,
 )
 
@@ -7314,7 +7316,7 @@ def launch_h24_prefill(
     num_splits: int | None = None,
     split_kv: bool = True,
     adaptive_s1: bool = True,
-    adaptive_s1_min_live: int = DEFAULT_ADAPTIVE_S1_MIN_LIVE,
+    adaptive_s1_min_live: int | None = None,
     out_mxfp8_values: torch.Tensor | None = None,
     out_mxfp8_scale_mma: torch.Tensor | None = None,
     inv_rope_angles: torch.Tensor | None = None,
@@ -7326,6 +7328,7 @@ def launch_h24_prefill(
     mid_lse: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
     prepared: H24PrefillLaunch | None = None,
+    sm_count: int | None = None,
 ):
     """Compile (or replay ``prepared``) and launch native SM120 H24 prefill kernels.
 
@@ -7558,7 +7561,25 @@ def launch_h24_prefill(
     contig_pv = bool(contig_pv)
     predeq_pv = bool(predeq_pv) and contig_pv
     adaptive_s1 = bool(adaptive_s1)
-    adaptive_s1_min_live = max(1, int(adaptive_s1_min_live))
+    cap = (
+        tuple(torch.cuda.get_device_capability(q.device))
+        if q.device.type == "cuda"
+        else None
+    )
+    active_sms = (
+        int(get_active_sm_count(q.device, available_sms=sm_count))
+        if q.device.type == "cuda"
+        else sm_count
+    )
+    adaptive_s1_min_live = (
+        resolve_adaptive_s1_min_live(
+            DEFAULT_ADAPTIVE_S1_MIN_LIVE,
+            compute_capability=cap,
+            sm_count=active_sms,
+        )
+        if adaptive_s1_min_live is None
+        else max(1, int(adaptive_s1_min_live))
+    )
 
     num_splits_i = (
         1
@@ -7569,6 +7590,8 @@ def launch_h24_prefill(
             num_splits=num_splits,
             use_v2=use_v2,
             split_kv=split_kv,
+            compute_capability=cap,
+            sm_count=active_sms,
         )
     )
 
@@ -7945,11 +7968,12 @@ def run_h24_prefill(
     contig_pv: bool = True,
     predeq_pv: bool = True,
     adaptive_s1: bool = True,
-    adaptive_s1_min_live: int = DEFAULT_ADAPTIVE_S1_MIN_LIVE,
+    adaptive_s1_min_live: int | None = None,
     mid_out: torch.Tensor | None = None,
     mid_lse: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
     prepared: H24PrefillLaunch | None = None,
+    sm_count: int | None = None,
 ):
     """High-level typed entrypoint for native SM120 24-head DSV4.1 BF16 MLA prefill."""
     from b12x._lib.compile_plan import compile_only_launches_enabled
@@ -8083,6 +8107,7 @@ def run_h24_prefill(
         mid_lse=mid_lse,
         split_arrive=split_arrive,
         prepared=prepared,
+        sm_count=sm_count,
     )
     if compile_only_launches_enabled():
         return result

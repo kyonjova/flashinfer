@@ -67,6 +67,67 @@ H24_DEFAULT_PREFILL_SPLITS = 4
 H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS = 128
 
 
+def _resolve_sm121_h24_prefill_splits(
+    rows: int,
+    n_tiles: int,
+    *,
+    sms: int,
+    max_rows: int,
+) -> int:
+    """Resolve wave-balanced H24 prefill Split-KV count on SM121 (<= 64 SMs).
+
+    SM120 defaults hardcode ``S=4`` across ``rows <= 128`` for 170+ SMs, which
+    oversplits 48-SM GB10 into extra waves and BF16 partial merge traffic once
+    ``rows`` approaches or matches SM multiples, while underfilling at small
+    ``rows`` (1..8) on dual-cache 34..40-tile layers.
+    """
+    rows_i = int(rows)
+    if rows_i <= 0 or rows_i > int(max_rows) or n_tiles < 2:
+        return 1
+    max_s = min(n_tiles, H24_FUSED_MERGE_MAX_SPLITS)
+    if n_tiles <= 12:
+        # Short SWA-only windows (e.g. 8 tiles): merge overhead dominates once
+        # rows cover at least 2/3 of a wave; smaller rows fill one wave.
+        if rows_i >= (2 * sms) // 3:
+            return 1
+        if rows_i <= 2:
+            return min(max_s, 8)
+        return min(max_s, 4, max(1, sms // rows_i))
+    # Dual-cache / long windows (> 12 tiles, e.g. 34..40 tiles):
+    if rows_i <= 4:
+        return max_s
+    if rows_i % sms == 0:
+        return 1
+    if rows_i < sms and sms % rows_i == 0:
+        return min(max_s, sms // rows_i)
+    # Non-divisor rows (e.g. 32, 64, 128 on 48 SMs): minimize wave-tile work +
+    # split merge penalty (ties prefer fewer splits).
+    candidates = tuple(s for s in (1, 2, 3, 4) if s <= max_s)
+    return min(
+        candidates,
+        key=lambda s: (
+            ((rows_i * s + sms - 1) // sms) * ((n_tiles + s - 1) // s)
+            + (2 * s if s > 1 else 0),
+            s,
+        ),
+    )
+
+
+def resolve_h24_adaptive_s1_min_live(
+    default_min_live: int,
+    *,
+    compute_capability: tuple[int, int] | None = None,
+    sm_count: int | None = None,
+) -> int:
+    """Resolve runtime adaptive S=1 live-row threshold (SM121 caps at active SMs)."""
+    base = max(1, int(default_min_live))
+    if compute_capability == (12, 1):
+        sms = 48 if (sm_count is None or int(sm_count) <= 0) else int(sm_count)
+        if 0 < sms <= 64:
+            return min(base, sms)
+    return base
+
+
 def resolve_h24_prefill_splits(
     rows: int,
     num_tiles: int,
@@ -76,6 +137,8 @@ def resolve_h24_prefill_splits(
     split_kv: bool = True,
     max_rows: int = H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS,
     default_splits: int = H24_DEFAULT_PREFILL_SPLITS,
+    compute_capability: tuple[int, int] | None = None,
+    sm_count: int | None = None,
 ) -> int:
     """Resolve H24 prefill split-KV split count (1 = single-pass, 2..10 = split-KV + fused merge)."""
     n_tiles = int(num_tiles)
@@ -88,6 +151,12 @@ def resolve_h24_prefill_splits(
         return min(target, n_tiles, H24_FUSED_MERGE_MAX_SPLITS)
     if not bool(split_kv) or int(rows) > int(max_rows):
         return 1
+    if compute_capability == (12, 1):
+        sms = 48 if (sm_count is None or int(sm_count) <= 0) else int(sm_count)
+        if 0 < sms <= 64:
+            return _resolve_sm121_h24_prefill_splits(
+                int(rows), n_tiles, sms=sms, max_rows=int(max_rows)
+            )
     target = int(default_splits)
     if target <= 1:
         return 1

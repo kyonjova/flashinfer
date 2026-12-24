@@ -574,6 +574,7 @@ def run_unified_prefill(
                 mid_lse=h24_mid_lse,
                 split_arrive=h24_split_arrive,
                 prepared=prepared_h24,
+                sm_count=sm_count,
             )
             if compile_only_launches_enabled():
                 return (h24_result,)

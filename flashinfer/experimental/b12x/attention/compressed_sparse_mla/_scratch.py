@@ -323,6 +323,8 @@ def _mapped_index_width(caps, execution_config):
 def _h24_prefill_splits(
     caps: B12XCompressedSparseMLAScratchCaps,
     execution_config: object | None,
+    *,
+    sm_count: int | None = None,
 ) -> int:
     if (
         execution_config is None
@@ -342,12 +344,29 @@ def _h24_prefill_splits(
         else 0
     )
     num_tiles = num_main_tiles + num_extra_tiles
-    return int(resolve_h24_prefill_splits(int(caps.max_q_rows), num_tiles))
+    cap = None
+    active_sms = sm_count
+    dev = torch.device(caps.device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        from b12x._lib.utils.device import get_active_sm_count
+
+        cap = tuple(torch.cuda.get_device_capability(dev))
+        active_sms = int(get_active_sm_count(dev, available_sms=sm_count))
+    return int(
+        resolve_h24_prefill_splits(
+            int(caps.max_q_rows),
+            num_tiles,
+            compute_capability=cap,
+            sm_count=active_sms,
+        )
+    )
 
 
 def _compressed_sparse_mla_scratch_layout(
     caps: B12XCompressedSparseMLAScratchCaps,
     execution_config: object | None = None,
+    *,
+    sm_count: int | None = None,
 ) -> _B12XCompressedSparseMLAScratchLayout:
     max_total_q = max(int(caps.max_q_rows), 1)
     max_chunks_per_row = max(int(caps.max_chunks_per_row), 1)
@@ -362,7 +381,7 @@ def _compressed_sparse_mla_scratch_layout(
     needs_output_buffer = (not caps.fused_mxfp8_wo) and (
         needs_split_buffers or caps.output_mode != "provided"
     )
-    h24_splits = _h24_prefill_splits(caps, execution_config)
+    h24_splits = _h24_prefill_splits(caps, execution_config, sm_count=sm_count)
 
     cursor = 0
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
@@ -964,6 +983,7 @@ def plan_compressed_sparse_mla_scratch(
     caps: B12XCompressedSparseMLAScratchCaps,
     *,
     execution_config: object | None = None,
+    sm_count: int | None = None,
 ) -> B12XCompressedSparseMLAScratchPlan:
     if caps.max_chunks_per_row is None:
         caps = replace(
@@ -974,7 +994,9 @@ def plan_compressed_sparse_mla_scratch(
         execution_config, "max_chunks_per_row", None
     ):
         raise ValueError("caps.max_chunks_per_row must match execution_config")
-    layout = _compressed_sparse_mla_scratch_layout(caps, execution_config)
+    layout = _compressed_sparse_mla_scratch_layout(
+        caps, execution_config, sm_count=sm_count
+    )
     return B12XCompressedSparseMLAScratchPlan(
         caps=caps,
         layout=layout,
