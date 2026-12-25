@@ -96,14 +96,18 @@ def _resolve_sm121_h24_prefill_splits(
     # Dual-cache / long windows (> 12 tiles, e.g. 34..40 tiles):
     if rows_i <= 4:
         return max_s
-    if rows_i % sms == 0:
+    if rows_i == sms:
         return 1
     if rows_i < sms and sms % rows_i == 0:
         return min(max_s, sms // rows_i)
-    # Non-divisor rows (e.g. 32, 64, 128 on 48 SMs): minimize wave-tile work +
-    # split merge penalty (ties prefer fewer splits). Here n_tiles > 12 so max_s == 10.
+    # For rows >= 2 * sms, keep S >= 2 so H24PrefillSplitKernel handles dense
+    # batches via its faster runtime use_s1_fast path (live_rows >= 2 * sms)
+    # while still splitting sparse batches across SMs.
+    candidates = (2, 3, 4) if rows_i >= 2 * sms else (1, 2, 3, 4)
+    # Non-divisor rows (e.g. 32, 64, 80, 96, 128 on 48 SMs): minimize wave-tile
+    # work + split merge penalty (ties prefer fewer splits). Here n_tiles > 12 so max_s == 10.
     return min(
-        (1, 2, 3, 4),
+        candidates,
         key=lambda s: (
             ((rows_i * s + sms - 1) // sms) * ((n_tiles + s - 1) // s)
             + (2 * s if s > 1 else 0),
@@ -129,11 +133,11 @@ def resolve_h24_adaptive_s1_min_live(
     compute_capability: tuple[int, int] | None = None,
     sm_count: int | None = None,
 ) -> int:
-    """Resolve runtime adaptive S=1 live-row threshold (SM121 caps at active SMs)."""
+    """Resolve runtime adaptive S=1 live-row threshold (SM121 caps at 2x active SMs)."""
     base = max(1, int(default_min_live))
     sms = _sm121_compact_sm_count(compute_capability, sm_count)
     if sms is not None:
-        return min(base, sms)
+        return min(base, 2 * sms)
     return base
 
 

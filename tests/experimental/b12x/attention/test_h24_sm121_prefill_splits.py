@@ -40,7 +40,7 @@ _SM_SCALE = 1.0 / math.sqrt(512.0)
         (32, 40, 3),
         (48, 40, 1),
         (64, 40, 3),
-        (96, 40, 1),
+        (96, 40, 2),
         (128, 40, 3),
         (129, 40, 1),
         # Dual-cache 34 tiles (SWA=128 + IDX=2048) on 48-SM GB10:
@@ -50,8 +50,8 @@ _SM_SCALE = 1.0 / math.sqrt(512.0)
         (32, 34, 3),
         (48, 34, 1),
         (64, 34, 3),
-        (96, 34, 1),
-        (128, 34, 1),
+        (96, 34, 2),
+        (128, 34, 3),
         # SWA-only 8 tiles (SWA=512) on 48-SM GB10:
         (1, 8, 8),
         (2, 8, 8),
@@ -110,14 +110,15 @@ def test_non_sm121_and_explicit_overrides_invariant() -> None:
             == 96
         )
 
-    # SM121 adaptive_s1_min_live caps at active SM count.
+    # SM121 adaptive_s1_min_live caps at 2x active SM count (avoids overriding
+    # planned S=3 at dense R=64 while keeping R>=96 / 80 on use_s1_fast).
     assert (
         resolve_h24_adaptive_s1_min_live(96, compute_capability=(12, 1), sm_count=48)
-        == 48
+        == 96
     )
     assert (
         resolve_h24_adaptive_s1_min_live(96, compute_capability=(12, 1), sm_count=40)
-        == 40
+        == 80
     )
 
     # Explicit num_splits always honored on SM121.
