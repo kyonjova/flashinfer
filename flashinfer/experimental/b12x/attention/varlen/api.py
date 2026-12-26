@@ -141,15 +141,18 @@ def _run_out_fake(
     softmax_scale,
     handle,
 ) -> None:
-    if type(handle) is not int:
+    symbolic_handle = isinstance(handle, torch.SymInt)
+    if not symbolic_handle and type(handle) is not int:
         raise TypeError(f"plan handle must be an integer, got {type(handle).__name__}")
-    plan = plan_from_handle(handle)
-    if not isinstance(plan, Plan) or plan.contract.component_id != "attention.varlen":
-        raise ValueError("plan handle does not name an attention.varlen plan")
-    if plan.query.variant != "varlen":
-        raise ValueError(
-            "varlen_attention_out requires a varlen plan, not plan_batched"
-        )
+    plan = None
+    if not symbolic_handle:
+        plan = plan_from_handle(handle)
+        if not isinstance(plan, Plan) or plan.contract.component_id != "attention.varlen":
+            raise ValueError("plan handle does not name an attention.varlen plan")
+        if plan.query.variant != "varlen":
+            raise ValueError(
+                "varlen_attention_out requires a varlen plan, not plan_batched"
+            )
     for name, tensor in (
         ("q", q),
         ("k", k),
@@ -171,11 +174,14 @@ def _run_out_fake(
             require_tensor(tensor, name=name)
     if q.device.type != "cuda":
         raise ValueError("varlen_attention_out requires CUDA tensors")
-    state = require_prepared(plan, "attention.varlen", q.device)
-    if isinstance(state, _BatchedState):
-        raise ValueError(
-            "varlen_attention_out requires a varlen plan, not plan_batched"
-        )
+    state = None
+    if not symbolic_handle:
+        assert plan is not None
+        state = require_prepared(plan, "attention.varlen", q.device)
+        if isinstance(state, _BatchedState):
+            raise ValueError(
+                "varlen_attention_out requires a varlen plan, not plan_batched"
+            )
     device = q.device
     for name, tensor in (
         ("k", k),
@@ -192,6 +198,143 @@ def _run_out_fake(
     ):
         if tensor is not None and tensor.device != device:
             raise ValueError(f"{name} device {tensor.device} does not match {device}")
+    if symbolic_handle:
+        if q.dtype not in (torch.float16, torch.bfloat16):
+            raise TypeError(
+                f"q dtype {q.dtype} must be float16 or bfloat16"
+            )
+        for name, tensor in (("q", q), ("k", k), ("v", v), ("out", out)):
+            if tensor.ndim != 3:
+                raise ValueError(f"{name} must be rank-3, got rank {tensor.ndim}")
+            if tensor.dtype != q.dtype:
+                raise TypeError(
+                    f"{name} dtype {tensor.dtype} does not match q dtype {q.dtype}"
+                )
+        if not out.is_contiguous():
+            raise ValueError("attention output must be contiguous")
+        for name, tensor in (("cu_seqlens_q", cu_q), ("cu_seqlens_k", cu_k)):
+            if (
+                tensor.ndim != 1
+                or tensor.dtype != torch.int32
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(f"{name} must be a contiguous rank-1 int32 tensor")
+            lead = _concrete_int(tensor.shape[0])
+            if lead is not None and lead < 2:
+                raise ValueError(f"{name} leading dimension {lead} must be >= 2")
+        cu_q_lead = _concrete_int(cu_q.shape[0])
+        cu_k_lead = _concrete_int(cu_k.shape[0])
+        if cu_q_lead is not None and cu_k_lead is not None and cu_q_lead != cu_k_lead:
+            raise ValueError("cu_seqlens_q and cu_seqlens_k must have matching lengths")
+        k_lead = _concrete_int(k.shape[0])
+        v_lead = _concrete_int(v.shape[0])
+        if k_lead is not None and v_lead is not None and k_lead != v_lead:
+            raise ValueError("k and v must have the same number of KV rows")
+        q_heads = _concrete_int(q.shape[1])
+        q_head_dim = _concrete_int(q.shape[2])
+        k_head_dim = _concrete_int(k.shape[2])
+        v_head_dim = _concrete_int(v.shape[2])
+        out_heads = _concrete_int(out.shape[1])
+        out_vdim = _concrete_int(out.shape[2])
+        if q_head_dim is not None and k_head_dim is not None and k_head_dim != q_head_dim:
+            raise ValueError(f"k head_dim {k_head_dim} does not match q head_dim {q_head_dim}")
+        if q_heads is not None and out_heads is not None and out_heads != q_heads:
+            raise ValueError(f"out heads {out_heads} does not match q heads {q_heads}")
+        if v_head_dim is not None and out_vdim is not None and out_vdim != v_head_dim:
+            raise ValueError(f"out head_dim {out_vdim} does not match v head_dim {v_head_dim}")
+        if scratch.dtype != torch.uint8 or not scratch.is_contiguous():
+            raise ValueError("scratch must be a contiguous uint8 tensor")
+        if lse is not None:
+            if lse.ndim != 2 or lse.dtype != torch.float32:
+                raise ValueError("attention lse must be a rank-2 float32 tensor")
+            lse_heads = _concrete_int(lse.shape[0])
+            if q_heads is not None and lse_heads is not None and lse_heads != q_heads:
+                raise ValueError(f"attention lse heads {lse_heads} does not match q heads {q_heads}")
+        if sink is not None:
+            validate_sink_dtype(sink)
+            sink_len = _concrete_int(sink.shape[0]) if sink.ndim == 1 else None
+            if sink.ndim != 1 or (
+                q_heads is not None and sink_len is not None and sink_len != q_heads
+            ):
+                raise ValueError(f"attention_sink_bias must be rank-1 [{q.shape[1]}]")
+        if sink_storage is not None:
+            sink_st_len = (
+                _concrete_int(sink_storage.shape[0]) if sink_storage.ndim == 1 else None
+            )
+            if (
+                sink_storage.ndim != 1
+                or sink_storage.dtype != torch.float32
+                or not sink_storage.is_contiguous()
+                or (q_heads is not None and sink_st_len is not None and sink_st_len != q_heads)
+            ):
+                raise ValueError(
+                    f"sink_storage must be a contiguous rank-1 float32 tensor [{q.shape[1]}]"
+                )
+        if (block_indices is None) != (block_offsets is None):
+            raise ValueError("block_indices and block_offsets must be provided together")
+        for name, tensor in (
+            ("block_indices", block_indices),
+            ("block_offsets", block_offsets),
+        ):
+            if tensor is not None and (
+                tensor.ndim != 1
+                or tensor.dtype != torch.int32
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(f"{name} must be a contiguous rank-1 int32 tensor")
+        if not isinstance(max_q, torch.SymInt):
+            _explicit_max_seqlen(max_q, name="max_seqlen_q")
+        if not isinstance(max_k, torch.SymInt):
+            _explicit_max_seqlen(max_k, name="max_seqlen_k")
+        if not isinstance(softmax_scale, torch.SymFloat):
+            validate_softmax_scale(
+                softmax_scale,
+                head_dim=q_head_dim if q_head_dim is not None else 64,
+            )
+        all_tensors = (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("cu_seqlens_q", cu_q),
+            ("cu_seqlens_k", cu_k),
+            ("out", out),
+            ("lse", lse),
+            ("scratch", scratch),
+            ("attention_sink_bias", sink),
+            ("sink_storage", sink_storage),
+            ("block_indices", block_indices),
+            ("block_offsets", block_offsets),
+        )
+        writable_names = {"out", "scratch"}
+        if lse is not None:
+            writable_names.add("lse")
+        if sink_storage is not None:
+            writable_names.add("sink_storage")
+        check_autograd_and_views(
+            all_tensors,
+            writable_names=frozenset(writable_names),
+            check_inference_mutation=False,
+        )
+        require_writable_disjoint(
+            (
+                ("out", out),
+                ("lse", lse),
+                ("scratch", scratch),
+                ("sink_storage", sink_storage),
+            ),
+            (
+                ("q", q),
+                ("k", k),
+                ("v", v),
+                ("cu_seqlens_q", cu_q),
+                ("cu_seqlens_k", cu_k),
+                ("attention_sink_bias", sink),
+                ("block_indices", block_indices),
+                ("block_offsets", block_offsets),
+            ),
+        )
+        return
+    assert plan is not None and state is not None
     inv = plan.invocation
     expected_dtype = getattr(torch, inv["dtype"])
     for name, tensor in (("q", q), ("k", k), ("v", v), ("out", out)):

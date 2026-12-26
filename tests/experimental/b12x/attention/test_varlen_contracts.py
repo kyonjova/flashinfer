@@ -482,6 +482,196 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
             plan_obj.handle,
         )
 
+        # Symbolic plan handle (lifted by ignition AOT forward compilation) succeeds
+        # while still enforcing plan-independent tensor/scalar/disjointness contracts.
+        sym_handle = shape_env.create_unbacked_symint()
+        varlen_api._run_out_fake(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            out,
+            lse,
+            scratch,
+            None,
+            None,
+            None,
+            None,
+            32,
+            32,
+            128**-0.5,
+            sym_handle,
+        )
+        with pytest.raises(TypeError, match="dtype"):
+            varlen_api._run_out_fake(
+                q.to(torch.float32),
+                k.to(torch.float32),
+                v.to(torch.float32),
+                cu_q,
+                cu_k,
+                out.to(torch.float32),
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(TypeError, match="dtype"):
+            varlen_api._run_out_fake(
+                q,
+                k.to(torch.float16),
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="KV rows"):
+            varlen_api._run_out_fake(
+                q,
+                k[:16],
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="softmax_scale"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.0,
+                sym_handle,
+            )
+        with pytest.raises(TypeError, match="softmax_scale"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                True,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="block_indices"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                torch.empty((4,), dtype=torch.int32, device="cuda:0"),
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="overlap"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                q,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+
+        # FunctionalTensor wrapping FakeTensor (as produced during aot_compile)
+        # preserves disjointness checks without touching data_ptr().
+        from torch._subclasses.functional_tensor import (
+            FunctionalTensor,
+            FunctionalTensorMode,
+        )
+
+        pool = torch.empty((128, 4, 128), dtype=torch.bfloat16, device="cuda:0")
+        with FunctionalTensorMode():
+            fq = FunctionalTensor.to_functional(pool[:64])
+            fout_ok = FunctionalTensor.to_functional(pool[64:])
+            fout_bad = FunctionalTensor.to_functional(pool[32:96])
+            fk = FunctionalTensor.to_functional(k)
+            fv = FunctionalTensor.to_functional(v)
+            fcu_q = FunctionalTensor.to_functional(cu_q)
+            fcu_k = FunctionalTensor.to_functional(cu_k)
+            flse = FunctionalTensor.to_functional(lse)
+            fscratch = FunctionalTensor.to_functional(scratch)
+            assert _contracts.is_fake_tensor(fq)
+            assert not _contracts.spans_overlap(fq, fout_ok)
+            assert _contracts.spans_overlap(fq, fout_bad)
+            varlen_api._run_out_fake(
+                fq, fk, fv, fcu_q, fcu_k, fout_ok, flse, fscratch,
+                None, None, None, None, 32, 32, 128**-0.5, plan_obj.handle,
+            )
+            varlen_api._run_out_fake(
+                fq, fk, fv, fcu_q, fcu_k, fout_ok, flse, fscratch,
+                None, None, None, None, 32, 32, 128**-0.5, sym_handle,
+            )
+            with pytest.raises(ValueError, match="overlap"):
+                varlen_api._run_out_fake(
+                    fq, fk, fv, fcu_q, fcu_k, fout_bad, flse, fscratch,
+                    None, None, None, None, 32, 32, 128**-0.5, sym_handle,
+                )
+
         # Unknown or non-int handle fails.
         with pytest.raises(TypeError, match="handle"):
             varlen_api._run_out_fake(
@@ -2012,3 +2202,22 @@ def test_sink_storage_and_forged_sink_contracts_on_cuda():
                 128**-0.5,
                 copy_plan.handle,
             )
+
+
+@pytest.mark.cpu_only
+def test_functional_tensor_wrapping_real_tensor_enforces_contracts():
+    real_pool = torch.zeros(128, dtype=torch.uint8)
+    rf_a = torch._to_functional_tensor(real_pool[:64])
+    rf_b = torch._to_functional_tensor(real_pool[32:96])
+    rf_c = torch._to_functional_tensor(real_pool[64:])
+    assert not _contracts.is_fake_tensor(rf_a)
+    assert _contracts.spans_overlap(rf_a, rf_b)
+    assert not _contracts.spans_overlap(rf_a, rf_c)
+    _contracts.check_storage_bounds(rf_a, name="rf_a")
+    with pytest.raises(ValueError, match="overlap"):
+        _contracts.require_writable_disjoint([("a", rf_a)], [("b", rf_b)])
+    _contracts.require_writable_disjoint([("a", rf_a)], [("c", rf_c)])
+    v_before = real_pool._version
+    _contracts.bump_versions(rf_a)
+    assert real_pool._version > v_before
+
