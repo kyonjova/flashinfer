@@ -10,6 +10,21 @@ import torch
 
 from b12x._lib.compile_plan import compile_only_launches_enabled
 
+try:
+    from torch._subclasses.fake_tensor import FakeTensor as _FakeTensor
+except ImportError:
+    _FakeTensor = ()
+
+try:
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor as _FunctionalTensor,
+    )
+except ImportError:
+    _FunctionalTensor = ()
+
+_IS_FUNCTIONAL_TENSOR = getattr(torch, "_is_functional_tensor", None)
+_FROM_FUNCTIONAL_TENSOR = getattr(torch, "_from_functional_tensor", None)
+
 INT32_MAX = (1 << 31) - 1
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 _FP32_MIN_NORMAL = float(torch.finfo(torch.float32).tiny)
@@ -19,17 +34,21 @@ _SINK_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def _unwrap_tracing_tensor(tensor: torch.Tensor) -> torch.Tensor:
     while True:
-        if isinstance(tensor, torch._subclasses.functional_tensor.FunctionalTensor):
+        if _FunctionalTensor and isinstance(tensor, _FunctionalTensor):
             tensor = tensor.elem
-        elif torch._is_functional_tensor(tensor):
-            tensor = torch._from_functional_tensor(tensor)
+        elif (
+            _IS_FUNCTIONAL_TENSOR is not None
+            and _FROM_FUNCTIONAL_TENSOR is not None
+            and _IS_FUNCTIONAL_TENSOR(tensor)
+        ):
+            tensor = _FROM_FUNCTIONAL_TENSOR(tensor)
         else:
             return tensor
 
 
 def _is_raw_fake_tensor(tensor: torch.Tensor) -> bool:
-    return bool(getattr(tensor, "_is_fake", False)) or isinstance(
-        tensor, torch._subclasses.fake_tensor.FakeTensor
+    return bool(getattr(tensor, "_is_fake", False)) or (
+        bool(_FakeTensor) and isinstance(tensor, _FakeTensor)
     )
 
 
@@ -166,8 +185,7 @@ def validate_int32_bound(value: int, *, name: str) -> None:
         raise ValueError(f"{name}={value} exceeds int32 kernel launch bounds")
 
 
-def has_internal_overlap(tensor: torch.Tensor) -> bool:
-    tensor = _unwrap_tracing_tensor(tensor)
+def _has_internal_overlap_raw(tensor: torch.Tensor) -> bool:
     if _is_raw_fake_tensor(tensor) or tensor.numel() <= 1:
         return False
     dims = [
@@ -183,6 +201,10 @@ def has_internal_overlap(tensor: torch.Tensor) -> bool:
             return True
         running_max += (size - 1) * stride
     return False
+
+
+def has_internal_overlap(tensor: torch.Tensor) -> bool:
+    return _has_internal_overlap_raw(_unwrap_tracing_tensor(tensor))
 
 
 def check_storage_bounds(tensor: torch.Tensor, *, name: str) -> None:
@@ -328,7 +350,7 @@ def require_writable_disjoint(
 ) -> None:
     writable_entries = [_span_entry(name, t) for name, t in writable if t is not None]
     for name, tensor, _, is_fake, _, _ in writable_entries:
-        if not is_fake and has_internal_overlap(tensor):
+        if not is_fake and _has_internal_overlap_raw(tensor):
             raise ValueError(f"{name} must not have internal storage overlap")
     readonly_entries = [_span_entry(name, t) for name, t in readonly if t is not None]
     for idx, entry_a in enumerate(writable_entries):

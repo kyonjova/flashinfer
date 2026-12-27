@@ -483,9 +483,28 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
         )
 
         # Symbolic plan handle (lifted by ignition AOT forward compilation) succeeds
-        # while still enforcing plan-independent tensor/scalar/disjointness contracts.
+        # through both _run_out_fake and the registered custom-op dispatcher while
+        # still enforcing plan-independent tensor/scalar/disjointness contracts.
         sym_handle = shape_env.create_unbacked_symint()
         varlen_api._run_out_fake(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            out,
+            lse,
+            scratch,
+            None,
+            None,
+            None,
+            None,
+            32,
+            32,
+            128**-0.5,
+            sym_handle,
+        )
+        torch.ops.b12x.varlen_attention_out(
             q,
             k,
             v,
@@ -544,7 +563,7 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
         with pytest.raises(ValueError, match="KV rows"):
             varlen_api._run_out_fake(
                 q,
-                k[:16],
+                k.narrow(0, 0, 16),
                 v,
                 cu_q,
                 cu_k,
@@ -552,6 +571,139 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
                 lse,
                 scratch,
                 None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="k heads"):
+            varlen_api._run_out_fake(
+                q,
+                torch.empty((32, 1, 128), dtype=torch.bfloat16, device="cuda:0"),
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="divisible"):
+            varlen_api._run_out_fake(
+                q,
+                torch.empty((32, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((32, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="positive dimensions"):
+            varlen_api._run_out_fake(
+                torch.empty((32, 4, 0), dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((32, 4, 0), dtype=torch.bfloat16, device="cuda:0"),
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                None,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="out leading dimension"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                torch.empty((16, 4, 128), dtype=torch.bfloat16, device="cuda:0"),
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="lse columns"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                torch.empty((4, 16), dtype=torch.float32, device="cuda:0"),
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="sink_storage"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                torch.empty((4,), dtype=torch.float32, device="cuda:0"),
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="conversion storage"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                torch.empty((4,), dtype=torch.bfloat16, device="cuda:0"),
                 None,
                 None,
                 None,
@@ -646,9 +798,9 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
 
         pool = torch.empty((128, 4, 128), dtype=torch.bfloat16, device="cuda:0")
         with FunctionalTensorMode():
-            fq = FunctionalTensor.to_functional(pool[:64])
-            fout_ok = FunctionalTensor.to_functional(pool[64:])
-            fout_bad = FunctionalTensor.to_functional(pool[32:96])
+            fq = FunctionalTensor.to_functional(pool.narrow(0, 0, 64))
+            fout_ok = FunctionalTensor.to_functional(pool.narrow(0, 64, 64))
+            fout_bad = FunctionalTensor.to_functional(pool.narrow(0, 32, 64))
             fk = FunctionalTensor.to_functional(k)
             fv = FunctionalTensor.to_functional(v)
             fcu_q = FunctionalTensor.to_functional(cu_q)
@@ -659,17 +811,59 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
             assert not _contracts.spans_overlap(fq, fout_ok)
             assert _contracts.spans_overlap(fq, fout_bad)
             varlen_api._run_out_fake(
-                fq, fk, fv, fcu_q, fcu_k, fout_ok, flse, fscratch,
-                None, None, None, None, 32, 32, 128**-0.5, plan_obj.handle,
+                fq,
+                fk,
+                fv,
+                fcu_q,
+                fcu_k,
+                fout_ok,
+                flse,
+                fscratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                128**-0.5,
+                plan_obj.handle,
             )
             varlen_api._run_out_fake(
-                fq, fk, fv, fcu_q, fcu_k, fout_ok, flse, fscratch,
-                None, None, None, None, 32, 32, 128**-0.5, sym_handle,
+                fq,
+                fk,
+                fv,
+                fcu_q,
+                fcu_k,
+                fout_ok,
+                flse,
+                fscratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                128**-0.5,
+                sym_handle,
             )
             with pytest.raises(ValueError, match="overlap"):
                 varlen_api._run_out_fake(
-                    fq, fk, fv, fcu_q, fcu_k, fout_bad, flse, fscratch,
-                    None, None, None, None, 32, 32, 128**-0.5, sym_handle,
+                    fq,
+                    fk,
+                    fv,
+                    fcu_q,
+                    fcu_k,
+                    fout_bad,
+                    flse,
+                    fscratch,
+                    None,
+                    None,
+                    None,
+                    None,
+                    32,
+                    32,
+                    128**-0.5,
+                    sym_handle,
                 )
 
         # Unknown or non-int handle fails.
@@ -2220,4 +2414,3 @@ def test_functional_tensor_wrapping_real_tensor_enforces_contracts():
     v_before = real_pool._version
     _contracts.bump_versions(rf_a)
     assert real_pool._version > v_before
-
