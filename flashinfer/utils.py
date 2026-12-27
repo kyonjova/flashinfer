@@ -254,10 +254,59 @@ _cache_buf: Dict[Tuple[str, torch.device], torch.Tensor] = {}
 _cache_buf_retired: List[torch.Tensor] = []
 
 
+def _get_scoped_cache_buf(
+    scope,
+    full_key: Tuple[object, ...],
+    num_bytes: int,
+    resolved_device: torch.device,
+    dev_type: str,
+    zero_init: bool,
+) -> torch.Tensor:
+    from ._device_constants import allocate_constant
+
+    with scope._lock:
+        buf = scope._entries.get(full_key)
+        if buf is None or buf.size(0) < num_bytes:
+            if (
+                dev_type == "cuda"
+                and torch.cuda.is_initialized()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError(
+                    f"cache buffer {full_key[1]!r} is not initialized for CUDA graph "
+                    "capture; prewarm before capturing"
+                )
+            if buf is not None:
+                retired = scope._entries.setdefault((full_key[0], "__retired__"), [])
+                retired.append(buf)
+            buf = allocate_constant(
+                (num_bytes,),
+                dtype=torch.uint8,
+                device=resolved_device,
+            )
+            if zero_init:
+                buf.zero_()
+            scope._entries[full_key] = buf
+        return buf
+
+
 def _get_cache_buf(
     name: str, num_bytes: int, device: torch.device, zero_init: bool = False
 ) -> torch.Tensor:
     """Return the process-wide ``name`` scratch buffer, grown to ``num_bytes``."""
+    from ._device_constants import active_scope, normalize_device
+
+    scope = active_scope()
+    if scope.allocator is not None:
+        resolved, dev_type, dev_index = normalize_device(device)
+        return _get_scoped_cache_buf(
+            scope,
+            ("_cache_buf", name, dev_type, dev_index),
+            num_bytes,
+            resolved,
+            dev_type,
+            zero_init,
+        )
     key = (name, device)
     buf = _cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
@@ -292,7 +341,28 @@ def _get_stream_cache_buf(
     Under CUDA graph capture the key is the capture stream, so graphs captured
     on one stream share the buffer. That is safe only for stateless scratch and
     only if those graphs never replay concurrently.
+
+    When an exporter binds a ``persistent_constant_allocator`` scope (such as
+    Ignition ``CoreStorage``), buffers are allocated through that scope's
+    allocator and cached per-scope instead of escaping into a bare default
+    ``torch.cuda.MemPool()``.
     """
+    from ._device_constants import active_scope, normalize_device
+
+    scope = active_scope()
+    if scope.allocator is not None:
+        resolved, dev_type, dev_index = normalize_device(device)
+        stream_handle = (
+            torch._C._cuda_getCurrentRawStream(dev_index) if dev_type == "cuda" else 0
+        )
+        return _get_scoped_cache_buf(
+            scope,
+            ("_stream_cache_buf", name, dev_type, dev_index, stream_handle),
+            num_bytes,
+            resolved,
+            dev_type,
+            zero_init,
+        )
     index = device.index
     if index is None:
         index = torch.cuda.current_device()
