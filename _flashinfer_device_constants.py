@@ -63,11 +63,13 @@ def _contains_cuda_tensor(value: object) -> bool:
 
 
 class DeviceConstantScope:
-    """Isolated constant cache paired with an optional persistent tensor allocator."""
+    """Isolated constant and scratch-buffer cache paired with an optional persistent allocator."""
 
     def __init__(self, allocator: ConstantAllocator | None = None) -> None:
         self._allocator: ConstantAllocator | None = allocator
         self._entries: dict[tuple[object, ...], object] = {}
+        self._scratch_entries: dict[tuple[object, ...], torch.Tensor] = {}
+        self._retired_scratch: list[torch.Tensor] = []
         self._lock = RLock()
 
     @property
@@ -82,10 +84,54 @@ class DeviceConstantScope:
         with self._lock:
             return dict(self._entries)
 
+    def get_scratch_buffer(
+        self,
+        kind: str,
+        name: str,
+        num_bytes: int,
+        resolved_device: torch.device,
+        *,
+        stream_handle: int | None = None,
+        zero_init: bool = False,
+    ) -> torch.Tensor:
+        """Return or grow a scope-local uint8 scratch buffer via the bound allocator.
+
+        Scratch buffers and retired buffers are tracked privately so they do not
+        appear in ``len(scope)`` or ``snapshot()`` (which expose immutable device
+        constants only). When ``stream_handle`` is provided, buffers are keyed
+        strictly per stream so distinct streams (including concurrent or forked
+        CUDA graph capture streams) never alias scratch storage.
+        """
+        dev_type = resolved_device.type
+        dev_index = resolved_device.index
+        full_key: tuple[object, ...] = (
+            (kind, name, dev_type, dev_index)
+            if stream_handle is None
+            else (kind, name, dev_type, dev_index, stream_handle)
+        )
+        with self._lock:
+            buf = self._scratch_entries.get(full_key)
+            if buf is not None and buf.size(0) >= num_bytes:
+                return buf
+            new_buf = allocate_constant(
+                (num_bytes,),
+                dtype=torch.uint8,
+                device=resolved_device,
+                allocate=self._allocator,
+            )
+            if zero_init:
+                new_buf.zero_()
+            if buf is not None:
+                self._retired_scratch.append(buf)
+            self._scratch_entries[full_key] = new_buf
+            return new_buf
+
     def clear(self, *, name: str | None = None) -> None:
         with self._lock:
             if name is None:
                 self._entries.clear()
+                self._scratch_entries.clear()
+                self._retired_scratch.clear()
                 return
             stale = [key for key in self._entries if key and key[0] == name]
             for key in stale:
