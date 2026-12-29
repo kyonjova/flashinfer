@@ -950,6 +950,7 @@ class RoceOneshotAllReduce:
             "world_size": self.world_size,
             "ring": self.ring,
             "ring_open": self.ring_open,
+            "ring_rsag_allreduce": self.ring_rsag_allreduce,
             "max_rails": MAX_RAILS,
             "lanes": self.lanes,
             "relay": self.relay,
