@@ -1007,7 +1007,11 @@ def _parameters(query, device):
         requires_mq_dense = _requires_multiquery_dense(query)
         cta_values = configuration_values(query, device, sms=eff_sms)
         if requires_mq_dense:
-            from ._mxfp4_preparation import _query_num_requests, _query_request_aligned
+            from ._mxfp4_preparation import (
+                _query_multiquery_num_groups,
+                _query_num_requests,
+                _query_request_aligned,
+            )
 
             num_req = _query_num_requests(query)
             req_aligned = _query_request_aligned(query)
@@ -1026,7 +1030,7 @@ def _parameters(query, device):
                 tuning_width,
                 eff_sms,
                 mq_qt,
-                num_groups=num_req if req_aligned and mq_qt <= 6 else None,
+                num_groups=_query_multiquery_num_groups(query, mq_qt),
                 compute_capability=cap,
             )
             max_c = (
