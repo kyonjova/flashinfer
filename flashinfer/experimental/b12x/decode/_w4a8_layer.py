@@ -274,6 +274,13 @@ GB202_MID_M_MAX_TOKENS = 128
 _NUM_PERSISTENT_BARRIERS = 12
 _FN_CTAS = 40  # Divides 4*5120=20480 (512 elems/CTA), 4*4096=16384 (use 32)
 _L2_PERSIST_DEFAULT_BYTES = 32 * 1024 * 1024
+# Rollover threshold for the signed 32-bit local epoch counter (keeps cur_epoch in
+# [1, 0x7FFFFFFE], never negative and never 0, and cooperatively zeroes sync_bytes on wrap).
+_LOCAL_EPOCH_ROLLOVER = 0x7FFFFFFE
+# Non-zero positive 24-bit ready-tile epoch tag: bit 22 always set (0x00400000..0x007FFFFF),
+# so ((ep24 << 8) | tile_t) stays positive and can never collide with cleared 0x00000000 slots.
+_READY_TILE_EPOCH_MASK = 0x003FFFFF
+_READY_TILE_EPOCH_TAG = 0x00400000
 
 
 def _fn_ctas_for_hidden(hidden_size: int) -> int:
@@ -1226,7 +1233,7 @@ def _spin_wait_eq_i32_long(addr: Int64, expected: Int32, *, loc=None, ip=None) -
 def _spin_wait_ready_tile_u32(
     addr: Int64, expected_epoch: Int32, *, loc=None, ip=None
 ) -> Int32:
-    """Spin on ready-tile slot encoding ((epoch & 0x00FFFFFF) << 8) | tile_t; return tile_t."""
+    """Spin on ready-tile slot encoding (ep24 << 8) | tile_t (ep24 != 0); return tile_t."""
     return Int32(
         llvm.inline_asm(
             T.i32(),
@@ -2266,7 +2273,7 @@ def _shared_expert_fc1_mxfp8_smallm_cta(
             cute.arch.sync_threads()
             if tid == Int32(0):
                 f_addr = Int64(splitk_flags_ptr.toint()) + Int64(n16_idx) * Int64(128)
-                prev = _atomic_add_release_gpu_i32(f_addr, Int32(1))
+                prev = _atomic_add_acq_rel_gpu_i32(f_addr, Int32(1))
                 if prev == split_k - Int32(1):
                     _st_relaxed_gpu_i32(f_addr, Int32(0))
                     smem_flag[0] = Int32(1)
@@ -2827,7 +2834,7 @@ def _shared_expert_down_midm_smem_cta(
                                     x_tok_base + Int64(k_lo + Int32(16)) * Int64(2)
                                 )
                                 bq0, bq1, sfb_q = _quant_bf16x8_to_mxfp8_4lane(
-                                    x0, x1, x2, x3
+                                    x0, x1, x2, x3, min_amax=1e-4
                                 )
                             sw0 = (Int32(kb * 32) ^ g_swiz_fp8) + (quad << Int32(2))
                             sw1 = (Int32(kb * 32 + 16) ^ g_swiz_fp8) + (
@@ -3456,6 +3463,7 @@ def _shared_expert_fc1_mxfp8_n32_smallm_cta(
                             first_n,
                             q4,
                             sf_row_stride=sh_sf_stride,
+                            min_amax=1e-4,
                         )
             else:
                 sp_base = Int64(splitk_scratch_ptr.toint()) + (
@@ -3636,6 +3644,7 @@ def _shared_expert_fc1_mxfp8_n32_smallm_cta(
                         first_n,
                         q4,
                         sf_row_stride=sh_sf_stride,
+                        min_amax=1e-4,
                     )
                     mt_r += Int32(4)
                 cute.arch.sync_threads()
@@ -4079,6 +4088,7 @@ def _shared_expert_fc1_mxfp8_n32_midm_cta(
                     first_n,
                     q4,
                     sf_row_stride=sh_sf_stride,
+                    min_amax=1e-4,
                 )
             else:
                 ep_smem[wb + r_lo * Int32(16) + q] = gl0
@@ -4273,6 +4283,7 @@ def _shared_expert_fc1_mxfp8_n32_midm_cta(
                         first_n,
                         q4,
                         sf_row_stride=sh_sf_stride,
+                        min_amax=1e-4,
                     )
                     mt_r += Int32(8)
                 cute.arch.sync_threads()
@@ -5443,7 +5454,7 @@ class W4A8DecodeLayerKernel:
                             prefixes=st13.prefixes,
                         )
                     if is_act_row:
-                        asc0 = ld_global_nc_u32(sf_row_b + Int64(k_begin * Int32(4)))
+                        asc0 = ld_global_u32(sf_row_b + Int64(k_begin * Int32(4)))
                     p0_m, v0_m = _csf_prefetch_exc0(
                         src_rec_base, vo_base, f_m, e_m, lane
                     )
@@ -5695,9 +5706,7 @@ class W4A8DecodeLayerKernel:
                             rows_div_128=(st13.rows % 128 == 0),
                         )
                         if is_act_row:
-                            nxt_asc0 = ld_global_nc_u32(
-                                sf_row_b + Int64(k_nxt * Int32(4))
-                            )
+                            nxt_asc0 = ld_global_u32(sf_row_b + Int64(k_nxt * Int32(4)))
                         nxt_p0_m, nxt_v0_m = _csf_prefetch_exc0(
                             src_rec_base, vo_base, nxt_f_m, nxt_e_m, lane
                         )
@@ -5901,7 +5910,7 @@ class W4A8DecodeLayerKernel:
                     else Uint32(0)
                 )
                 asc0 = (
-                    ld_global_nc_u32(sf_row_b + Int64(k_begin * Int32(4)))
+                    ld_global_u32(sf_row_b + Int64(k_begin * Int32(4)))
                     if (slices_per_split > Int32(0) and is_act_row)
                     else Uint32(0)
                 )
@@ -5920,7 +5929,7 @@ class W4A8DecodeLayerKernel:
                             get_ptr_as_int64(w13_sfb, my_sf + k_stride_sf + Int64(16))
                         )
                         if is_act_row:
-                            nxt_asc0 = ld_global_nc_u32(
+                            nxt_asc0 = ld_global_u32(
                                 sf_row_b + Int64((k_cur + Int32(1)) * Int32(4))
                             )
                     for kb_p in cutlass.range_constexpr(2):
@@ -6287,10 +6296,12 @@ class W4A8DecodeLayerKernel:
                     amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
                     amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
                     if lane < Int32(16):
+                        raw_amax = amax
+                        amax = fmax_f32(amax, Float32(1e-4))
                         _, sc_byte = pow2_ceil_ue8m0(
                             amax * Float32(1.0 / FLOAT8_E4M3_MAX)
                         )
-                        if amax == Float32(0.0):
+                        if raw_amax == Float32(0.0):
                             sc_byte = Uint32(127)
                         inv_sc = ue8m0_to_output_scale(sc_byte)
                         packed4 = cvt_f32x4_to_e4m3x4(
@@ -6504,9 +6515,9 @@ class W4A8DecodeLayerKernel:
                             prefixes=st13.prefixes,
                         )
                     if is_act0:
-                        asc0 = ld_global_nc_u32(sf_row0 + Int64(my_k_begin * Int32(4)))
+                        asc0 = ld_global_u32(sf_row0 + Int64(my_k_begin * Int32(4)))
                     if is_act1:
-                        asc1 = ld_global_nc_u32(sf_row1 + Int64(my_k_begin * Int32(4)))
+                        asc1 = ld_global_u32(sf_row1 + Int64(my_k_begin * Int32(4)))
                     p0_m, v0_m = _csf_prefetch_exc0(
                         src_rec_base, vo_base, f_m, e_m, lane
                     )
@@ -6908,13 +6919,9 @@ class W4A8DecodeLayerKernel:
                             rows_div_128=(st13.rows % 128 == 0),
                         )
                         if is_act0:
-                            nxt_asc0 = ld_global_nc_u32(
-                                sf_row0 + Int64(k_nxt * Int32(4))
-                            )
+                            nxt_asc0 = ld_global_u32(sf_row0 + Int64(k_nxt * Int32(4)))
                         if is_act1:
-                            nxt_asc1 = ld_global_nc_u32(
-                                sf_row1 + Int64(k_nxt * Int32(4))
-                            )
+                            nxt_asc1 = ld_global_u32(sf_row1 + Int64(k_nxt * Int32(4)))
                         nxt_p0_m, nxt_v0_m = _csf_prefetch_exc0(
                             src_rec_base, vo_base, nxt_f_m, nxt_e_m, lane
                         )
@@ -7289,12 +7296,12 @@ class W4A8DecodeLayerKernel:
                     else Uint32(0)
                 )
                 asc0 = (
-                    ld_global_nc_u32(sf_row0 + Int64(my_k_begin * Int32(4)))
+                    ld_global_u32(sf_row0 + Int64(my_k_begin * Int32(4)))
                     if (my_slices > Int32(0) and is_act0)
                     else Uint32(0)
                 )
                 asc1 = (
-                    ld_global_nc_u32(sf_row1 + Int64(my_k_begin * Int32(4)))
+                    ld_global_u32(sf_row1 + Int64(my_k_begin * Int32(4)))
                     if (my_slices > Int32(0) and is_act1)
                     else Uint32(0)
                 )
@@ -7312,11 +7319,11 @@ class W4A8DecodeLayerKernel:
                             get_ptr_as_int64(w13_sfb, my_sf + k_stride_sf + Int64(16))
                         )
                         if is_act0:
-                            nxt_asc0 = ld_global_nc_u32(
+                            nxt_asc0 = ld_global_u32(
                                 sf_row0 + Int64((k_cur + Int32(1)) * Int32(4))
                             )
                         if is_act1:
-                            nxt_asc1 = ld_global_nc_u32(
+                            nxt_asc1 = ld_global_u32(
                                 sf_row1 + Int64((k_cur + Int32(1)) * Int32(4))
                             )
                     for kb_p in cutlass.range_constexpr(2):
@@ -7799,8 +7806,10 @@ class W4A8DecodeLayerKernel:
                 amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
                 amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
                 if lane < Int32(16):
+                    raw_amax = amax
+                    amax = fmax_f32(amax, Float32(1e-4))
                     _, sc_byte = pow2_ceil_ue8m0(amax * Float32(1.0 / FLOAT8_E4M3_MAX))
-                    if amax == Float32(0.0):
+                    if raw_amax == Float32(0.0):
                         sc_byte = Uint32(127)
                     inv_sc = ue8m0_to_output_scale(sc_byte)
                     packed4 = cvt_f32x4_to_e4m3x4(
@@ -8214,7 +8223,7 @@ class W4A8DecodeLayerKernel:
                         )
                 asc0 = Uint32(0)
                 if is_act_row:
-                    w_a = ld_global_nc_u32(sf_row_b + Int64(k_cur * 4))
+                    w_a = ld_global_u32(sf_row_b + Int64(k_cur * 4))
                     asc0 = (
                         (w_a & Uint32(0xFFFF))
                         if const_expr(
@@ -8552,7 +8561,7 @@ class W4A8DecodeLayerKernel:
         def _ld_asc_n128(k_idx: int) -> Uint32:
             v = Uint32(0)
             if is_act_row:
-                w = ld_global_nc_u32(sf_row_b + Int64(k_idx * 4))
+                w = ld_global_u32(sf_row_b + Int64(k_idx * 4))
                 v = (
                     (w & Uint32(0xFFFF))
                     if const_expr(self.n64_tail and (k_idx == self.k_slices_fc2 - 1))
@@ -9319,7 +9328,7 @@ class W4A8DecodeLayerKernel:
                         get_ptr_as_int64(w2_sfb, sf_w0_i + Int64(16))
                     )
             if is_act_row:
-                w_a0 = ld_global_nc_u32(sf_row_b + Int64(k_half) * Int64(4))
+                w_a0 = ld_global_u32(sf_row_b + Int64(k_half) * Int64(4))
                 if const_expr(self.n64_tail and self.k_slices_fc2 <= 2):
                     asc_cur = (
                         (w_a0 & Uint32(0xFFFF))
@@ -9587,7 +9596,7 @@ class W4A8DecodeLayerKernel:
                             k_idx=k_cur + 2,
                         )
                     if is_act_row:
-                        w_an = ld_global_nc_u32(sf_row_b + Int64((k_cur + 2) * 4))
+                        w_an = ld_global_u32(sf_row_b + Int64((k_cur + 2) * 4))
                         asc_cur = (
                             (w_an & Uint32(0xFFFF)) if const_expr(nxt_tail) else w_an
                         )
@@ -9886,7 +9895,7 @@ class W4A8DecodeLayerKernel:
     ) -> Uint32:
         v = Uint32(0)
         if is_act:
-            w = ld_global_nc_u32(sf_row + Int64(k_idx * 4))
+            w = ld_global_u32(sf_row + Int64(k_idx * 4))
             v = (
                 (w & Uint32(0xFFFF))
                 if const_expr(self.n64_tail and (k_idx == self.k_slices_fc2 - 1))
@@ -11904,9 +11913,10 @@ class W4A8DecodeLayerKernel:
                 if nv_init < eff_rows_init:
                     eff_rows_init = nv_init
             smem_flag[0] = eff_rows_init
-            smem_flag[8] = ld_global_acquire_i32(
+            raw_epoch = ld_global_acquire_i32(
                 (Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off))
             )
+            smem_flag[8] = raw_epoch
             smem_flag[15] = Int32(gdim)
             gen_init = Uint32(0)
             if const_expr(self.world_size > 1):
@@ -11924,11 +11934,50 @@ class W4A8DecodeLayerKernel:
             ent_sense = (
                 Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off) + Int64(256)
             )
+            is_epoch_rollover = (raw_epoch >= Int32(_LOCAL_EPOCH_ROLLOVER)) or (
+                raw_epoch < Int32(0)
+            )
             prev_ent = _atomic_add_acq_rel_gpu_i32(ent_cnt, Int32(1))
-            if prev_ent == Int32(gdim) - Int32(1):
-                _st_relaxed_gpu_i32(ent_cnt, Int32(0))
-                st_global_release_i32(ent_sense, smem_flag[8] + Int32(1))
+            if is_epoch_rollover:
+                if prev_ent == Int32(gdim) - Int32(1):
+                    _st_relaxed_gpu_i32(ent_cnt, Int32(0))
+                    st_global_release_i32(ent_sense, Int32(-1))
+                else:
+                    _spin_wait_eq_i32(ent_sense, Int32(-1))
+            else:
+                if prev_ent == Int32(gdim) - Int32(1):
+                    _st_relaxed_gpu_i32(ent_cnt, Int32(0))
+                    st_global_release_i32(ent_sense, raw_epoch + Int32(1))
         cute.arch.sync_threads()
+        if (smem_flag[8] >= Int32(_LOCAL_EPOCH_ROLLOVER)) or (smem_flag[8] < Int32(0)):
+            # Rollover (once every 2^31 - 2 launches): cooperatively zero all sync/sense
+            # words outside [epoch_word_off, epoch_word_off + 384) so wrapping back to
+            # epoch 1 can never collide with stale sense values from earlier launches.
+            n_sync_words = Int32(layout.sync_bytes // 4)
+            ep_lo_w = Int32(layout.epoch_word_off // 4)
+            ep_hi_w = Int32((layout.epoch_word_off + 384) // 4)
+            w_idx = cta * Int32(self.threads) + tid
+            w_step = Int32(gdim) * Int32(self.threads)
+            scratch_base_r = Int64(scratch_ptr.toint())
+            while w_idx < n_sync_words:
+                if (w_idx < ep_lo_w) or (w_idx >= ep_hi_w):
+                    _st_relaxed_gpu_i32(
+                        scratch_base_r + Int64(w_idx) * Int64(4), Int32(0)
+                    )
+                w_idx += w_step
+            fence_acq_rel_gpu()
+            cute.arch.sync_threads()
+            if tid == Int32(0):
+                ent_cnt_r = scratch_base_r + Int64(layout.epoch_word_off) + Int64(128)
+                ent_sense_r = scratch_base_r + Int64(layout.epoch_word_off) + Int64(256)
+                prev_ent_r = _atomic_add_acq_rel_gpu_i32(ent_cnt_r, Int32(1))
+                if prev_ent_r == Int32(gdim) - Int32(1):
+                    _st_relaxed_gpu_i32(ent_cnt_r, Int32(0))
+                    st_global_release_i32(ent_sense_r, Int32(1))
+                else:
+                    _spin_wait_eq_i32(ent_sense_r, Int32(1))
+                smem_flag[8] = Int32(0)
+            cute.arch.sync_threads()
         rows = smem_flag[0]
 
         # =====================================================================
@@ -12125,6 +12174,7 @@ class W4A8DecodeLayerKernel:
                             head_dim=self.head_dim,
                             nope_dim=self.nope_dim,
                             rope_dim=self.rope_dim,
+                            min_amax=1e-4,
                         )
                     _producer_barrier(
                         _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
@@ -12176,6 +12226,7 @@ class W4A8DecodeLayerKernel:
                             eff_split_k=eff_wo_sk_p0,
                             use_mxfp8_mma=self.use_mxfp8_wo_a,
                             emit_mxfp8_out=self.use_mxfp8_wo_b,
+                            min_amax=1e-4,
                         )
                     elif const_expr(self.is_small_m):
                         wo_a_tile_cta(
@@ -12236,6 +12287,7 @@ class W4A8DecodeLayerKernel:
                             flag_stride_bytes=128,
                             eff_split_k=eff_wo_sk_p0,
                             emit_mxfp8_out=self.use_mxfp8_wo_b,
+                            min_amax=1e-4,
                         )
                     else:
                         wo_a_midm_smem_cta(
@@ -12268,6 +12320,7 @@ class W4A8DecodeLayerKernel:
                             eff_split_k=eff_wo_sk_p0,
                             use_mxfp8_mma=self.use_mxfp8_wo_a,
                             emit_mxfp8_out=self.use_mxfp8_wo_b,
+                            min_amax=1e-4,
                         )
                     if smem_flag[0] != Int32(0):
                         if smem_flag[6] == Int32(2):
@@ -13106,6 +13159,7 @@ class W4A8DecodeLayerKernel:
                                         emit_mxfp8=True,
                                         emit_scale_rows=True,
                                         emit_scale_mma=False,
+                                        min_amax=1e-4,
                                         use_reg_y=True,
                                         reg_y0=p1_ry0,
                                         reg_y1=p1_ry1,
@@ -13146,6 +13200,7 @@ class W4A8DecodeLayerKernel:
                                     emit_mxfp8=True,
                                     emit_scale_rows=True,
                                     emit_scale_mma=False,
+                                    min_amax=1e-4,
                                 )
                                 r_n += r_stride
                         if sub_r_p1 == Int32(0) and tid == Int32(0):
@@ -13155,6 +13210,13 @@ class W4A8DecodeLayerKernel:
                                 + Int64(tile_t_p1) * Int64(128),
                                 Int32(0),
                             )
+                            if const_expr(self.num_tiles <= 96):
+                                _st_relaxed_gpu_i32(
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                                    + Int64(tile_t_p1) * Int64(4),
+                                    Int32(0),
+                                )
                 if const_expr(self.is_small_m):
                     _producer_barrier(
                         _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
@@ -13248,6 +13310,7 @@ class W4A8DecodeLayerKernel:
                                         emit_mxfp8=True,
                                         emit_scale_rows=True,
                                         emit_scale_mma=False,
+                                        min_amax=1e-4,
                                         use_reg_y=True,
                                         reg_y0=p1_ry0,
                                         reg_y1=p1_ry1,
@@ -13288,6 +13351,7 @@ class W4A8DecodeLayerKernel:
                                     emit_mxfp8=True,
                                     emit_scale_rows=True,
                                     emit_scale_mma=False,
+                                    min_amax=1e-4,
                                 )
                                 r_n += r_stride_m
                         if sub_r_p1 == Int32(0) and tid == Int32(0):
@@ -13297,6 +13361,13 @@ class W4A8DecodeLayerKernel:
                                 + Int64(tile_t_p1) * Int64(128),
                                 Int32(0),
                             )
+                            if const_expr(self.num_tiles <= 96):
+                                _st_relaxed_gpu_i32(
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                                    + Int64(tile_t_p1) * Int64(4),
+                                    Int32(0),
+                                )
                     _producer_barrier(
                         _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
                         _sptr(scratch_ptr, Int32, layout.sync_sense_off),
@@ -13574,6 +13645,7 @@ class W4A8DecodeLayerKernel:
                         emit_mxfp8=True,
                         emit_scale_rows=True,
                         emit_scale_mma=False,
+                        min_amax=1e-4,
                     )
                     nt_idx += nt_step
                 if cta == Int32(0):
@@ -13601,6 +13673,13 @@ class W4A8DecodeLayerKernel:
                             + Int64(t_rst0) * Int64(128),
                             Int32(0),
                         )
+                        if const_expr(self.num_tiles <= 96):
+                            _st_relaxed_gpu_i32(
+                                Int64(scratch_ptr.toint())
+                                + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                                + Int64(t_rst0) * Int64(4),
+                                Int32(0),
+                            )
                         t_rst0 += Int32(self.num_warps * 32)
                 fence_acq_rel_gpu()
                 _persistent_grid_barrier(
@@ -13649,8 +13728,10 @@ class W4A8DecodeLayerKernel:
                 max_abs = fmax_f32(
                     max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2)
                 )
+                raw_max_abs = max_abs
+                max_abs = fmax_f32(max_abs, Float32(1e-4))
                 _, sc_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
-                if max_abs == Float32(0.0):
+                if raw_max_abs == Float32(0.0):
                     sc_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(sc_byte)
                 word_base = Int64(r_q) * Int64(self.hidden_size // 4) + Int64(
@@ -13699,6 +13780,13 @@ class W4A8DecodeLayerKernel:
                         + Int64(t_rst1) * Int64(128),
                         Int32(0),
                     )
+                    if const_expr(self.num_tiles <= 96):
+                        _st_relaxed_gpu_i32(
+                            Int64(scratch_ptr.toint())
+                            + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                            + Int64(t_rst1) * Int64(4),
+                            Int32(0),
+                        )
                     t_rst1 += Int32(self.num_warps * 32)
             _persistent_grid_barrier(
                 _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
@@ -16796,7 +16884,10 @@ class W4A8DecodeLayerKernel:
                                     + Int64(layout.ffn_dag_ctrl_off + 11 * 128),
                                     Int32(1),
                                 )
-                                ep24 = (smem_flag[8] + Int32(1)) & Int32(0x00FFFFFF)
+                                ep24 = (
+                                    (smem_flag[8] + Int32(1))
+                                    & Int32(_READY_TILE_EPOCH_MASK)
+                                ) | Int32(_READY_TILE_EPOCH_TAG)
                                 st_global_release_i32(
                                     (
                                         Int64(scratch_ptr.toint())
@@ -17047,7 +17138,10 @@ class W4A8DecodeLayerKernel:
                     tile_t = tile_slot
                     if total_p4_batches > Int32(0):
                         if tid == Int32(0):
-                            ep24_w = (smem_flag[8] + Int32(1)) & Int32(0x00FFFFFF)
+                            ep24_w = (
+                                (smem_flag[8] + Int32(1))
+                                & Int32(_READY_TILE_EPOCH_MASK)
+                            ) | Int32(_READY_TILE_EPOCH_TAG)
                             smem_flag[6] = _spin_wait_ready_tile_u32(
                                 (
                                     Int64(scratch_ptr.toint())

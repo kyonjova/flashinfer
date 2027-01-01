@@ -70,6 +70,7 @@ def wo_a_inv_rope_quant_mxfp8_cta(
     head_dim: cutlass.Constexpr[int] = 512,
     nope_dim: cutlass.Constexpr[int] = 448,
     rope_dim: cutlass.Constexpr[int] = 64,
+    min_amax: cutlass.Constexpr[float] = 0.0,
 ) -> None:
     """Fused inverse-RoPE + MXFP8 block-32 quantization of ``attn_out`` into L2 scratch."""
     lane = tid & Int32(31)
@@ -127,8 +128,11 @@ def wo_a_inv_rope_quant_mxfp8_cta(
         mx = fmax_f32(m0, m1)
         mx = fmax_f32(mx, cute.arch.shuffle_sync_bfly(mx, offset=1))
         mx = fmax_f32(mx, cute.arch.shuffle_sync_bfly(mx, offset=2))
+        raw_mx = mx
+        if const_expr(min_amax > 0.0):
+            mx = fmax_f32(mx, Float32(min_amax))
         _, sc_b = pow2_ceil_ue8m0(mx * Float32(1.0 / FLOAT8_E4M3_MAX))
-        if mx == Float32(0.0):
+        if raw_mx == Float32(0.0):
             sc_b = Uint32(127)
         inv_s = ue8m0_to_output_scale(sc_b)
         p0 = cvt_f32x4_to_e4m3x4(f0 * inv_s, f1 * inv_s, f2 * inv_s, f3 * inv_s)
@@ -170,6 +174,7 @@ def wo_a_midm_mxfp8_cta(
     flag_stride_bytes: cutlass.Constexpr[int] = 128,
     eff_split_k: Int32 | None = None,
     emit_mxfp8_out: cutlass.Constexpr[bool] = True,
+    min_amax: cutlass.Constexpr[float] = 0.0,
 ) -> None:
     """MidM (8-warp) Coalesced SMEM-X + SMEM-W N32xK128 Native SM120 MXFP8 QMMA ``WO-A``."""
     n_blocks_per_group = rank_dim // 32
@@ -541,6 +546,7 @@ def wo_a_midm_mxfp8_cta(
                             total_out_cols,
                             col_n32,
                             q4,
+                            min_amax=min_amax,
                         )
                     else:
                         if r_abs < rows:
@@ -655,6 +661,7 @@ def wo_a_midm_mxfp8_cta(
                                 total_out_cols,
                                 col_n32,
                                 q4,
+                                min_amax=min_amax,
                             )
                         else:
                             if r_abs < rows:

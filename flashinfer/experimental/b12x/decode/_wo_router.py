@@ -374,9 +374,9 @@ def router_fast_gemv_topk_cta(
                     )
                 else:
                     sp_v = fmax_f32(v0, Float32(0.0)) + cute.math.log1p(
-                        cute.math.exp(-fabs_f32(v0), fastmath=True), fastmath=True
+                        cute.math.exp(-fabs_f32(v0), fastmath=False), fastmath=False
                     )
-                    sc = cute.math.sqrt(sp_v, fastmath=True)
+                    sc = cute.math.sqrt(sp_v, fastmath=False)
                 sel = sc
                 if const_expr(has_correction_bias):
                     sel = sel + Float32(correction_bias[Int64(e_t)])
@@ -599,9 +599,9 @@ def router_fast_gemv_topk_cta(
                         )
                     else:
                         sp_v = fmax_f32(v0, Float32(0.0)) + cute.math.log1p(
-                            cute.math.exp(-fabs_f32(v0), fastmath=True), fastmath=True
+                            cute.math.exp(-fabs_f32(v0), fastmath=False), fastmath=False
                         )
-                        sc = cute.math.sqrt(sp_v, fastmath=True)
+                        sc = cute.math.sqrt(sp_v, fastmath=False)
                     sel = sc
                     if const_expr(has_correction_bias):
                         sel = sel + Float32(correction_bias[Int64(e_idx)])
@@ -775,10 +775,10 @@ def router_fast_gemv_topk_cta(
                             )
                         else:
                             sp_v = fmax_f32(v0, Float32(0.0)) + cute.math.log1p(
-                                cute.math.exp(-fabs_f32(v0), fastmath=True),
-                                fastmath=True,
+                                cute.math.exp(-fabs_f32(v0), fastmath=False),
+                                fastmath=False,
                             )
-                            sc = cute.math.sqrt(sp_v, fastmath=True)
+                            sc = cute.math.sqrt(sp_v, fastmath=False)
                         sel = sc
                         if const_expr(has_correction_bias):
                             sel = sel + Float32(correction_bias[Int64(e_idx)])
@@ -3262,10 +3262,10 @@ def router_gemv_topk_cta(
                                 )
                             else:
                                 sp_v = fmax_f32(val_p, Float32(0.0)) + cute.math.log1p(
-                                    cute.math.exp(-fabs_f32(val_p), fastmath=True),
-                                    fastmath=True,
+                                    cute.math.exp(-fabs_f32(val_p), fastmath=False),
+                                    fastmath=False,
                                 )
-                                sc_p = cute.math.sqrt(sp_v, fastmath=True)
+                                sc_p = cute.math.sqrt(sp_v, fastmath=False)
                             sel_p = sc_p
                             if const_expr(has_correction_bias):
                                 sel_p = sel_p + Float32(correction_bias[Int64(feat_p)])
@@ -3772,6 +3772,8 @@ def _quant_bf16x8_to_mxfp8_4lane(
     x1: Uint32,
     x2: Uint32,
     x3: Uint32,
+    *,
+    min_amax: cutlass.Constexpr[float] = 0.0,
 ) -> tuple[Uint32, Uint32, Uint32]:
     """Warp-uniform 4-lane inline BF16x8 -> MXFP8 (b0, b1, ue8m0_scale) for K32 QMMA.
 
@@ -3792,8 +3794,11 @@ def _quant_bf16x8_to_mxfp8_4lane(
     amax = fmax_f32(m0, m1)
     amax = fmax_f32(amax, Float32(cute.arch.shuffle_sync_bfly(amax, offset=1)))
     amax = fmax_f32(amax, Float32(cute.arch.shuffle_sync_bfly(amax, offset=2)))
+    raw_amax = amax
+    if const_expr(min_amax > 0.0):
+        amax = fmax_f32(amax, Float32(min_amax))
     _, sc_byte = pow2_ceil_ue8m0(amax * Float32(1.0 / FLOAT8_E4M3_MAX))
-    if amax == Float32(0.0):
+    if raw_amax == Float32(0.0):
         sc_byte = Uint32(127)
     inv_sc = ue8m0_to_output_scale(sc_byte)
     b0 = cvt_f32x4_to_e4m3x4(f0 * inv_sc, f1 * inv_sc, f2 * inv_sc, f3 * inv_sc)
@@ -3853,6 +3858,7 @@ def _store_mxfp8_n32_4lane(
     q4: Int32,
     *,
     sf_row_stride: cutlass.Constexpr[int] = 0,
+    min_amax: cutlass.Constexpr[float] = 0.0,
 ) -> None:
     """Warp-uniform 4-lane N32 FP32 -> MXFP8 (fp8 + ue8m0 scale) store."""
     m0 = fmax_f32(
@@ -3868,8 +3874,11 @@ def _store_mxfp8_n32_4lane(
         (total_out_cols // 32) if const_expr(sf_row_stride == 0) else sf_row_stride
     )
     if r_abs < rows:
+        raw_amax = amax
+        if const_expr(min_amax > 0.0):
+            amax = fmax_f32(amax, Float32(min_amax))
         _, sc_byte = pow2_ceil_ue8m0(amax * Float32(1.0 / FLOAT8_E4M3_MAX))
-        if amax == Float32(0.0):
+        if raw_amax == Float32(0.0):
             sc_byte = Uint32(127)
         inv_sc = ue8m0_to_output_scale(sc_byte)
         p0 = cvt_f32x4_to_e4m3x4(f0 * inv_sc, f1 * inv_sc, f2 * inv_sc, f3 * inv_sc)
@@ -3922,6 +3931,7 @@ def wo_a_midm_smem_cta(
     eff_split_k: Int32 | None = None,
     use_mxfp8_mma: cutlass.Constexpr[bool] = False,
     emit_mxfp8_out: cutlass.Constexpr[bool] = False,
+    min_amax: cutlass.Constexpr[float] = 0.0,
 ) -> None:
     """MidM (8-warp) 4-stage SMEM-tiled N32 ``invRoPE + WO-A`` (W8A16 or native SM120 MXFP8 QMMA!).
 
@@ -4195,7 +4205,7 @@ def wo_a_midm_smem_cta(
                                         x3, u32_as_f32(c3u), u32_as_f32(s3u)
                                     )
                             bq0, bq1, sfb_q = _quant_bf16x8_to_mxfp8_4lane(
-                                x0, x1, x2, x3
+                                x0, x1, x2, x3, min_amax=min_amax
                             )
                             sw0 = (Int32(kb * 32) ^ g_swiz_fp8) + (quad << Int32(2))
                             sw1 = (Int32(kb * 32 + 16) ^ g_swiz_fp8) + (
@@ -4523,6 +4533,7 @@ def wo_a_midm_smem_cta(
                             total_out_cols,
                             g_idx * Int32(rank_dim) + first_n,
                             q4,
+                            min_amax=min_amax,
                         )
                     else:
                         if r_abs < rows:
@@ -4637,6 +4648,7 @@ def wo_a_midm_smem_cta(
                             total_out_cols,
                             g_idx * Int32(rank_dim) + first_n,
                             q4,
+                            min_amax=min_amax,
                         )
                     else:
                         if r_abs < rows:
@@ -4698,6 +4710,7 @@ def wo_a_smallm_n32_cta(
     eff_split_k: Int32 = Int32(1),
     use_mxfp8_mma: cutlass.Constexpr[bool] = True,
     emit_mxfp8_out: cutlass.Constexpr[bool] = True,
+    min_amax: cutlass.Constexpr[float] = 0.0,
 ) -> None:
     """SmallM (4-warp) 3-stage SMEM-tiled N32 ``invRoPE + WO-A`` with wave-optimal split-K!
 
@@ -4961,7 +4974,9 @@ def wo_a_smallm_n32_cta(
                             x3 = _inv_rotate_bf16x2(
                                 x3, u32_as_f32(c3u), u32_as_f32(s3u)
                             )
-                    bq0, bq1, sfb_q0 = _quant_bf16x8_to_mxfp8_4lane(x0, x1, x2, x3)
+                    bq0, bq1, sfb_q0 = _quant_bf16x8_to_mxfp8_4lane(
+                        x0, x1, x2, x3, min_amax=min_amax
+                    )
 
                     sw0 = ((warp << Int32(5)) ^ g_swiz_fp8) + (quad << Int32(2))
                     sw1 = (((warp << Int32(5)) + Int32(16)) ^ g_swiz_fp8) + (
@@ -5093,7 +5108,9 @@ def wo_a_smallm_n32_cta(
                                 x3 = _inv_rotate_bf16x2(
                                     x3, u32_as_f32(c3u), u32_as_f32(s3u)
                                 )
-                        bq0, bq1, sfb_q1 = _quant_bf16x8_to_mxfp8_4lane(x0, x1, x2, x3)
+                        bq0, bq1, sfb_q1 = _quant_bf16x8_to_mxfp8_4lane(
+                            x0, x1, x2, x3, min_amax=min_amax
+                        )
                         a1_0, a1_1, a1_2, a1_3 = mxfp8_mma_m16n8k32_f32_e4m3(
                             a1_0,
                             a1_1,
@@ -5369,6 +5386,7 @@ def wo_a_smallm_n32_cta(
                                     total_out_cols,
                                     g_idx * Int32(rank_dim) + first_n,
                                     q4,
+                                    min_amax=min_amax,
                                 )
                             else:
                                 if r_abs < rows:
@@ -5530,6 +5548,7 @@ def wo_a_smallm_n32_cta(
                                 total_out_cols,
                                 g_idx * Int32(rank_dim) + first_n,
                                 q4,
+                                min_amax=min_amax,
                             )
                         else:
                             if r_abs < rows:
@@ -7600,9 +7619,9 @@ def router_topk_multiwarp_row_cta(
                     )
                 else:
                     sp_val = fmax_f32(v, Float32(0.0)) + cute.math.log1p(
-                        cute.math.exp(-fabs_f32(v), fastmath=True), fastmath=True
+                        cute.math.exp(-fabs_f32(v), fastmath=False), fastmath=False
                     )
-                    sc = cute.math.sqrt(sp_val, fastmath=True)
+                    sc = cute.math.sqrt(sp_val, fastmath=False)
                 scores_reg[ei] = sc
                 sel = sc
                 if const_expr(has_correction_bias):
