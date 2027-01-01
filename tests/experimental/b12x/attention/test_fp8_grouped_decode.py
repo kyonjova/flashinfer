@@ -266,7 +266,7 @@ def test_grouped_route_validation_rejects_ineligible_plans() -> None:
             ),
         )
 
-    # Physical-slot output, head count > 14, topk > 2048, and MSA score_mode.
+    # Physical-slot output, head count > 16 (chunked Q supports 15..16), topk > 2048, and MSA score_mode.
     with pytest.raises(ValueError, match="logical"):
         dsa_indexer.Caps(
             device="cpu",
@@ -277,10 +277,19 @@ def test_grouped_route_validation_rejects_ineligible_plans() -> None:
             output_index_space="physical",
             route="paged_grouped",
         )
+    caps_16h = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=16,
+        max_q_rows=8,
+        max_page_table_width=16,
+        topk=512,
+        route="paged_grouped",
+    )
+    assert caps_16h.num_q_heads == 16
     with pytest.raises(ValueError, match="num_q_heads"):
         dsa_indexer.Caps(
             device="cpu",
-            num_q_heads=16,
+            num_q_heads=17,
             max_q_rows=8,
             max_page_table_width=16,
             topk=64,
@@ -369,6 +378,152 @@ def test_grouped_invocation_cache_key_ignores_pool_size_and_tracks_request_ids()
     assert inv_a != inv_ungrouped
     assert inv_a["operands"]["request_ids"] is not None
     assert "request_ids" not in inv_ungrouped["operands"]
+
+
+def test_grouped_chunked_q_streaming_contract_and_smem_budget() -> None:
+    """Verify 8-head Q chunking geometry, <=99 KiB SMEM budget, compile spec, and SM portability."""
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+        _FP8GroupedScoreKernel,
+        _INLINE_MAX_HEADS,
+        _MAX_HEADS,
+        _Q_HEAD_CHUNK,
+        _fp8_grouped_score_compile_spec,
+        _score_union_layout,
+        fp8_grouped_decode_carry_cap,
+        fp8_grouped_decode_score_smem_bytes,
+        validate_fp8_grouped_decode_eligibility,
+    )
+
+    sm12x_smem_limit_bytes = 99 * 1024
+    assert _INLINE_MAX_HEADS == 14
+    assert _Q_HEAD_CHUNK == 8
+    assert _MAX_HEADS == 16
+
+    # Shared union layout helper returns consistent 128B-aligned union size across topk.
+    for topk in (64, 512, 1024, 2048):
+        _, _, _, _, _, _, _, union_bytes = _score_union_layout(
+            topk, fp8_grouped_decode_carry_cap(topk)
+        )
+        assert union_bytes == 67_584
+
+    for num_heads in range(1, _MAX_HEADS + 1):
+        assert supports_fp8_grouped_decode(
+            num_heads=num_heads,
+            head_dim=_HEAD_DIM,
+            page_size=_PAGE_SIZE,
+            topk=2048,
+            has_request_ids=True,
+        )
+        caps = dsa_indexer.Caps(
+            device="cpu",
+            num_q_heads=num_heads,
+            max_q_rows=16,
+            max_page_table_width=64,
+            topk=512,
+            route="paged_grouped",
+        )
+        assert caps.num_q_heads == num_heads
+
+        score_kernel = _FP8GroupedScoreKernel(
+            num_heads=num_heads,
+            topk=2048,
+            carry_slots=16,
+            carry_cap=fp8_grouped_decode_carry_cap(2048),
+        )
+        if num_heads <= _INLINE_MAX_HEADS:
+            assert score_kernel.chunked_heads is False
+            assert score_kernel.q_smem_heads == num_heads
+            assert score_kernel.num_head_chunks == 1
+            assert score_kernel.q_reg_u32_count == 0
+            assert score_kernel.head_chunk_len(0) == num_heads
+        else:
+            assert score_kernel.chunked_heads is True
+            assert score_kernel.q_smem_heads == _Q_HEAD_CHUNK
+            assert score_kernel.num_head_chunks == 2
+            assert score_kernel.q_chunk_slots == 2
+            assert score_kernel.q_reg_u32_count == 16
+            chunk_lens = [
+                score_kernel.head_chunk_len(hc)
+                for hc in range(score_kernel.num_head_chunks)
+            ]
+            assert chunk_lens == [8, num_heads - 8]
+            assert sum(chunk_lens) == num_heads
+
+        for topk in (64, 512, 1024, 2048):
+            smem_bytes = fp8_grouped_decode_score_smem_bytes(num_heads, topk)
+            assert smem_bytes <= sm12x_smem_limit_bytes, (
+                f"num_heads={num_heads} topk={topk} SMEM {smem_bytes} exceeds 99 KiB"
+            )
+
+    # Exact dynamic SMEM bytes at key head counts: 15h = 85,376 B, 16h = 85,440 B.
+    assert fp8_grouped_decode_score_smem_bytes(14, 2048) == 97_600
+    assert fp8_grouped_decode_score_smem_bytes(15, 2048) == 85_376
+    assert fp8_grouped_decode_score_smem_bytes(16, 2048) == 85_440
+
+    # Unsupported head counts fail closed across all entrypoints.
+    for bad_heads in (-1, 0, 17, 32):
+        assert not supports_fp8_grouped_decode(
+            num_heads=bad_heads,
+            head_dim=_HEAD_DIM,
+            page_size=_PAGE_SIZE,
+            topk=512,
+            has_request_ids=True,
+        )
+        with pytest.raises(ValueError, match="num_q_heads"):
+            validate_fp8_grouped_decode_eligibility(
+                route="paged_grouped",
+                mode="decode",
+                has_request_ids=True,
+                num_heads=bad_heads,
+                page_size=_PAGE_SIZE,
+                topk=512,
+            )
+        with pytest.raises(ValueError, match="num_heads"):
+            _FP8GroupedScoreKernel(
+                num_heads=bad_heads,
+                topk=512,
+                carry_slots=16,
+                carry_cap=fp8_grouped_decode_carry_cap(512),
+            )
+        with pytest.raises(ValueError, match="num_heads"):
+            fp8_grouped_decode_score_smem_bytes(bad_heads, 512)
+
+    # Non-cooperative grid sizing adapts cleanly across 40/44/48/170-SM GPUs.
+    for sms in (40, 44, 48, 170):
+        assert (
+            fp8_grouped_decode_num_ctas(max_q_rows=16, device="cpu", available_sms=sms)
+            == sms
+        )
+
+    # Production compile spec helper encodes version >= 5 and q_smem_heads distinctly.
+    import json
+
+    k_1page = torch.empty((_PAGE_BYTES,), dtype=torch.uint8)
+    specs_by_heads = {}
+    for num_heads in (14, 15, 16):
+        score_kernel = _FP8GroupedScoreKernel(
+            num_heads=num_heads,
+            topk=2048,
+            carry_slots=16,
+            carry_cap=fp8_grouped_decode_carry_cap(2048),
+        )
+        spec = _fp8_grouped_score_compile_spec(
+            num_heads=num_heads,
+            q_smem_heads=score_kernel.q_smem_heads,
+            topk=2048,
+            carry_slots=16,
+            carry_cap=fp8_grouped_decode_carry_cap(2048),
+            q_flat=torch.empty((8 * num_heads * _HEAD_DIM,), dtype=torch.uint8),
+            w_flat=torch.empty((8 * num_heads,), dtype=torch.float32),
+            k_1page=k_1page,
+        )
+        assert spec.kernel_id == "attention.dsa_indexer.fp8_grouped_score"
+        assert spec.version >= 5
+        facts = dict(json.loads(spec.json_key)["facts"])
+        assert facts["num_heads"] == num_heads
+        assert facts["q_smem_heads"] == score_kernel.q_smem_heads
+        specs_by_heads[num_heads] = spec.hash_key
+    assert len(set(specs_by_heads.values())) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +695,9 @@ def _assert_grouped_matches_reference(
         (1, 20, 4, 96, 512),
         # High concurrency (many groups -> splits == 1, direct write & multi-wave persistent loop)
         (32, 2, 4, 32, 512),
+        # Chunked Q streaming path: q_count > 8 (q_hi_local) + non-multiple-of-4 pages (partial-page barriers)
+        (1, 12, 15, 65, 512),
+        (2, 12, 16, 129, 512),
     ],
 )
 def test_fp8_grouped_decode_gpu_parity_matrix(
@@ -1064,15 +1222,17 @@ def test_preparation_session_and_cuda_graph_dynamic_replay(route: str) -> None:
             graph.reset()
 
 
-def test_fp8_grouped_decode_max_heads_h14_topk2048_cuda_graph_parity() -> None:
-    """Verify upper SMEM bound (H=14, topk=2048, carry_slots=16) under CUDA-graph replay."""
+@pytest.mark.parametrize("num_heads", [14, 15, 16])
+def test_fp8_grouped_decode_max_heads_topk2048_cuda_graph_parity(
+    num_heads: int,
+) -> None:
+    """Verify inline (H=14) and chunked (H=15, H=16) topk=2048 q_count>8 CUDA-graph replay."""
     device = torch.device(require_b12x().type, torch.cuda.current_device())
-    num_heads = 14
     topk = 2048
     max_requests = 2
-    queries_per_req = 8
+    queries_per_req = 10
     max_q_rows = max_requests * queries_per_req
-    width_pages = 128
+    width_pages = 129
 
     prob_full = _make_fp8_problem(
         request_ids=[r for r in range(max_requests) for _ in range(queries_per_req)],
@@ -1081,7 +1241,7 @@ def test_fp8_grouped_decode_max_heads_h14_topk2048_cuda_graph_parity() -> None:
         num_heads=num_heads,
         width_pages=width_pages,
         device=device,
-        seed=1414,
+        seed=1400 + num_heads,
     )
     active_width = torch.tensor(
         [width_pages * _PAGE_SIZE], dtype=torch.int32, device=device
@@ -1141,7 +1301,7 @@ def test_fp8_grouped_decode_max_heads_h14_topk2048_cuda_graph_parity() -> None:
 
     with PreparationSession(device=device, autotune=False) as session:
         session.prepare(
-            (plan.request(name="fp8_grouped_h14", prepare_call=_make_call),)
+            (plan.request(name=f"fp8_grouped_h{num_heads}", prepare_call=_make_call),)
         )
         specs = dsa_indexer.scratch_specs(plan, device=device)
         scratch = torch.empty(specs[0].shape, dtype=torch.uint8, device=device)

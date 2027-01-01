@@ -234,7 +234,7 @@ def bind(
     ``query_start_loc`` (query offsets delimiting each request). Planar-FP8
     decode plans accept ``request_ids`` on the grouped decode route
     (``route="auto"`` or ``route="paged_grouped"`` with logical output,
-    ``score_mode="dsa"``, ``num_q_heads <= 14``, and ``topk <= 2048``);
+    ``score_mode="dsa"``, ``num_q_heads <= 16``, and ``topk <= 2048``);
     ``query_start_loc`` remains MXFP4-only.
 
     When the plan was prepared with ``Caps(..., emit_block_outputs=True)``,
