@@ -1265,7 +1265,7 @@ def rmsnorm_mxfp8_tile_warp(
     emit_mxfp8: cutlass.Constexpr[bool],
     emit_scale_rows: cutlass.Constexpr[bool] = True,
     emit_scale_mma: cutlass.Constexpr[bool] = True,
-    min_amax: cutlass.Constexpr[float] = 1e-4,
+    min_amax: cutlass.Constexpr[float] = 0.0,
     use_reg_y: cutlass.Constexpr[bool] = False,
     reg_y0: Uint32 = Uint32(0),
     reg_y1: Uint32 = Uint32(0),
@@ -1342,10 +1342,11 @@ def rmsnorm_mxfp8_tile_warp(
         # 4 consecutive lanes = 32 elements = 1 exact MXFP8 K32 block.
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+        raw_max_abs = max_abs
         if const_expr(min_amax > 0.0):
             max_abs = fmax_f32(max_abs, Float32(min_amax))
         _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
-        if max_abs == Float32(0.0):
+        if raw_max_abs == Float32(0.0):
             scale_byte = Uint32(127)
         inv_sc = ue8m0_to_output_scale(scale_byte)
         word_base = Int64(row) * Int64(hidden_size // 4) + Int64(pack * Int32(2))

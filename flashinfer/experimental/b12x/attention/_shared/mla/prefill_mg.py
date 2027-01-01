@@ -90,7 +90,6 @@ from .decode_math import (
     EPILOGUE_FINAL_BF16,
     _NEG_INF,
     _QK_MASK,
-    _QK_MASK_EMPTY_THRESH,
     _cvt_e4m3x2_to_f16x2,
     _cvt_f32x2_to_e4m3x2,
     _d2_load_b_fp8,
@@ -5995,10 +5994,10 @@ def _compute_epilogue_inv_g_pair(
     inv_g0 = Float32(0.0)
     inv_g1 = Float32(0.0)
     row0_valid = (global_sum[0] != Float32(0.0)) and (
-        global_max[0] > Float32(_QK_MASK_EMPTY_THRESH)
+        (global_sum[0] != global_sum[0]) or (not (global_max[0] <= Float32(_QK_MASK)))
     )
     row1_valid = (global_sum[1] != Float32(0.0)) and (
-        global_max[1] > Float32(_QK_MASK_EMPTY_THRESH)
+        (global_sum[1] != global_sum[1]) or (not (global_max[1] <= Float32(_QK_MASK)))
     )
     if cutlass.const_expr(has_attn_sink):
         if lo_valid and row0_valid:
@@ -6048,11 +6047,14 @@ def _write_epilogue_lse_pair(
     )
     lse0 = Float32(_NEG_INF)
     lse1 = Float32(_NEG_INF)
-    if global_sum[0] != Float32(0.0) and global_max[0] > Float32(_QK_MASK_EMPTY_THRESH):
+    if global_sum[0] != Float32(0.0) and (
+        (global_sum[0] != global_sum[0]) or (not (global_max[0] <= Float32(_QK_MASK)))
+    ):
         lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
     if cutlass.const_expr(valid_hpb > 8):
-        if global_sum[1] != Float32(0.0) and global_max[1] > Float32(
-            _QK_MASK_EMPTY_THRESH
+        if global_sum[1] != Float32(0.0) and (
+            (global_sum[1] != global_sum[1])
+            or (not (global_max[1] <= Float32(_QK_MASK)))
         ):
             lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
     if cutlass.const_expr(has_attn_sink):

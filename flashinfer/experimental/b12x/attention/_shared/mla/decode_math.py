@@ -278,10 +278,9 @@ _NVFP4_SCALE_GROUP = 16
 _NEG_INF = float("-inf")
 # Intra-kernel softmax mask sentinel (FlashInfer decode_dsv4 :443). Large FINITE
 # negative applied AFTER sm_scale_log2 so a fully-invalid warp's (qk - local_max)
-# is 0 (not inf - inf = nan) while S7 detects all-masked rows via gmax <= _QK_MASK_EMPTY_THRESH
+# is 0 (not inf - inf = nan) while S7 detects all-masked rows via gmax <= _QK_MASK
 # and emits exact -inf LSE (and 0.0 output) regardless of sm_scale.
 _QK_MASK = -1e30
-_QK_MASK_EMPTY_THRESH = -5.0e29
 
 # 8 math warps, BI=64 candidates -> 8 candidates per warp = one m16n8 N-tile.
 _N_WARPS = 8
@@ -3773,10 +3772,10 @@ def s7_compute_inv_normalizers(
         else True
     )
     row0_valid = (global_sum[0] != Float32(0.0)) and (
-        global_max[0] > Float32(_QK_MASK_EMPTY_THRESH)
+        (global_sum[0] != global_sum[0]) or (not (global_max[0] <= Float32(_QK_MASK)))
     )
     row1_valid = (global_sum[1] != Float32(0.0)) and (
-        global_max[1] > Float32(_QK_MASK_EMPTY_THRESH)
+        (global_sum[1] != global_sum[1]) or (not (global_max[1] <= Float32(_QK_MASK)))
     )
     if cutlass.const_expr(use_attn_sink):
         # FINAL_BF16 + sink: overflow-safe normalizer matching merge.py:
@@ -3989,12 +3988,14 @@ def s7_write_base2_lse(
     if warp_id == Int32(0) and tid == Int32(0):
         lse0 = Float32(_NEG_INF)
         lse1 = Float32(_NEG_INF)
-        if global_sum[0] != Float32(0.0) and global_max[0] > Float32(
-            _QK_MASK_EMPTY_THRESH
+        if global_sum[0] != Float32(0.0) and (
+            (global_sum[0] != global_sum[0])
+            or (not (global_max[0] <= Float32(_QK_MASK)))
         ):
             lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
-        if global_sum[1] != Float32(0.0) and global_max[1] > Float32(
-            _QK_MASK_EMPTY_THRESH
+        if global_sum[1] != Float32(0.0) and (
+            (global_sum[1] != global_sum[1])
+            or (not (global_max[1] <= Float32(_QK_MASK)))
         ):
             lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
         if cutlass.const_expr(use_attn_sink):

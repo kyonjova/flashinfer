@@ -86,7 +86,7 @@ from b12x.attention._shared.mla.decode_math import (
     EPILOGUE_FINAL_BF16,
     EPILOGUE_PARTIAL_WRITEBACK,
     _NEG_INF,
-    _QK_MASK_EMPTY_THRESH,
+    _QK_MASK,
     _exp2_approx_ftz_f32,
     _log2_approx_ftz_f32,
 )
@@ -1820,9 +1820,15 @@ def _s7_epilogue_h24_contig(
     sink0 = Float32(0.0)
     sink1 = Float32(0.0)
     sink2 = Float32(0.0)
-    row0_valid = (gsum0 != Float32(0.0)) and (gmax0 > Float32(_QK_MASK_EMPTY_THRESH))
-    row1_valid = (gsum1 != Float32(0.0)) and (gmax1 > Float32(_QK_MASK_EMPTY_THRESH))
-    row2_valid = (gsum2 != Float32(0.0)) and (gmax2 > Float32(_QK_MASK_EMPTY_THRESH))
+    row0_valid = (gsum0 != Float32(0.0)) and (
+        (gsum0 != gsum0) or (not (gmax0 <= Float32(_QK_MASK)))
+    )
+    row1_valid = (gsum1 != Float32(0.0)) and (
+        (gsum1 != gsum1) or (not (gmax1 <= Float32(_QK_MASK)))
+    )
+    row2_valid = (gsum2 != Float32(0.0)) and (
+        (gsum2 != gsum2) or (not (gmax2 <= Float32(_QK_MASK)))
+    )
     if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
         sink0 = Float32(attn_sink[gid]) * Float32(LOG2_E)
         sink1 = Float32(attn_sink[gid + Int32(8)]) * Float32(LOG2_E)
@@ -2110,9 +2116,15 @@ def _s7_epilogue_mxfp8_inv_rope_h24(
     sink0 = Float32(0.0)
     sink1 = Float32(0.0)
     sink2 = Float32(0.0)
-    row0_valid = (gsum0 != Float32(0.0)) and (gmax0 > Float32(_QK_MASK_EMPTY_THRESH))
-    row1_valid = (gsum1 != Float32(0.0)) and (gmax1 > Float32(_QK_MASK_EMPTY_THRESH))
-    row2_valid = (gsum2 != Float32(0.0)) and (gmax2 > Float32(_QK_MASK_EMPTY_THRESH))
+    row0_valid = (gsum0 != Float32(0.0)) and (
+        (gsum0 != gsum0) or (not (gmax0 <= Float32(_QK_MASK)))
+    )
+    row1_valid = (gsum1 != Float32(0.0)) and (
+        (gsum1 != gsum1) or (not (gmax1 <= Float32(_QK_MASK)))
+    )
+    row2_valid = (gsum2 != Float32(0.0)) and (
+        (gsum2 != gsum2) or (not (gmax2 <= Float32(_QK_MASK)))
+    )
     if cutlass.const_expr(has_attn_sink):
         sink0 = Float32(attn_sink[gid]) * Float32(LOG2_E)
         sink1 = Float32(attn_sink[gid + Int32(8)]) * Float32(LOG2_E)
@@ -2374,9 +2386,15 @@ def _s7_epilogue_mxfp8_wo_h24(
     sink0 = Float32(0.0)
     sink1 = Float32(0.0)
     sink2 = Float32(0.0)
-    row0_valid = (gsum0 != Float32(0.0)) and (gmax0 > Float32(_QK_MASK_EMPTY_THRESH))
-    row1_valid = (gsum1 != Float32(0.0)) and (gmax1 > Float32(_QK_MASK_EMPTY_THRESH))
-    row2_valid = (gsum2 != Float32(0.0)) and (gmax2 > Float32(_QK_MASK_EMPTY_THRESH))
+    row0_valid = (gsum0 != Float32(0.0)) and (
+        (gsum0 != gsum0) or (not (gmax0 <= Float32(_QK_MASK)))
+    )
+    row1_valid = (gsum1 != Float32(0.0)) and (
+        (gsum1 != gsum1) or (not (gmax1 <= Float32(_QK_MASK)))
+    )
+    row2_valid = (gsum2 != Float32(0.0)) and (
+        (gsum2 != gsum2) or (not (gmax2 <= Float32(_QK_MASK)))
+    )
     if cutlass.const_expr(has_attn_sink):
         sink0 = Float32(attn_sink[gid]) * Float32(LOG2_E)
         sink1 = Float32(attn_sink[gid + Int32(8)]) * Float32(LOG2_E)

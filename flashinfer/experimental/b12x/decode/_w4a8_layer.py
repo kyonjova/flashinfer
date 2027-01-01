@@ -2834,7 +2834,7 @@ def _shared_expert_down_midm_smem_cta(
                                     x_tok_base + Int64(k_lo + Int32(16)) * Int64(2)
                                 )
                                 bq0, bq1, sfb_q = _quant_bf16x8_to_mxfp8_4lane(
-                                    x0, x1, x2, x3
+                                    x0, x1, x2, x3, min_amax=1e-4
                                 )
                             sw0 = (Int32(kb * 32) ^ g_swiz_fp8) + (quad << Int32(2))
                             sw1 = (Int32(kb * 32 + 16) ^ g_swiz_fp8) + (
@@ -3463,6 +3463,7 @@ def _shared_expert_fc1_mxfp8_n32_smallm_cta(
                             first_n,
                             q4,
                             sf_row_stride=sh_sf_stride,
+                            min_amax=1e-4,
                         )
             else:
                 sp_base = Int64(splitk_scratch_ptr.toint()) + (
@@ -3643,6 +3644,7 @@ def _shared_expert_fc1_mxfp8_n32_smallm_cta(
                         first_n,
                         q4,
                         sf_row_stride=sh_sf_stride,
+                        min_amax=1e-4,
                     )
                     mt_r += Int32(4)
                 cute.arch.sync_threads()
@@ -4086,6 +4088,7 @@ def _shared_expert_fc1_mxfp8_n32_midm_cta(
                     first_n,
                     q4,
                     sf_row_stride=sh_sf_stride,
+                    min_amax=1e-4,
                 )
             else:
                 ep_smem[wb + r_lo * Int32(16) + q] = gl0
@@ -4280,6 +4283,7 @@ def _shared_expert_fc1_mxfp8_n32_midm_cta(
                         first_n,
                         q4,
                         sf_row_stride=sh_sf_stride,
+                        min_amax=1e-4,
                     )
                     mt_r += Int32(8)
                 cute.arch.sync_threads()
@@ -6292,11 +6296,12 @@ class W4A8DecodeLayerKernel:
                     amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
                     amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
                     if lane < Int32(16):
+                        raw_amax = amax
                         amax = fmax_f32(amax, Float32(1e-4))
                         _, sc_byte = pow2_ceil_ue8m0(
                             amax * Float32(1.0 / FLOAT8_E4M3_MAX)
                         )
-                        if amax == Float32(0.0):
+                        if raw_amax == Float32(0.0):
                             sc_byte = Uint32(127)
                         inv_sc = ue8m0_to_output_scale(sc_byte)
                         packed4 = cvt_f32x4_to_e4m3x4(
@@ -7801,9 +7806,10 @@ class W4A8DecodeLayerKernel:
                 amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
                 amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
                 if lane < Int32(16):
+                    raw_amax = amax
                     amax = fmax_f32(amax, Float32(1e-4))
                     _, sc_byte = pow2_ceil_ue8m0(amax * Float32(1.0 / FLOAT8_E4M3_MAX))
-                    if amax == Float32(0.0):
+                    if raw_amax == Float32(0.0):
                         sc_byte = Uint32(127)
                     inv_sc = ue8m0_to_output_scale(sc_byte)
                     packed4 = cvt_f32x4_to_e4m3x4(
@@ -12168,6 +12174,7 @@ class W4A8DecodeLayerKernel:
                             head_dim=self.head_dim,
                             nope_dim=self.nope_dim,
                             rope_dim=self.rope_dim,
+                            min_amax=1e-4,
                         )
                     _producer_barrier(
                         _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
@@ -12219,6 +12226,7 @@ class W4A8DecodeLayerKernel:
                             eff_split_k=eff_wo_sk_p0,
                             use_mxfp8_mma=self.use_mxfp8_wo_a,
                             emit_mxfp8_out=self.use_mxfp8_wo_b,
+                            min_amax=1e-4,
                         )
                     elif const_expr(self.is_small_m):
                         wo_a_tile_cta(
@@ -12279,6 +12287,7 @@ class W4A8DecodeLayerKernel:
                             flag_stride_bytes=128,
                             eff_split_k=eff_wo_sk_p0,
                             emit_mxfp8_out=self.use_mxfp8_wo_b,
+                            min_amax=1e-4,
                         )
                     else:
                         wo_a_midm_smem_cta(
@@ -12311,6 +12320,7 @@ class W4A8DecodeLayerKernel:
                             eff_split_k=eff_wo_sk_p0,
                             use_mxfp8_mma=self.use_mxfp8_wo_a,
                             emit_mxfp8_out=self.use_mxfp8_wo_b,
+                            min_amax=1e-4,
                         )
                     if smem_flag[0] != Int32(0):
                         if smem_flag[6] == Int32(2):
@@ -13149,6 +13159,7 @@ class W4A8DecodeLayerKernel:
                                         emit_mxfp8=True,
                                         emit_scale_rows=True,
                                         emit_scale_mma=False,
+                                        min_amax=1e-4,
                                         use_reg_y=True,
                                         reg_y0=p1_ry0,
                                         reg_y1=p1_ry1,
@@ -13189,6 +13200,7 @@ class W4A8DecodeLayerKernel:
                                     emit_mxfp8=True,
                                     emit_scale_rows=True,
                                     emit_scale_mma=False,
+                                    min_amax=1e-4,
                                 )
                                 r_n += r_stride
                         if sub_r_p1 == Int32(0) and tid == Int32(0):
@@ -13298,6 +13310,7 @@ class W4A8DecodeLayerKernel:
                                         emit_mxfp8=True,
                                         emit_scale_rows=True,
                                         emit_scale_mma=False,
+                                        min_amax=1e-4,
                                         use_reg_y=True,
                                         reg_y0=p1_ry0,
                                         reg_y1=p1_ry1,
@@ -13338,6 +13351,7 @@ class W4A8DecodeLayerKernel:
                                     emit_mxfp8=True,
                                     emit_scale_rows=True,
                                     emit_scale_mma=False,
+                                    min_amax=1e-4,
                                 )
                                 r_n += r_stride_m
                         if sub_r_p1 == Int32(0) and tid == Int32(0):
@@ -13631,6 +13645,7 @@ class W4A8DecodeLayerKernel:
                         emit_mxfp8=True,
                         emit_scale_rows=True,
                         emit_scale_mma=False,
+                        min_amax=1e-4,
                     )
                     nt_idx += nt_step
                 if cta == Int32(0):
@@ -13713,9 +13728,10 @@ class W4A8DecodeLayerKernel:
                 max_abs = fmax_f32(
                     max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2)
                 )
+                raw_max_abs = max_abs
                 max_abs = fmax_f32(max_abs, Float32(1e-4))
                 _, sc_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
-                if max_abs == Float32(0.0):
+                if raw_max_abs == Float32(0.0):
                     sc_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(sc_byte)
                 word_base = Int64(r_q) * Int64(self.hidden_size // 4) + Int64(
