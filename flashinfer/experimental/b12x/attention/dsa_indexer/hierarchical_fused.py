@@ -1740,6 +1740,47 @@ class MultiQueryHierarchicalMXFP4:
         num_requests: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = self._local_grid_x(rows, request_mode, num_requests)
+        self.local_kernel(
+            _flat(q),
+            _flat(qs),
+            _flat(weights),
+            _flat(pool),
+            _flat(pages),
+            _flat(request_meta),
+            _flat(lengths),
+            _flat(active),
+            _flat(out_indices),
+            _flat(out_values),
+            _flat(partial_indices),
+            _flat(partial_values),
+            _flat(partial_counts),
+            _flat(block_values_u16),
+            _flat(state),
+            None,
+            rows,
+            width,
+            page_width,
+            page_row_stride,
+            pool_stride,
+            pool_pages,
+            block_row_stride,
+            request_mode,
+            num_requests,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(self.threads, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.jit
+    def _local_grid_x(
+        self,
+        rows: Int32,
+        request_mode: Int32,
+        num_requests: Int32,
+    ):
         use_qstart_warp_host = (
             (request_mode == Int32(2))
             & (num_requests > Int32(1))
@@ -1776,38 +1817,7 @@ class MultiQueryHierarchicalMXFP4:
                 )
                 if use_weighted:
                     grid_x = Int64(self.launch_ctas)
-        self.local_kernel(
-            _flat(q),
-            _flat(qs),
-            _flat(weights),
-            _flat(pool),
-            _flat(pages),
-            _flat(request_meta),
-            _flat(lengths),
-            _flat(active),
-            _flat(out_indices),
-            _flat(out_values),
-            _flat(partial_indices),
-            _flat(partial_values),
-            _flat(partial_counts),
-            _flat(block_values_u16),
-            _flat(state),
-            None,
-            rows,
-            width,
-            page_width,
-            page_row_stride,
-            pool_stride,
-            pool_pages,
-            block_row_stride,
-            request_mode,
-            num_requests,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=(self.threads, 1, 1),
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
+        return grid_x
 
     @cute.jit
     def local_with_newest_mask(
@@ -1839,33 +1849,7 @@ class MultiQueryHierarchicalMXFP4:
         num_requests: Int32,
         stream: cuda.CUstream,
     ):
-        grid_x = (
-            (Int64(rows) + Int64(self.q_tile - 1))
-            // Int64(self.q_tile)
-            * Int64(self.ctas)
-        )
-        if cutlass.const_expr(self.q_tile <= 6):
-            use_req_aligned = (
-                (request_mode == Int32(2))
-                & (num_requests > Int32(0))
-                & (rows > num_requests)
-                & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
-            )
-            num_groups = (
-                Int64(num_requests)
-                if use_req_aligned
-                else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
-            )
-            grid_x = num_groups * Int64(self.ctas)
-            if cutlass.const_expr(self.weighted_split):
-                use_weighted = (
-                    use_req_aligned
-                    & (num_requests >= Int32(2))
-                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
-                    & (Int32(self.launch_ctas) >= num_requests)
-                )
-                if use_weighted:
-                    grid_x = Int64(self.launch_ctas)
+        grid_x = self._local_grid_x(rows, request_mode, num_requests)
         self.local_kernel(
             _flat(q),
             _flat(qs),

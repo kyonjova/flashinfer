@@ -1282,7 +1282,7 @@ def _compile_multiquery_hierarchical(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_mq_hier_local", 21, local_spec_key
+                "attention.indexer.mxfp4_mq_hier_local", 22, local_spec_key
             ),
         )
     else:
@@ -1300,7 +1300,7 @@ def _compile_multiquery_hierarchical(
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_mq_hier_local", 21, local_spec_key
+                "attention.indexer.mxfp4_mq_hier_local", 22, local_spec_key
             ),
         )
     if obj.emit_block_outputs or obj.has_force_newest_rows:

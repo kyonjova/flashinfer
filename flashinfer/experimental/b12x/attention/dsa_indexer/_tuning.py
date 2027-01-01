@@ -1040,6 +1040,14 @@ def _parameters(query, device):
             )
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         elif query.max_q_rows >= 512 and not query.max_candidates:
+            from ._mxfp4_preparation import (
+                _query_multiquery_num_groups,
+                _query_num_requests,
+                _query_request_aligned,
+            )
+
+            num_req = _query_num_requests(query)
+            req_aligned = _query_request_aligned(query)
             cap = device_compute_capability(device)
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
@@ -1047,6 +1055,8 @@ def _parameters(query, device):
                 width=tuning_width,
                 hierarchical=bool(query.candidate_topk_blocks),
                 sms=eff_sms,
+                num_requests=num_req,
+                request_aligned=req_aligned,
                 compute_capability=cap,
             )
             mq_cap = multiquery_ctas(
@@ -1055,6 +1065,7 @@ def _parameters(query, device):
                 eff_sms,
                 mq_qt,
                 hierarchical=bool(query.candidate_topk_blocks),
+                num_groups=_query_multiquery_num_groups(query, mq_qt),
                 compute_capability=cap,
             )
             if mq_cap == 1:
