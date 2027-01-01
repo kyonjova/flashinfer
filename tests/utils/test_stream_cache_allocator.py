@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from flashinfer._device_constants import (
+    clear_device_constants,
     device_constant_snapshot,
     persistent_constant_allocator,
 )
@@ -35,11 +36,10 @@ def _recording_cpu_allocator(
     return _alloc
 
 
-def test_stream_cache_buf_honors_persistent_constant_allocator_and_isolates_scopes(
+def test_stream_cache_buf_allocates_call_locally_without_mempool_escape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Active persistent_constant_allocator routes _get_stream_cache_buf without MemPool escape."""
-
+    """Under a bound scope, _get_stream_cache_buf allocates call-locally and never creates MemPool."""
     real_mem_pool = torch.cuda.MemPool
 
     class _ForbiddenMemPool(real_mem_pool):
@@ -50,74 +50,56 @@ def test_stream_cache_buf_honors_persistent_constant_allocator_and_isolates_scop
 
     monkeypatch.setattr(torch.cuda, "MemPool", _ForbiddenMemPool)
 
-    calls_a: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
-    calls_b: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+    calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
     retired_before = len(_cache_buf_retired)
     stream_keys_before = set(_stream_cache_buf.keys())
+    pools_before = dict(_stream_cache_mem_pools)
 
-    with persistent_constant_allocator(_recording_cpu_allocator(calls_a)) as scope_a:
-        buf_a1 = _get_stream_cache_buf(
-            "test_ws", 64, torch.device("cpu"), zero_init=True
-        )
-        assert buf_a1.shape == (64,)
-        assert int(buf_a1.sum().item()) == 0
-        assert len(calls_a) == 1
-
-        # Reuse without reallocating when num_bytes <= cached capacity.
-        buf_a1_reuse = _get_stream_cache_buf("test_ws", 32, torch.device("cpu"))
-        assert buf_a1_reuse is buf_a1
-        assert len(calls_a) == 1
-
-        # Growing retires the prior buffer privately without polluting constant snapshot/len.
-        buf_a2 = _get_stream_cache_buf(
-            "test_ws", 128, torch.device("cpu"), zero_init=False
-        )
-        assert buf_a2.shape == (128,)
-        assert buf_a2 is not buf_a1
-        assert int(buf_a2[0].item()) == 7
-        assert len(calls_a) == 2
-        assert len(scope_a) == 0
-        assert device_constant_snapshot(scope=scope_a) == {}
-        assert scope_a._retired_scratch == [buf_a1]
-
-        scope_a.clear()
-        assert scope_a._scratch_entries == {}
-        assert scope_a._retired_scratch == []
-
-    # A separate export scope must not share buffers with scope_a or pollute process globals.
-    with persistent_constant_allocator(_recording_cpu_allocator(calls_b)):
-        buf_b = _get_stream_cache_buf(
-            "test_ws", 64, torch.device("cpu"), zero_init=True
-        )
-        assert buf_b is not buf_a1
-        assert buf_b is not buf_a2
-        assert len(calls_b) == 1
+    with persistent_constant_allocator(_recording_cpu_allocator(calls)) as scope:
+        buf1 = _get_stream_cache_buf("test_ws", 64, torch.device("cpu"), zero_init=True)
+        buf2 = _get_stream_cache_buf("test_ws", 64, torch.device("cpu"), zero_init=False)
+        assert buf1.shape == (64,)
+        assert buf2.shape == (64,)
+        assert buf1 is not buf2
+        assert int(buf1.sum().item()) == 0
+        # Mutable scratch must bypass the persistent constant allocator and scope cache.
+        assert calls == []
+        assert len(scope) == 0
+        assert device_constant_snapshot(scope=scope) == {}
+        clear_device_constants(scope=scope)
+        assert buf1.shape == (64,)
 
     assert len(_cache_buf_retired) == retired_before
     assert set(_stream_cache_buf.keys()) == stream_keys_before
+    assert _stream_cache_mem_pools == pools_before
 
 
-def test_cache_buf_and_alibi_slopes_honor_persistent_constant_allocator() -> None:
-    """Active persistent_constant_allocator routes _get_cache_buf and alibi slopes into scope."""
+def test_cache_buf_allocates_call_locally_and_alibi_slopes_use_persistent_constant() -> (
+    None
+):
+    """Under a bound scope, _get_cache_buf is call-local while alibi slopes stay constant-cached."""
     calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
     global_keys_before = set(_cache_buf.keys())
+    retired_before = len(_cache_buf_retired)
 
     with persistent_constant_allocator(_recording_cpu_allocator(calls)) as scope:
         buf1 = _get_cache_buf("test_global_ws", 48, torch.device("cpu"), zero_init=True)
         buf2 = _get_cache_buf("test_global_ws", 48, torch.device("cpu"), zero_init=True)
-        assert buf1 is buf2
+        assert buf1 is not buf2
         assert int(buf1.sum().item()) == 0
-        assert len(calls) == 1
+        assert calls == []
         assert len(scope) == 0
 
+        # Read-only ALiBi slopes stay routed through get_device_constant().
         slopes1 = _get_cache_alibi_slopes_buf(8, torch.device("cpu"))
         slopes2 = _get_cache_alibi_slopes_buf(8, torch.device("cpu"))
         assert slopes1 is slopes2
         assert slopes1.shape == (8,)
-        assert len(calls) == 2
+        assert len(calls) == 1
         assert len(scope) == 1
 
     assert set(_cache_buf.keys()) == global_keys_before
+    assert len(_cache_buf_retired) == retired_before
 
 
 def test_unscoped_cache_buf_fallback_preserves_legacy_behavior() -> None:
@@ -132,109 +114,54 @@ def test_unscoped_cache_buf_fallback_preserves_legacy_behavior() -> None:
         _cache_buf.pop(key, None)
 
 
-def test_stream_cache_buf_isolates_distinct_streams_and_reuses_same_stream(
+def test_stream_cache_buf_uses_call_local_allocation_on_cuda_device_under_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Distinct streams (including capture streams) never alias scratch storage."""
+    """Under a bound scope, CUDA _get_stream_cache_buf calls torch.empty/torch.zeros directly."""
     calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
-    stream_state = {"handle": 1001, "capturing": False}
+    alloc_calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+    stream_keys_before = set(_stream_cache_buf.keys())
+    pools_before = dict(_stream_cache_mem_pools)
 
-    def _cpu_backing_alloc(
-        shape: tuple[int, ...],
-        *,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> torch.Tensor:
-        calls.append((shape, dtype, device))
-        return torch.empty(shape, dtype=dtype, device="cpu")
+    orig_empty = torch.empty
+    orig_zeros = torch.zeros
 
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda, "is_current_stream_capturing", lambda: stream_state["capturing"]
-    )
-    monkeypatch.setattr(
-        torch._C,
-        "_cuda_getCurrentRawStream",
-        lambda _idx: stream_state["handle"],
-        raising=False,
-    )
+    def _fake_empty(*args, **kwargs):
+        alloc_calls.append(("empty", args, kwargs))
+        return orig_empty(args[0], dtype=kwargs["dtype"], device="cpu")
 
-    with persistent_constant_allocator(_cpu_backing_alloc):
-        prewarmed_s1 = _get_stream_cache_buf("capture_ws", 64, torch.device("cuda", 0))
-        assert len(calls) == 1
+    def _fake_zeros(*args, **kwargs):
+        alloc_calls.append(("zeros", args, kwargs))
+        return orig_zeros(args[0], dtype=kwargs["dtype"], device="cpu")
 
-        # Same-stream capture reuses prewarmed buffer without reallocating.
-        stream_state["capturing"] = True
-        captured_s1 = _get_stream_cache_buf("capture_ws", 64, torch.device("cuda", 0))
-        assert captured_s1 is prewarmed_s1
-        assert len(calls) == 1
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(torch, "zeros", _fake_zeros)
 
-        # Growing on the same stream allocates through the bound persistent allocator.
-        grown_s1 = _get_stream_cache_buf("capture_ws", 256, torch.device("cuda", 0))
-        assert grown_s1 is not prewarmed_s1
-        assert grown_s1.shape == (256,)
-        assert len(calls) == 2
+    with persistent_constant_allocator(_recording_cpu_allocator(calls)) as scope:
+        buf1 = _get_stream_cache_buf("ws", 64, torch.device("cuda", 0), zero_init=False)
+        buf2 = _get_stream_cache_buf("ws", 64, torch.device("cuda", 0), zero_init=True)
+        assert buf1 is not buf2
+        assert alloc_calls == [
+            ("empty", (64,), {"dtype": torch.uint8, "device": torch.device("cuda", 0)}),
+            ("zeros", (64,), {"dtype": torch.uint8, "device": torch.device("cuda", 0)}),
+        ]
+        assert calls == []
+        assert len(scope) == 0
 
-        # A distinct capturing stream must allocate its own buffer instead of aliasing s1.
-        stream_state["handle"] = 9999
-        captured_s2 = _get_stream_cache_buf("capture_ws", 64, torch.device("cuda", 0))
-        assert captured_s2 is not prewarmed_s1
-        assert captured_s2 is not grown_s1
-        assert captured_s2.shape == (64,)
-        assert len(calls) == 3
-
-
-def test_zero_init_scratch_buffer_rejects_unprewarmed_or_growing_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """zero_init=True scratch misses or growth during CUDA graph capture fail fast."""
-    calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
-    stream_state = {"capturing": False}
-
-    def _cpu_backing_alloc(
-        shape: tuple[int, ...],
-        *,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> torch.Tensor:
-        calls.append((shape, dtype, device))
-        return torch.empty(shape, dtype=dtype, device="cpu")
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(
-        torch.cuda, "is_current_stream_capturing", lambda: stream_state["capturing"]
-    )
-
-    with persistent_constant_allocator(_cpu_backing_alloc) as scope:
-        dev = torch.device("cuda", 0)
-        prewarmed = scope.get_scratch_buffer(
-            "cache", "zero_ws", 64, dev, zero_init=True
-        )
-        assert len(calls) == 1
-
-        stream_state["capturing"] = True
-        reused = scope.get_scratch_buffer("cache", "zero_ws", 64, dev, zero_init=True)
-        assert reused is prewarmed
-        assert len(calls) == 1
-
-        with pytest.raises(RuntimeError, match="must be prewarmed before CUDA graph capture"):
-            scope.get_scratch_buffer("cache", "zero_ws", 128, dev, zero_init=True)
-        with pytest.raises(RuntimeError, match="must be prewarmed before CUDA graph capture"):
-            scope.get_scratch_buffer("cache", "missing_zero_ws", 64, dev, zero_init=True)
-        assert len(calls) == 1
+    assert set(_stream_cache_buf.keys()) == stream_keys_before
+    assert _stream_cache_mem_pools == pools_before
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
-def test_stream_cache_buf_prewarm_and_cuda_graph_capture_keeps_transient_pool_clean() -> (
-    None
-):
-    """Real CUDA same-stream capture reuses; distinct streams stay isolated with clean transient pool."""
+def test_stream_cache_buf_uses_active_cuda_mem_pool_and_isolates_graph_capture() -> None:
+    """Real CUDA capture allocates call-locally inside the active pool without leaking MemPools."""
     device = torch.device("cuda", 0)
     persistent_pool = torch.cuda.MemPool()
-    transient_pool = torch.cuda.MemPool()
+    active_pool = torch.cuda.MemPool()
     persistent_backing: list[torch.Tensor] = []
     pools_before = dict(_stream_cache_mem_pools)
+    cache_keys_before = set(_cache_buf.keys())
+    stream_keys_before = set(_stream_cache_buf.keys())
 
     def _persistent_alloc(
         shape: tuple[int, ...],
@@ -248,52 +175,41 @@ def test_stream_cache_buf_prewarm_and_cuda_graph_capture_keeps_transient_pool_cl
         return t
 
     with persistent_constant_allocator(_persistent_alloc) as scope:
-        with torch.cuda.use_mem_pool(transient_pool, device=device):
+        with torch.cuda.use_mem_pool(active_pool, device=device):
             stream_a = torch.cuda.Stream(device=device)
             stream_b = torch.cuda.Stream(device=device)
-            with torch.cuda.stream(stream_a):
-                prewarmed_a = _get_stream_cache_buf("cuda_capture_ws", 1024, device)
-            assert len(persistent_backing) == 1
-
             graph_a = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph_a, stream=stream_a):
-                during_a = _get_stream_cache_buf("cuda_capture_ws", 1024, device)
-                during_a.fill_(3)
-                grown_a = _get_stream_cache_buf("cuda_capture_ws", 2048, device)
-                grown_a.fill_(5)
-
-            assert during_a is prewarmed_a
-            assert grown_a.size(0) == 2048
-            assert len(persistent_backing) == 2
+                buf_a = _get_stream_cache_buf("cuda_capture_ws", 1024, device)
+                buf_a.fill_(3)
+                gbuf_a = _get_cache_buf("cuda_global_ws", 2048, device)
+                gbuf_a.fill_(5)
 
             graph_b = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph_b, stream=stream_b):
-                during_b = _get_stream_cache_buf("cuda_capture_ws", 1024, device)
-                during_b.fill_(9)
-
-            assert during_b is not prewarmed_a
-            assert during_b is not grown_a
-            assert len(persistent_backing) == 3
+                buf_b = _get_stream_cache_buf("cuda_capture_ws", 1024, device)
+                buf_b.fill_(9)
 
             graph_a.replay()
             graph_b.replay()
             torch.cuda.synchronize(device)
 
         assert _stream_cache_mem_pools == pools_before
-        active_transient = [
+        assert set(_cache_buf.keys()) == cache_keys_before
+        assert set(_stream_cache_buf.keys()) == stream_keys_before
+        assert persistent_backing == []
+        assert len(scope) == 0
+
+        # Buffers came from active_pool (no blocks allocated in persistent_pool).
+        persistent_blocks = [
             blk
             for seg in torch.cuda.memory_snapshot(include_traces=False)
             if seg["device"] == device.index
-            and tuple(seg["segment_pool_id"]) == tuple(transient_pool.id)
+            and tuple(seg["segment_pool_id"]) == tuple(persistent_pool.id)
             for blk in seg["blocks"]
             if blk["state"] != "inactive"
         ]
-        assert active_transient == []
-        assert len(scope) == 0
-
-        del transient_pool
-        torch.cuda.empty_cache()
-        assert int(during_a[0].item()) == 3
-        assert int(grown_a[0].item()) == 5
-        assert int(during_b[0].item()) == 9
-        scope.clear()
+        assert persistent_blocks == []
+        assert int(buf_a[0].item()) == 3
+        assert int(gbuf_a[0].item()) == 5
+        assert int(buf_b[0].item()) == 9

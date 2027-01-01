@@ -266,19 +266,14 @@ def _get_cache_buf(
     """Return the ``name`` scratch buffer, grown to ``num_bytes``.
 
     When an exporter binds a ``persistent_constant_allocator`` scope (such as
-    Ignition ``CoreStorage``), buffers are allocated through that scope's
-    allocator and cached per-scope instead of process-wide.
+    Ignition ``CoreStorage``), allocate mutable scratch call-locally in the
+    caller's active memory pool rather than caching it in the persistent scope
+    or in process-global ``_cache_buf``.
     """
-    scope = active_scope()
-    if scope.allocator is not None:
-        resolved, _dev_type, _dev_index = normalize_device(device)
-        return scope.get_scratch_buffer(
-            "_cache_buf",
-            name,
-            num_bytes,
-            resolved,
-            zero_init=zero_init,
-        )
+    if active_scope().allocator is not None:
+        if zero_init:
+            return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+        return torch.empty(num_bytes, dtype=torch.uint8, device=device)
     key = (name, device)
     buf = _cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
@@ -315,24 +310,14 @@ def _get_stream_cache_buf(
     only if those graphs never replay concurrently.
 
     When an exporter binds a ``persistent_constant_allocator`` scope (such as
-    Ignition ``CoreStorage``), buffers are allocated through that scope's
-    allocator and cached per-scope instead of escaping into a bare default
-    ``torch.cuda.MemPool()``.
+    Ignition ``CoreStorage``), allocate mutable scratch call-locally in the
+    caller's active memory pool instead of escaping into a bare default
+    ``torch.cuda.MemPool()`` or pinning it in the persistent scope.
     """
-    scope = active_scope()
-    if scope.allocator is not None:
-        resolved, dev_type, dev_index = normalize_device(device)
-        stream_handle = (
-            torch._C._cuda_getCurrentRawStream(dev_index) if dev_type == "cuda" else 0
-        )
-        return scope.get_scratch_buffer(
-            "_stream_cache_buf",
-            name,
-            num_bytes,
-            resolved,
-            stream_handle=stream_handle,
-            zero_init=zero_init,
-        )
+    if active_scope().allocator is not None:
+        if zero_init:
+            return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+        return torch.empty(num_bytes, dtype=torch.uint8, device=device)
     index = device.index
     if index is None:
         index = torch.cuda.current_device()
