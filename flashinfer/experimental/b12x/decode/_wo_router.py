@@ -374,9 +374,9 @@ def router_fast_gemv_topk_cta(
                     )
                 else:
                     sp_v = fmax_f32(v0, Float32(0.0)) + cute.math.log1p(
-                        cute.math.exp(-fabs_f32(v0), fastmath=True), fastmath=True
+                        cute.math.exp(-fabs_f32(v0), fastmath=False), fastmath=False
                     )
-                    sc = cute.math.sqrt(sp_v, fastmath=True)
+                    sc = cute.math.sqrt(sp_v, fastmath=False)
                 sel = sc
                 if const_expr(has_correction_bias):
                     sel = sel + Float32(correction_bias[Int64(e_t)])
@@ -599,9 +599,9 @@ def router_fast_gemv_topk_cta(
                         )
                     else:
                         sp_v = fmax_f32(v0, Float32(0.0)) + cute.math.log1p(
-                            cute.math.exp(-fabs_f32(v0), fastmath=True), fastmath=True
+                            cute.math.exp(-fabs_f32(v0), fastmath=False), fastmath=False
                         )
-                        sc = cute.math.sqrt(sp_v, fastmath=True)
+                        sc = cute.math.sqrt(sp_v, fastmath=False)
                     sel = sc
                     if const_expr(has_correction_bias):
                         sel = sel + Float32(correction_bias[Int64(e_idx)])
@@ -775,10 +775,10 @@ def router_fast_gemv_topk_cta(
                             )
                         else:
                             sp_v = fmax_f32(v0, Float32(0.0)) + cute.math.log1p(
-                                cute.math.exp(-fabs_f32(v0), fastmath=True),
-                                fastmath=True,
+                                cute.math.exp(-fabs_f32(v0), fastmath=False),
+                                fastmath=False,
                             )
-                            sc = cute.math.sqrt(sp_v, fastmath=True)
+                            sc = cute.math.sqrt(sp_v, fastmath=False)
                         sel = sc
                         if const_expr(has_correction_bias):
                             sel = sel + Float32(correction_bias[Int64(e_idx)])
@@ -3262,10 +3262,10 @@ def router_gemv_topk_cta(
                                 )
                             else:
                                 sp_v = fmax_f32(val_p, Float32(0.0)) + cute.math.log1p(
-                                    cute.math.exp(-fabs_f32(val_p), fastmath=True),
-                                    fastmath=True,
+                                    cute.math.exp(-fabs_f32(val_p), fastmath=False),
+                                    fastmath=False,
                                 )
-                                sc_p = cute.math.sqrt(sp_v, fastmath=True)
+                                sc_p = cute.math.sqrt(sp_v, fastmath=False)
                             sel_p = sc_p
                             if const_expr(has_correction_bias):
                                 sel_p = sel_p + Float32(correction_bias[Int64(feat_p)])
@@ -7600,9 +7600,9 @@ def router_topk_multiwarp_row_cta(
                     )
                 else:
                     sp_val = fmax_f32(v, Float32(0.0)) + cute.math.log1p(
-                        cute.math.exp(-fabs_f32(v), fastmath=True), fastmath=True
+                        cute.math.exp(-fabs_f32(v), fastmath=False), fastmath=False
                     )
-                    sc = cute.math.sqrt(sp_val, fastmath=True)
+                    sc = cute.math.sqrt(sp_val, fastmath=False)
                 scores_reg[ei] = sc
                 sel = sc
                 if const_expr(has_correction_bias):
