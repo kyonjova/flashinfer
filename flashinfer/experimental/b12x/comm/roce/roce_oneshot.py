@@ -1069,6 +1069,7 @@ class RoceOneshotAllReduce:
         max_gather_bytes: int = DEFAULT_MAX_GATHER_BYTES,
         ring: bool = False,
         ring_open: bool = False,
+        ring_rsag_allreduce: bool = False,
         **_ignored: Any,
     ) -> "RoceOneshotAllReduce":
         """Mirror ``comm.pcie.AllReduce.from_exchange_group``; PCIe-only knobs are ignored."""
@@ -1081,6 +1082,7 @@ class RoceOneshotAllReduce:
             max_gather_bytes=max_gather_bytes,
             ring=ring,
             ring_open=ring_open,
+            ring_rsag_allreduce=ring_rsag_allreduce,
         )
 
     @classmethod
@@ -1093,6 +1095,7 @@ class RoceOneshotAllReduce:
         max_input_bytes: Optional[int] = None,
         ring: bool = False,
         ring_open: bool = False,
+        ring_rsag_allreduce: bool = False,
         **_ignored: Any,
     ) -> "RoceOneshotAllReduce":
         """Build a runtime from a process group used for both rank identity and the setup exchange."""
@@ -1103,6 +1106,7 @@ class RoceOneshotAllReduce:
             max_size=capacity,
             ring=ring,
             ring_open=ring_open,
+            ring_rsag_allreduce=ring_rsag_allreduce,
         )
 
     # -- policy -----------------------------------------------------------------
