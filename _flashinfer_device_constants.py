@@ -113,6 +113,16 @@ class DeviceConstantScope:
             buf = self._scratch_entries.get(full_key)
             if buf is not None and buf.size(0) >= num_bytes:
                 return buf
+            if (
+                zero_init
+                and resolved_device.type == "cuda"
+                and torch.cuda.is_initialized()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError(
+                    f"zero-initialized scratch buffer {name!r} ({num_bytes} bytes) "
+                    "must be prewarmed before CUDA graph capture"
+                )
             new_buf = allocate_constant(
                 (num_bytes,),
                 dtype=torch.uint8,

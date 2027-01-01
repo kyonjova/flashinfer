@@ -157,7 +157,7 @@ def compile_embedding(width, weight_dtype, id_dtype, device):
             Int64(width),
             Int32(0),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("sequence.embedding", 2, key),
+            compile_spec=KernelCompileSpec.from_key("sequence.embedding", 3, key),
         )
     return attach_programs(_EmbeddingProgram(compiled, types), compiled)
 

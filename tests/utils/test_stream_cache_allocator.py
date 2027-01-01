@@ -185,6 +185,46 @@ def test_stream_cache_buf_isolates_distinct_streams_and_reuses_same_stream(
         assert len(calls) == 3
 
 
+def test_zero_init_scratch_buffer_rejects_unprewarmed_or_growing_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """zero_init=True scratch misses or growth during CUDA graph capture fail fast."""
+    calls: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+    stream_state = {"capturing": False}
+
+    def _cpu_backing_alloc(
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        calls.append((shape, dtype, device))
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: stream_state["capturing"]
+    )
+
+    with persistent_constant_allocator(_cpu_backing_alloc) as scope:
+        dev = torch.device("cuda", 0)
+        prewarmed = scope.get_scratch_buffer(
+            "cache", "zero_ws", 64, dev, zero_init=True
+        )
+        assert len(calls) == 1
+
+        stream_state["capturing"] = True
+        reused = scope.get_scratch_buffer("cache", "zero_ws", 64, dev, zero_init=True)
+        assert reused is prewarmed
+        assert len(calls) == 1
+
+        with pytest.raises(RuntimeError, match="must be prewarmed before CUDA graph capture"):
+            scope.get_scratch_buffer("cache", "zero_ws", 128, dev, zero_init=True)
+        with pytest.raises(RuntimeError, match="must be prewarmed before CUDA graph capture"):
+            scope.get_scratch_buffer("cache", "missing_zero_ws", 64, dev, zero_init=True)
+        assert len(calls) == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 def test_stream_cache_buf_prewarm_and_cuda_graph_capture_keeps_transient_pool_clean() -> (
     None
