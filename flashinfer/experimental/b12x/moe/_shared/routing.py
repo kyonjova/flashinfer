@@ -1622,6 +1622,7 @@ def _compile_cute_route_common(
     min_tokens: int,
     is_bf16: bool,
     check_frozen: bool = False,
+    compile_spec: KernelCompileSpec | None = None,
 ):
     cache_key = (int(ordinal), key)
     cached = cache.get(cache_key)
@@ -1657,7 +1658,11 @@ def _compile_cute_route_common(
             Float32(1.0),
             Int32(int(min_tokens)),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(spec_name, 1, key),
+            compile_spec=(
+                compile_spec
+                if compile_spec is not None
+                else KernelCompileSpec.from_key(spec_name, 1, key)
+            ),
         )
     if not planning():
         cache[cache_key] = compiled
@@ -1877,6 +1882,7 @@ def _compile_cute_route_topk(
         top_k=int(top_k),
         min_tokens=_CUTE_ROUTE_MIN_TOKENS,
         is_bf16=is_bf16,
+        compile_spec=KernelCompileSpec.from_key("moe.cute_route_topk", 2, key),
     )
 
 

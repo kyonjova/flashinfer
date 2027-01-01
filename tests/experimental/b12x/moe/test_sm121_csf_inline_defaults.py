@@ -371,8 +371,11 @@ def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
         active_bytes = _nvfp4_expected_active_scale_bytes(q)
         assert (active_bytes > (24 << 20)) is expected_inline
         cfg = _assert_reachable_and_off_singleton(q, SM121)
-        assert cfg.backend == "micro"
-        assert cfg.nvfp4_decode_tc is True
+        # PR #917 promotes routed_scale_bytes >= 2 * L2 (M >= 16 here) to inline dynamic;
+        # PR #1017 activates micro inline scales in the L2 < active_bytes < 2*L2 window (M=8).
+        expect_dynamic = m >= 16
+        assert cfg.backend == ("dynamic" if expect_dynamic else "micro")
+        assert cfg.nvfp4_decode_tc is (not expect_dynamic)
         assert cfg.csf_inline_scales is expected_inline
 
         # Explicit override in the opposite direction remains valid,
@@ -412,13 +415,12 @@ def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
         assert cfg_disabled.csf_inline_scales is False
 
     # Exact threshold boundaries: E >= 256, top_k >= 16, and expected active
-    # scale bytes > device L2.
+    # scale bytes > device L2 (tested in the micro window below #917's 2*L2 dynamic promotion).
     for e, h, inter, k, m, expected in (
         (256, 1536, 768, 16, 9, False),  # 23.79 MiB <= 24 MiB
         (256, 1536, 768, 16, 10, True),  # 25.68 MiB > 24 MiB
-        (256, 1536, 768, 16, 16, True),  # 34.77 MiB > 24 MiB
-        (255, 1536, 768, 16, 16, False),  # E < 256
-        (512, 1536, 768, 15, 16, False),  # top_k < 16
+        (255, 1536, 768, 16, 10, False),  # E < 256
+        (512, 1536, 768, 15, 10, False),  # top_k < 16
         (256, 1024, 512, 16, 32, False),  # 20.96 MiB <= 24 MiB
     ):
         q_bound = _make_query(
