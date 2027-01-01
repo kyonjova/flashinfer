@@ -1,4 +1,4 @@
-"""ABI 15 layout, emitted PTX, and synthetic peer traffic across 32-bit boundaries."""
+"""ABI 16 layout, emitted PTX, rail-agnostic replay, and synthetic peer traffic across 32-bit boundaries."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ from b12x.comm.roce import (
     _varlen_cute,
 )
 from b12x.comm.roce._cute_intrinsics import (
+    CTRL16_ACTIVE_RAILS,
+    ROCE_MAX_RAILS,
     ld_relaxed_sys_u32,
     ld_relaxed_sys_u64,
     spin_until_eq_acquire_sys_u64,
@@ -51,8 +53,8 @@ DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 def _launch(mode, dtype, world):
     name = str(dtype).removeprefix("torch.")
-    common = (world, 0, 256, 2, 128, 2)
-    pipe = (world, 0, 256, 128, 2, 64)
+    common = (world, 0, 256, 2, 128)
+    pipe = (world, 0, 256, 128, 64)
     if mode == "oneshot":
         return _oneshot_cute._RoceOneshotLaunch(name, *common)
     if mode == "allgather":
@@ -60,7 +62,7 @@ def _launch(mode, dtype, world):
     if mode == "twoshot":
         return _twoshot_cute._RoceTwoshotLaunch(name, *pipe)
     if mode == "varlen":
-        return _varlen_cute._RoceVarlenLaunch(world, 0, 256, 128, 2, 512)
+        return _varlen_cute._RoceVarlenLaunch(world, 0, 256, 128, 512)
     if mode == "ring2":
         return _ring2_cute.RoceRing2AllReduceLaunch(name, *common)
     if mode.startswith("ring_"):
@@ -109,8 +111,8 @@ def test_native_layout_and_warning_free_build(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert ctypes.CDLL(str(library)).roce_abi_version() == ABI_VERSION == 15
-    assert load().roce_abi_version() == 15
+    assert ctypes.CDLL(str(library)).roce_abi_version() == ABI_VERSION == 16
+    assert load().roce_abi_version() == 16
     for world in (2, 4):
         layout = Layout(world, 4096, 256 << 10, 256 << 10)
         assert layout.pipe_send_off == layout.ctrl_off + 8192
@@ -232,6 +234,7 @@ def test_compile_and_ptx(mode, dtype, world, arch, tmp_path):
     assert ptx and f".target {arch}" in ptx
     for instruction in (
         "ld.relaxed.gpu.global.u64",
+        "ld.acquire.sys.global.u32",
         "ld.acquire.sys.global.u64",
         "st.relaxed.sys.global.u64",
         "st.release.gpu.global.u64",
@@ -274,7 +277,7 @@ def compiled_gpu(gpu):
     return get
 
 
-def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
+def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu, *, active_rails=2):
     """Provide each receive row and flag without a NIC or transport runtime."""
     ring = mode.startswith("ring_")
     pipe = mode in ("twoshot", "reduce_scatter", "gather_shards") or ring
@@ -284,6 +287,9 @@ def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
     counters = torch.zeros(32 + 4 * 1025, dtype=torch.uint8, device=gpu)
     counters[:32].view(torch.uint64)[0] = epoch
     ctrl = region[layout.ctrl_off : layout.ctrl_off + 8192]
+    ctrl[CTRL16_ACTIVE_RAILS : CTRL16_ACTIVE_RAILS + 4].view(torch.uint32)[0] = (
+        active_rails
+    )
     seq = epoch + 1
     slot = seq & 1
     itemsize = torch.empty((), dtype=dtype).element_size()
@@ -307,11 +313,15 @@ def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
     def flag(offset, sequence):
         region[offset : offset + 8].view(torch.uint64)[0] = sequence
 
+    populated_rails = min(int(active_rails), ROCE_MAX_RAILS)
     if mode in ("oneshot", "allgather", "ring2"):
         for rank in range(world):
             put(layout.recv_off + (rank * 2 + slot) * slot_bytes, sources[rank])
-            for rail in range(2):
-                flag(layout.flag_off + ((rank * 2 + slot) * 2 + rail) * 128, seq)
+            for rail in range(populated_rails):
+                flag(
+                    layout.flag_off + ((rank * 2 + slot) * ROCE_MAX_RAILS + rail) * 128,
+                    seq,
+                )
         if mode == "allgather":
             reference = torch.cat(sources)
         if mode == "ring2":
@@ -327,9 +337,11 @@ def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
                     )
                 )
                 put(layout.recv_off + (rank * 2 + slot2) * slot_bytes, partial)
-                for rail in range(2):
+                for rail in range(populated_rails):
                     flag(
-                        layout.flag_off + ((rank * 2 + slot2) * 2 + rail) * 128, seq + 1
+                        layout.flag_off
+                        + ((rank * 2 + slot2) * ROCE_MAX_RAILS + rail) * 128,
+                        seq + 1,
                     )
     elif mode == "varlen":
         reference = torch.full((world * count,), -1, dtype=dtype, device=gpu)
@@ -341,10 +353,14 @@ def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
                 sources[rank],
             )
             for chunk in range((nbytes + 16383) // 16384):
-                for rail in range(2):
+                for rail in range(populated_rails):
                     flag(
                         layout.varlen_flag_off
-                        + (((slot * world + rank) * 512 + chunk) * 2 + rail) * 128,
+                        + (
+                            ((slot * world + rank) * 512 + chunk) * ROCE_MAX_RAILS
+                            + rail
+                        )
+                        * 128,
                         seq,
                     )
     elif pipe:
@@ -401,9 +417,10 @@ def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
                 )
         for row in range(2 * world):
             for chunk in range(chunks * (world - 1 if ring else 1)):
-                for rail in range(2):
+                for rail in range(populated_rails):
                     flag(
-                        layout.pipe_flag_off + ((row * 64 + chunk) * 2 + rail) * 128,
+                        layout.pipe_flag_off
+                        + ((row * 64 + chunk) * ROCE_MAX_RAILS + rail) * 128,
                         seq,
                     )
         ctrl[128:136].view(torch.uint64)[0] = seq
@@ -661,7 +678,7 @@ def _run_ring_sg_launcher_synthetic(
     use_addend: bool = False,
     epoch: int = 0xFFFF_FFFF,
 ) -> None:
-    """Execute ``_ring_scatter_gather_cute.get_launcher`` on synthetic ABI-15 peer state."""
+    """Execute ``_ring_scatter_gather_cute.get_launcher`` on synthetic ABI-16 peer state."""
     world = 4
     rank = 0
     layout = Layout(world, 4096, max(nbytes, 65536), 0)
@@ -670,6 +687,7 @@ def _run_ring_sg_launcher_synthetic(
     counters = torch.zeros(32 + 4 * (2 * max_chunks + 4), dtype=torch.uint8, device=gpu)
     counters[:8].view(torch.uint64)[0] = epoch
     ctrl = region[layout.ctrl_off : layout.ctrl_off + 8192]
+    ctrl[CTRL16_ACTIVE_RAILS : CTRL16_ACTIVE_RAILS + 4].view(torch.uint32)[0] = 2
     seq = epoch + 1
     ctrl[128:136].view(torch.uint64)[0] = seq
 
@@ -760,7 +778,7 @@ def _run_ring_sg_launcher_synthetic(
 
     out = torch.full_like(ref, -99)
     launcher = _ring_scatter_gather_cute.get_launcher(
-        mode, dtype, world, rank, 256, 128, 2, max_chunks, gpu.index or 0
+        mode, dtype, world, rank, 256, 128, max_chunks, gpu.index or 0
     )
     base = region.data_ptr()
     cbase = counters.data_ptr()
@@ -861,3 +879,78 @@ def test_ring_ag_2d_col_row_packs_gpu(gpu, dtype, rows, col_row_bytes):
 @pytest.mark.parametrize("nbytes", [4096, 65536, 262144])
 def test_ring_rs_and_rsag_fused_addend_gpu(gpu, mode, dtype, nbytes):
     _run_ring_sg_launcher_synthetic(gpu, mode, dtype, nbytes, use_addend=True)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_abi16_single_compiled_kernel_replays_across_2rail_and_1rail_and_fails_closed(
+    compiled_gpu, gpu, mode, monkeypatch
+):
+    """One compiled ABI-16 kernel serves 2-rail and 1-rail regions bit-identically and fails closed on invalid rail counts."""
+    from b12x._lib import compiler as b12x_compiler
+
+    dtype = torch.uint8 if mode in ("allgather", "varlen") else torch.bfloat16
+    world = 4
+    nbytes = 65536
+    grid = 4
+    launch, compiled = compiled_gpu(mode, dtype, world)
+
+    # 1. Execute on a 2-rail region (CTRL16_ACTIVE_RAILS == 2, both rail 0 and rail 1 populated).
+    v2, out2, ref2, ctrl2, counters2, keep2 = _synthetic(
+        mode, dtype, world, nbytes, grid, 0, gpu, active_rails=2
+    )
+    compiled(*_arguments(launch, v2))
+    torch.cuda.synchronize(gpu)
+    expected_epoch = 2 if mode == "ring2" else 1
+    assert counters2[:16].view(torch.uint64).cpu().tolist() == [expected_epoch, 0]
+    assert ctrl2[:16].view(torch.uint64).cpu().tolist() == [expected_epoch, 0]
+    assert torch.equal(out2, ref2)
+    del keep2
+
+    # 2. Forbid compilation and replay the exact same compiled kernel on a 1-rail region
+    #    (CTRL16_ACTIVE_RAILS == 1, only rail 0 populated at fixed ROCE_MAX_RAILS=2 stride,
+    #    rail 1 left at 0).
+    def _forbid_compile(*args, **kwargs):
+        raise AssertionError("ABI-16 kernel must not recompile across 2-rail -> 1-rail")
+
+    monkeypatch.setattr(b12x_compiler, "compile", _forbid_compile)
+    v1, out1, ref1, ctrl1, counters1, keep1 = _synthetic(
+        mode, dtype, world, nbytes, grid, 0, gpu, active_rails=1
+    )
+    compiled(*_arguments(launch, v1))
+    torch.cuda.synchronize(gpu)
+    assert counters1[:16].view(torch.uint64).cpu().tolist() == [expected_epoch, 0]
+    assert ctrl1[:16].view(torch.uint64).cpu().tolist() == [expected_epoch, 0]
+    assert torch.equal(out1, out2)
+    assert torch.equal(out1, ref1)
+    del keep1
+
+    # 3. Negative control: CTRL16_ACTIVE_RAILS == 2 with only rail 0 populated must time out
+    #    on rail 1 (CTRL_ERROR_HCA == 1) and leave epoch unadvanced.
+    vm, outm, _, ctrlm, countersm, keepm = _synthetic(
+        mode, dtype, world, nbytes, grid, 0, gpu, active_rails=1
+    )
+    ctrlm[CTRL16_ACTIVE_RAILS : CTRL16_ACTIVE_RAILS + 4].view(torch.uint32)[0] = 2
+    vm["spin_limit"] = 64
+    compiled(*_arguments(launch, vm))
+    torch.cuda.synchronize(gpu)
+    assert int(ctrlm[8:16].view(torch.uint64).item()) == 1
+    assert int(ctrlm[52:56].view(torch.uint32).item()) == 1
+    assert int(countersm[:8].view(torch.uint64).item()) == 0
+    del keepm
+
+    # 4. Negative control: uninitialized (0) or out-of-range (3) CTRL16_ACTIVE_RAILS must fail
+    #    closed immediately without advancing epoch or writing peer data into output.
+    for bad_rails in (0, ROCE_MAX_RAILS + 1):
+        vb, outb, _, ctrlb, countersb, keepb = _synthetic(
+            mode, dtype, world, nbytes, grid, 0, gpu, active_rails=2
+        )
+        ctrlb[CTRL16_ACTIVE_RAILS : CTRL16_ACTIVE_RAILS + 4].view(torch.uint32)[0] = (
+            bad_rails
+        )
+        vb["spin_limit"] = 1_000_000
+        compiled(*_arguments(launch, vb))
+        torch.cuda.synchronize(gpu)
+        assert int(ctrlb[8:16].view(torch.uint64).item()) == 1, (mode, bad_rails)
+        assert int(countersb[:8].view(torch.uint64).item()) == 0, (mode, bad_rails)
+        assert int(countersb[8:16].view(torch.uint64).item()) == 1, (mode, bad_rails)
+        del keepb

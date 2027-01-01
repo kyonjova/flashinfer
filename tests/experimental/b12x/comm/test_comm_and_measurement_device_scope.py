@@ -457,7 +457,7 @@ def test_roce_launchers_scope_compile_and_run_to_target_ordinal(
         cases = [
             (
                 "roce_ring2",
-                lambda: _ring2_cute.get_launcher("bfloat16", 4, 0, 512, 2, 64, 1, 1)(
+                lambda: _ring2_cute.get_launcher("bfloat16", 4, 0, 512, 2, 64, 1)(
                     16,
                     16,
                     32,
@@ -483,7 +483,7 @@ def test_roce_launchers_scope_compile_and_run_to_target_ordinal(
             (
                 "roce_ring_scatter_gather",
                 lambda: _ring_scatter_gather_cute.get_launcher(
-                    "ring_rsag", "bfloat16", 4, 0, 512, 64, 1, 8, 1
+                    "ring_rsag", "bfloat16", 4, 0, 512, 64, 8, 1
                 )(
                     16,
                     32,
@@ -506,7 +506,7 @@ def test_roce_launchers_scope_compile_and_run_to_target_ordinal(
             (
                 "roce_scatter_gather",
                 lambda: _scatter_gather_cute.get_launcher(
-                    "reduce_scatter", "bfloat16", 4, 0, 512, 64, 1, 8, 1
+                    "reduce_scatter", "bfloat16", 4, 0, 512, 64, 8, 1
                 )(
                     16,
                     32,
@@ -528,7 +528,7 @@ def test_roce_launchers_scope_compile_and_run_to_target_ordinal(
             ),
             (
                 "roce_varlen",
-                lambda: _varlen_cute.get_launcher(4, 0, 512, 64, 1, 8, 1)(
+                lambda: _varlen_cute.get_launcher(4, 0, 512, 64, 8, 1)(
                     16,
                     32,
                     48,

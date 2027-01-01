@@ -131,11 +131,11 @@ def fake_cuda_ctx(monkeypatch):
 
 
 def test_roce_launcher_classes_and_scatter_gather_inheritance():
-    oneshot = _RoceOneshotLaunch("bfloat16", 4, 1, 512, 2, 16, 2)
-    twoshot = _RoceTwoshotLaunch("bfloat16", 4, 1, 512, 16, 2, 32)
-    sg_rs = _RoceScatterGatherLaunch("reduce_scatter", "bfloat16", 4, 1, 512, 16, 2, 32)
-    sg_gs = _RoceScatterGatherLaunch("gather_shards", "bfloat16", 4, 1, 512, 16, 2, 32)
-    ag = _RoceAllGatherLaunch(4, 1, 512, 2, 16, 2)
+    oneshot = _RoceOneshotLaunch("bfloat16", 4, 1, 512, 2, 16)
+    twoshot = _RoceTwoshotLaunch("bfloat16", 4, 1, 512, 16, 32)
+    sg_rs = _RoceScatterGatherLaunch("reduce_scatter", "bfloat16", 4, 1, 512, 16, 32)
+    sg_gs = _RoceScatterGatherLaunch("gather_shards", "bfloat16", 4, 1, 512, 16, 32)
+    ag = _RoceAllGatherLaunch(4, 1, 512, 2, 16)
     assert hasattr(oneshot, "_load_effective_words")
     assert hasattr(twoshot, "_load_effective_words")
     assert hasattr(sg_rs, "_shard_start")

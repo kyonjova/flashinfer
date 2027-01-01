@@ -60,7 +60,6 @@ def compile_roce(payload, ordinal: int):
         int(setup["threads"]),
         int(setup["slots"]),
         int(setup["flag_stride"]),
-        int(setup["hca_count"]),
         ordinal,
     )
     with torch.cuda.device(ordinal):
@@ -84,7 +83,6 @@ def compile_roce(payload, ordinal: int):
                     query.rank,
                     int(setup["threads"]),
                     int(setup["flag_stride"]),
-                    int(setup["hca_count"]),
                     max_chunks,
                     ordinal,
                 )
@@ -96,7 +94,6 @@ def compile_roce(payload, ordinal: int):
                         query.rank,
                         int(setup["threads"]),
                         int(setup["flag_stride"]),
-                        int(setup["hca_count"]),
                         max_chunks,
                         ordinal,
                     )
@@ -112,7 +109,6 @@ def compile_roce(payload, ordinal: int):
                                 query.rank,
                                 int(setup["threads"]),
                                 int(setup["flag_stride"]),
-                                int(setup["hca_count"]),
                                 max_chunks,
                                 ordinal,
                             )
@@ -124,7 +120,6 @@ def compile_roce(payload, ordinal: int):
                 query.rank,
                 int(setup["threads"]),
                 int(setup["flag_stride"]),
-                int(setup["hca_count"]),
                 varlen_chunks,
                 ordinal,
             )
@@ -376,12 +371,11 @@ def query_from_runtime(
     peer_hosts,
     hca_names=None,
 ):
-    """Build the RoCE query for an established runtime; ``hca_count`` is the runtime's rail count."""
+    """Build the rail-agnostic ABI-16 RoCE query for an established runtime."""
     setup = {
         "threads": runtime._threads,
         "slots": runtime._layout.slots,
         "flag_stride": runtime._layout.flag_stride,
-        "hca_count": runtime.rail_count,
         # Chunk-flag capacity of the two-shot path; 0 when the runtime has none.
         "pipe_chunks": runtime._layout.max_chunks if runtime.pipe_bytes else 0,
         # Chunk-flag capacity of the variable-length all-gather; 0 without one.

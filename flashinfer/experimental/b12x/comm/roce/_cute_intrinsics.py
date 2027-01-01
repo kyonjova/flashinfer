@@ -18,6 +18,10 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 PACK_BYTES = 16
+# Fixed flag-table rail stride (``ROCE_MAX_RAILS``) and control-page byte offset
+# publishing the runtime active rail count (``1..ROCE_MAX_RAILS``) under Proxy ABI 16.
+ROCE_MAX_RAILS = 2
+CTRL16_ACTIVE_RAILS = 0x003C
 # Recommended PTX nanosleep backoff constants for fused collectives that overlap
 # RDMA wait with concurrent GPU work (via spin_until_eq_acquire_*_u64). Plain
 # one-shot all-reduce polls with sleep_ns=0 so unoverlapped collectives on
@@ -66,6 +70,21 @@ def ld_relaxed_sys_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             "ld.relaxed.sys.global.u32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_acquire_sys_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """System-scope acquire 32-bit load (pairs with host release writes)."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.acquire.sys.global.u32 $0, [$1];",
             "=r,l",
             loc=loc,
             ip=ip,
