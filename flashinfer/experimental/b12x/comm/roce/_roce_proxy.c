@@ -3,11 +3,12 @@
 // One rank owns one pinned host region laid out as:
 //
 //   recv[src][slot]  (world * SLOTS * slot_bytes)  filled by peers' RDMA writes
-//   flag[src][slot][rail] sequence number written on each rail after that rail's
-//                         payload stripe
+//   flag[src][slot][rail] sequence number written on each active rail after that
+//                         rail's payload stripe (fixed stride ROCE_MAX_RAILS)
 //   send[slot]       (SLOTS * slot_bytes)          staged by the local GPU kernel
 //   ctrl             (8192 bytes)                u64 doorbell and error sequence,
-//                                                u32 per-slot descriptors and diagnostics,
+//                                                u32 per-slot descriptors, diagnostics,
+//                                                and ABI-16 active rail count (0x003C),
 //                                                u64 chunk-ready words and credits
 //
 // The GPU kernel stages its input into send[seq & 1], publishes nbytes and seq
@@ -119,8 +120,8 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
-#include <inttypes.h>
 #include <infiniband/verbs.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
@@ -152,11 +153,12 @@
 #define ROCE_RESERVE_OPS 48u
 _Static_assert(ROCE_RESERVE_OPS < ROCE_RELAY_OPS,
                "local origin reserve limit must stay strictly below relay cap");
-#define ROCE_ABI_VERSION 15
+#define ROCE_ABI_VERSION 16
 #define ROCE_MAX_CHUNKS 64
 #define ROCE_VARLEN_MAX_CHUNKS 512
 #define ROCE_CTRL_BYTES 8192
-// Control-page byte offsets. Sequence words are u64; descriptors and diagnostics are u32.
+// Control-page byte offsets. Sequence words are u64; descriptors, diagnostics, and active rail
+// count are u32.
 #define CTRL_SEQ 0x0000
 #define CTRL_ERROR 0x0008
 #define CTRL_SLOT_NBYTES 0x0010
@@ -166,7 +168,7 @@ _Static_assert(ROCE_RESERVE_OPS < ROCE_RELAY_OPS,
 #define CTRL_ERROR_PEER 0x0030
 #define CTRL_ERROR_HCA 0x0034
 #define CTRL_ERROR_KIND 0x0038
-#define CTRL_RESERVED 0x003C
+#define CTRL_ACTIVE_RAILS 0x003C
 #define CTRL_PIPE_DONE 0x0080
 #define CTRL_READY_RS 0x0100
 #define CTRL_READY_AG 0x0300
@@ -189,10 +191,10 @@ _Static_assert(CTRL_ERROR_PEER % 4 == 0 && CTRL_ERROR_PEER + 1 * 4 <= CTRL_ERROR
                "CTRL_ERROR_PEER must be aligned and fit before CTRL_ERROR_HCA");
 _Static_assert(CTRL_ERROR_HCA % 4 == 0 && CTRL_ERROR_HCA + 1 * 4 <= CTRL_ERROR_KIND,
                "CTRL_ERROR_HCA must be aligned and fit before CTRL_ERROR_KIND");
-_Static_assert(CTRL_ERROR_KIND % 4 == 0 && CTRL_ERROR_KIND + 1 * 4 <= CTRL_RESERVED,
-               "CTRL_ERROR_KIND must be aligned and fit before CTRL_RESERVED");
-_Static_assert(CTRL_RESERVED % 4 == 0 && CTRL_RESERVED + 1 * 4 <= CTRL_PIPE_DONE,
-               "CTRL_RESERVED must be aligned and fit before CTRL_PIPE_DONE");
+_Static_assert(CTRL_ERROR_KIND % 4 == 0 && CTRL_ERROR_KIND + 1 * 4 <= CTRL_ACTIVE_RAILS,
+               "CTRL_ERROR_KIND must be aligned and fit before CTRL_ACTIVE_RAILS");
+_Static_assert(CTRL_ACTIVE_RAILS % 4 == 0 && CTRL_ACTIVE_RAILS + 1 * 4 <= CTRL_PIPE_DONE,
+               "CTRL_ACTIVE_RAILS must be aligned and fit before CTRL_PIPE_DONE");
 _Static_assert(CTRL_PIPE_DONE % 8 == 0 && CTRL_PIPE_DONE + 1 * 8 <= CTRL_READY_RS,
                "CTRL_PIPE_DONE must be aligned and fit before CTRL_READY_RS");
 _Static_assert(CTRL_READY_RS % 8 == 0 && CTRL_READY_RS + ROCE_MAX_CHUNKS * 8 <= CTRL_READY_AG,
@@ -905,6 +907,8 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
       }
     }
   }
+  __atomic_store_n(ctrl_u32(c->region + c->ctrl_off, CTRL_ACTIVE_RAILS), (uint32_t)n_rail,
+                   __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -996,7 +1000,8 @@ static int drain_cq(roce_ctx_t* c, int h) {
     int peer = relayed ? (int)c->ring_target[src][rail][slot] : (int)(wc[i].wr_id & 255);
     int lane = relayed ? 0 : (int)((wc[i].wr_id >> 8) & 255);
     if (wc[i].status != IBV_WC_SUCCESS) {
-      snprintf(c->err, sizeof(c->err), "RDMA write to rank %u failed: %s (vendor_err 0x%x, seq %" PRIu64 ")",
+      snprintf(c->err, sizeof(c->err),
+               "RDMA write to rank %u failed: %s (vendor_err 0x%x, seq %" PRIu64 ")",
                (unsigned)peer, ibv_wc_status_str(wc[i].status), wc[i].vendor_err, c->last_seq);
       return -1;
     }
@@ -1275,9 +1280,8 @@ static inline uint32_t rail_stripe_packs(uint32_t packs, int rail, int n_rail) {
 // packet's end-to-end ack, which also releases its outgoing descriptor. The
 // payload source is read by the first-hop write alone; its lifetime follows
 // the same completion rules as a direct write.
-static int ring_post_rail(roce_ctx_t* c, int target, int rail, const uint8_t* send,
-                          uint64_t offset, uint32_t bytes, uint64_t flag_offset,
-                          uint64_t value) {
+static int ring_post_rail(roce_ctx_t* c, int target, int rail, const uint8_t* send, uint64_t offset,
+                          uint32_t bytes, uint64_t flag_offset, uint64_t value) {
   int next = ring_next(c, target);
   uint32_t posted = 0;
   do {
@@ -1299,15 +1303,13 @@ static int ring_post_rail(roce_ctx_t* c, int target, int rail, const uint8_t* se
       }
     }
     if (reserve(c, h, next, 0) != 0) return -1;
-    ring_descriptor_t d = {
-        .serial = serial,
-        .target = (uint64_t)target,
-        .offset = offset + posted,
-        .nbytes = length,
-        .flag_offset = last ? flag_offset : UINT64_MAX,
-        .flag_value = value};
-    if (ring_submit(c, c->rank, rail, slot, next, send + posted,
-                    c->hca[h].mr->lkey, &d) != 0)
+    ring_descriptor_t d = {.serial = serial,
+                           .target = (uint64_t)target,
+                           .offset = offset + posted,
+                           .nbytes = length,
+                           .flag_offset = last ? flag_offset : UINT64_MAX,
+                           .flag_value = value};
+    if (ring_submit(c, c->rank, rail, slot, next, send + posted, c->hca[h].mr->lkey, &d) != 0)
       return -1;
     posted += length;
   } while (posted < bytes);
@@ -1321,8 +1323,8 @@ static int ring_post(roce_ctx_t* c, int target, const uint8_t* send, uint64_t of
     uint32_t count = rail_stripe_packs(packs, rail, c->n_rail);
     uint32_t bytes = count * 16;
     uint64_t stripe_offset = (uint64_t)pack_offset * 16;
-    if (ring_post_rail(c, target, rail, send + stripe_offset, offset + stripe_offset,
-                       bytes, flag_offset + (uint64_t)rail * ROCE_FLAG_STRIDE, value) != 0)
+    if (ring_post_rail(c, target, rail, send + stripe_offset, offset + stripe_offset, bytes,
+                       flag_offset + (uint64_t)rail * ROCE_FLAG_STRIDE, value) != 0)
       return -1;
     pack_offset += count;
   }
@@ -1563,8 +1565,8 @@ static int post_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes) {
   uint32_t slot = seq & 1u;
   const uint8_t* send = c->region + c->send_off + (size_t)slot * c->slot_bytes;
   uint64_t remote_off = c->recv_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes;
-  uint64_t flag_off = c->flag_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * (uint64_t)c->n_rail *
-                                        ROCE_FLAG_STRIDE;
+  uint64_t flag_off = c->flag_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) *
+                                        (uint64_t)ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
   int pace_hairpin = (c->ring == NULL) && hairpin_oneshot_needs_pacing(c, nbytes);
   int passes = (c->ring != NULL || pace_hairpin) ? 2 : 1;
   for (int pass = 0; pass < passes; pass++) {
@@ -1647,8 +1649,8 @@ static int post_ring2_step(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, int ste
   uint32_t half_packs = nbytes / 32;
   const uint8_t* send = c->region + c->send_off + (size_t)slot * c->slot_bytes;
   uint64_t remote_off = c->recv_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes;
-  uint64_t flag_off = c->flag_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * (uint64_t)c->n_rail *
-                                        ROCE_FLAG_STRIDE;
+  uint64_t flag_off = c->flag_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) *
+                                        (uint64_t)ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
   if (post_direct_striped_batched(c, p_lo, send, remote_off, half_packs, flag_off, seq) != 0) {
     return -1;
   }
@@ -1697,7 +1699,7 @@ static int post_pipe_chunk(roce_ctx_t* c, uint64_t seq, int phase, uint32_t chun
                             (lo - first) * 16;
       uint64_t flag_off =
           c->pipe_flag_off + ((((uint64_t)phase * c->world + c->rank) * ROCE_MAX_CHUNKS + chunk) *
-                              (uint64_t)c->n_rail) *
+                              (uint64_t)ROCE_MAX_RAILS) *
                                  ROCE_FLAG_STRIDE;
       int rc = want_paced
                    ? post_striped_paced(c, p, send + lo * 16, remote_off, (uint32_t)(hi - lo),
@@ -1715,9 +1717,9 @@ static int post_pipe_chunk(roce_ctx_t* c, uint64_t seq, int phase, uint32_t chun
 // True once every rail's flag of all-gather chunk `chunk` from rank s holds seq.  Each flag follows
 // its stripe on one queue pair, so the chunk's bytes are in our pipe_recv row for s.
 static int pipe_chunk_arrived(const roce_ctx_t* c, uint64_t seq, int s, uint32_t chunk) {
-  uint64_t base = c->pipe_flag_off +
-                  ((((uint64_t)c->world + s) * ROCE_MAX_CHUNKS + chunk) * (uint64_t)c->n_rail) *
-                      ROCE_FLAG_STRIDE;
+  uint64_t base = c->pipe_flag_off + ((((uint64_t)c->world + s) * ROCE_MAX_CHUNKS + chunk) *
+                                      (uint64_t)ROCE_MAX_RAILS) *
+                                         ROCE_FLAG_STRIDE;
   for (int k = 0; k < c->n_rail; k++) {
     const uint64_t* flag = (const uint64_t*)(c->region + base + (uint64_t)k * ROCE_FLAG_STRIDE);
     if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != seq) {
@@ -1742,9 +1744,9 @@ static int forward_pipe_chunk(roce_ctx_t* c, uint64_t seq, int s, uint32_t chunk
     hi = end;
   }
   uint64_t row = c->pipe_recv_off + ((uint64_t)s * 2 + 1) * c->shard_cap + (lo - first) * 16;
-  uint64_t flag_off = c->pipe_flag_off +
-                      ((((uint64_t)c->world + s) * ROCE_MAX_CHUNKS + chunk) * (uint64_t)c->n_rail) *
-                          ROCE_FLAG_STRIDE;
+  uint64_t flag_off = c->pipe_flag_off + ((((uint64_t)c->world + s) * ROCE_MAX_CHUNKS + chunk) *
+                                          (uint64_t)ROCE_MAX_RAILS) *
+                                             ROCE_FLAG_STRIDE;
   if (post_striped(c, c->relay_to[s], c->region + row, row, (uint32_t)(hi - lo), flag_off, seq,
                    (int)(chunk % (uint32_t)c->n_lane)) != 0) {
     return -1;
@@ -1866,8 +1868,8 @@ static int pipe_op_release(roce_ctx_t* c, uint64_t seq, const char* what) {
     }
     uint64_t err_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_ERROR), __ATOMIC_ACQUIRE);
     if (err_seq != 0) {
-      snprintf(c->err, sizeof(c->err), "%s op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64, what, seq,
-               err_seq);
+      snprintf(c->err, sizeof(c->err),
+               "%s op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64, what, seq, err_seq);
       return -1;
     }
     if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
@@ -1891,8 +1893,8 @@ static int run_pipe_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint32_t ch
   if (nbytes == 0 || nbytes % 16 != 0 || nbytes > c->pipe_bytes || chunks == 0 ||
       chunks > ROCE_MAX_CHUNKS || chunk_packs == 0 || (uint64_t)chunks * chunk_packs < widest) {
     snprintf(c->err, sizeof(c->err),
-             "invalid pipelined op %" PRIu64 ": %u bytes in %u chunks of %u packs (capacity %zu)", seq,
-             nbytes, chunks, chunk_packs, c->pipe_bytes);
+             "invalid pipelined op %" PRIu64 ": %u bytes in %u chunks of %u packs (capacity %zu)",
+             seq, nbytes, chunks, chunk_packs, c->pipe_bytes);
     return -1;
   }
   uint32_t rs = (phases & PIPE_PHASE_RS) ? 0 : chunks;
@@ -1953,8 +1955,9 @@ static int run_pipe_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint32_t ch
       // A kernel whose peer wait timed out publishes no further chunks.
       uint64_t err_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_ERROR), __ATOMIC_ACQUIRE);
       if (err_seq != 0) {
-        snprintf(c->err, sizeof(c->err), "two-shot op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64,
-                 seq, err_seq);
+        snprintf(c->err, sizeof(c->err),
+                 "two-shot op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64, seq,
+                 err_seq);
         return -1;
       }
       if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
@@ -2000,7 +2003,7 @@ static int post_ring_bidir_chunk(roce_ctx_t* c, uint64_t seq, int dir, int shard
   uint64_t remote_off = c->pipe_recv_off + (uint64_t)dst_slot * half_cap + off_bytes;
   uint64_t flag_off =
       c->pipe_flag_off +
-      (((uint64_t)flag_row * ROCE_MAX_CHUNKS + (uint64_t)flag_idx) * (uint64_t)c->n_rail) *
+      (((uint64_t)flag_row * ROCE_MAX_CHUNKS + (uint64_t)flag_idx) * (uint64_t)ROCE_MAX_RAILS) *
           ROCE_FLAG_STRIDE;
   int peer = dir == 0 ? (c->rank + 1) % c->world : (c->rank + c->world - 1) % c->world;
   return post_striped(c, peer, src, remote_off, (uint32_t)(hi - lo), flag_off, seq,
@@ -2023,8 +2026,9 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint3
   if (c->ring == NULL || c->ring_open || W < 3 || nbytes == 0 || nbytes % 16 != 0 ||
       nbytes > c->pipe_bytes || (uint64_t)(W - 1) * chunks > ROCE_MAX_CHUNKS) {
     snprintf(c->err, sizeof(c->err),
-             "invalid ring_bidir op %" PRIu64 ": world=%d nbytes=%u chunks=%u chunk_packs=%u phases=%u", seq,
-             W, nbytes, chunks, chunk_packs, phases);
+             "invalid ring_bidir op %" PRIu64
+             ": world=%d nbytes=%u chunks=%u chunk_packs=%u phases=%u",
+             seq, W, nbytes, chunks, chunk_packs, phases);
     return -1;
   }
   uint32_t total = nbytes / 16u;
@@ -2032,12 +2036,13 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint3
   uint32_t widest = (half_max + (uint32_t)W - 1u) / (uint32_t)W;
   uint64_t half_cap = c->shard_cap / 2u;
   if ((uint64_t)chunks * chunk_packs < widest) {
-    snprintf(c->err, sizeof(c->err), "ring_bidir op %" PRIu64 " chunk coverage %u*%u < widest %u", seq,
-             chunks, chunk_packs, widest);
+    snprintf(c->err, sizeof(c->err), "ring_bidir op %" PRIu64 " chunk coverage %u*%u < widest %u",
+             seq, chunks, chunk_packs, widest);
     return -1;
   }
   if ((uint64_t)widest * 16u > half_cap) {
-    snprintf(c->err, sizeof(c->err), "ring_bidir op %" PRIu64 " half-shard %llu exceeds half_cap %llu", seq,
+    snprintf(c->err, sizeof(c->err),
+             "ring_bidir op %" PRIu64 " half-shard %llu exceeds half_cap %llu", seq,
              (unsigned long long)((uint64_t)widest * 16u), (unsigned long long)half_cap);
     return -1;
   }
@@ -2138,8 +2143,9 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint3
       if (drain_all(c) != 0) return -1;
       uint64_t err_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_ERROR), __ATOMIC_ACQUIRE);
       if (err_seq != 0) {
-        snprintf(c->err, sizeof(c->err), "ring_bidir op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64,
-                 seq, err_seq);
+        snprintf(c->err, sizeof(c->err),
+                 "ring_bidir op %" PRIu64 " abandoned: kernel timed out at seq %" PRIu64, seq,
+                 err_seq);
         return -1;
       }
       if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
@@ -2164,8 +2170,9 @@ static int run_varlen_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint32_t 
   if (c->varlen_bytes == 0 || nbytes % 16 != 0 || nbytes > c->varlen_bytes || chunk_packs == 0 ||
       chunks != expected || chunks > ROCE_VARLEN_MAX_CHUNKS) {
     snprintf(c->err, sizeof(c->err),
-             "invalid variable-length op %" PRIu64 ": %u bytes in %u chunks of %u packs (capacity %zu)", seq,
-             nbytes, chunks, chunk_packs, c->varlen_bytes);
+             "invalid variable-length op %" PRIu64
+             ": %u bytes in %u chunks of %u packs (capacity %zu)",
+             seq, nbytes, chunks, chunk_packs, c->varlen_bytes);
     return -1;
   }
   uint32_t slot = seq & 1u;
@@ -2196,7 +2203,7 @@ static int run_varlen_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint32_t 
           uint64_t flag_off =
               c->varlen_flag_off +
               ((((uint64_t)slot * c->world + c->rank) * ROCE_VARLEN_MAX_CHUNKS + posted) *
-               (uint64_t)c->n_rail) *
+               (uint64_t)ROCE_MAX_RAILS) *
                   ROCE_FLAG_STRIDE;
           int rc = want_paced ? post_striped_paced(c, p, c->region + row_off + lo * 16,
                                                    row_off + lo * 16, (uint32_t)(hi - lo), flag_off,
@@ -2225,7 +2232,8 @@ static int run_varlen_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes, uint32_t 
         return -1;
       }
       if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
-        snprintf(c->err, sizeof(c->err), "RoCE proxy stopped inside variable-length op %" PRIu64, seq);
+        snprintf(c->err, sizeof(c->err), "RoCE proxy stopped inside variable-length op %" PRIu64,
+                 seq);
         return -1;
       }
     }
@@ -2458,7 +2466,8 @@ static void* proxy_main(void* arg) {
     // post each missed sequence in order using its per-slot record.
     uint64_t pending = seq - c->last_seq;
     if (pending > ROCE_SLOTS) {
-      snprintf(c->err, sizeof(c->err), "doorbell skipped %" PRIu64 " ops (last %" PRIu64 ", now %" PRIu64 ")", pending,
+      snprintf(c->err, sizeof(c->err),
+               "doorbell skipped %" PRIu64 " ops (last %" PRIu64 ", now %" PRIu64 ")", pending,
                c->last_seq, seq);
       atomic_store(&c->failed, 1);
       return NULL;
@@ -2524,6 +2533,10 @@ int roce_start(roce_ctx_t* c) {
     volatile uint8_t* ctrl = c->region + c->ctrl_off;
     c->last_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_SEQ), __ATOMIC_ACQUIRE);
     c->started = 1;
+  }
+  if (c->region != NULL && c->n_rail >= 1 && c->n_rail <= ROCE_MAX_RAILS) {
+    __atomic_store_n(ctrl_u32(c->region + c->ctrl_off, CTRL_ACTIVE_RAILS), (uint32_t)c->n_rail,
+                     __ATOMIC_RELEASE);
   }
   atomic_store(&c->failed, 0);
   c->err[0] = '\0';

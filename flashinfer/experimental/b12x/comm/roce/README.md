@@ -53,7 +53,7 @@ the same completion rules as a direct write.
 
 The proxy owns about 2 MiB of extra registered host memory per rank in the
 world (16.1 MiB at eight ranks, 32.1 MiB at sixteen), allocated before connection
-exchange. No relay allocation or Python callback occurs during replay. Proxy ABI 15 defines the connection blob and mailbox region; native consumers
+exchange. No relay allocation or Python callback occurs during replay. Proxy ABI 16 defines the connection blob and mailbox region; native consumers
 must use the matching C source and call `roce_enable_ring` before exchanging blobs. The
 returned `native_description()` records `ring`; private mailbox addresses are
 exchanged fresh at startup rather than restored from a CUDA graph.
@@ -105,12 +105,16 @@ empty mailbox write.
 
 ## Sequence and control-page ABI
 
-Proxy ABI 15 uses 64-bit unsigned sequence words with valid generations
+Proxy ABI 16 uses 64-bit unsigned sequence words with valid generations
 `1..=INT64_MAX` (`9,223,372,036,854,775,807`). The proxy rejects a larger
 generation with `RoCE sequence space exhausted` before dispatch; recreate
 every rank's runtime to reset the sequence. Zero marks an uninitialized flag
 or a healthy error word. Signed 64-bit differences let credits and variable-length
-ready words admit a later generation while preserving that sentinel.
+ready words admit a later generation while preserving that sentinel. All flag
+tables use a fixed stride of `ROCE_MAX_RAILS` (`2`) regardless of active rail
+count, and `roce_connect()` publishes the active rail count (`1..=ROCE_MAX_RAILS`)
+to `CTRL_ACTIVE_RAILS` (`0x003c`) with release semantics so one compiled cubin
+runs across 1-rail and 2-rail fabrics without recompilation.
 
 Each rank has an 8 KiB control page between its one-shot send slots and
 `pipe_send`. Offsets below are bytes from `ctrl_off`:
@@ -126,7 +130,7 @@ Each rank has an 8 KiB control page between its one-shot send slots and
 | `0x0030` | `CTRL_ERROR_PEER` | u32 × 1 | Missing peer or invalid-count rank |
 | `0x0034` | `CTRL_ERROR_HCA` | u32 × 1 | Missing rail |
 | `0x0038` | `CTRL_ERROR_KIND` | u32 × 1 | Timeout (0) or invalid count (1) |
-| `0x003c` | Reserved | u32 × 1 | Padding to 64 bytes |
+| `0x003c` | `CTRL_ACTIVE_RAILS` | u32 × 1 | Active rail count (`1..=2`), published by `roce_connect` |
 | `0x0080` | `CTRL_PIPE_DONE` | u64 × 1 | Proxy release of `pipe_send`, on its own cache line |
 | `0x0100` | `CTRL_READY_RS` | u64 × 64 | Reduce-scatter chunk readiness |
 | `0x0300` | `CTRL_READY_AG` | u64 × 64 | All-gather chunk readiness |
@@ -135,14 +139,14 @@ Each rank has an 8 KiB control page between its one-shot send slots and
 
 Every sequence word is 8-byte aligned; byte offset `0x0004` is the upper half of
 64-bit `CTRL_SEQ` (ABI 14 kernels that wrote a legacy `u32` at `ctrl + 4` must
-not run against an ABI 15 control page). Each RDMA stripe ends with an inline
+not run against an ABI 16 control page). Each RDMA stripe ends with an inline
 8-byte sequence write on the same reliable queue pair. Kernels write diagnostic
 fields, execute `fence.sc.sys`, then publish `CTRL_ERROR`. Device counter storage
 has a 32-byte prefix containing four u64 words: epoch, poison, ring step-1 ready,
 and ring step-2 ready. All stage, tail, chunk, and ring step-2 arrival counters
 follow as u32 words. Operation descriptors and the all-gather gate also remain u32.
 All ranks in a cluster must upgrade together: native consumers and captured
-graphs must use matching ABI 15 proxy, kernels, and memory layouts.
+graphs must use matching ABI 16 proxy, kernels, and memory layouts.
 
 ## Rails, lanes and the all-gather relay
 

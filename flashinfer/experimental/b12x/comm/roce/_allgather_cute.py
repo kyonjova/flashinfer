@@ -44,14 +44,13 @@ from ._cute_intrinsics import (
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_u64,
     ld_relaxed_sys_v4_u32,
-    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
+from ._oneshot_cute import MAX_RAILS, PACK_BYTES, wait_slot_flags
 
-PACK_BYTES = 16
 _PREPARED_LAUNCHERS: set[tuple[object, ...]] = set()
 
 
@@ -63,21 +62,19 @@ class _RoceAllGatherLaunch:
         threads: int,
         slots: int,
         flag_stride: int,
-        hca_count: int,
     ) -> None:
         """Bind one kernel specialization: world size, rank, and layout constants."""
-        if int(threads) < int(world_size) * int(hca_count):
+        if int(threads) < int(world_size) * MAX_RAILS:
             raise ValueError(
-                "RoCE kernels need threads >= world_size * hca_count "
+                "RoCE kernels need threads >= world_size * MAX_RAILS "
                 f"(one thread per stripe flag), got threads={threads} "
-                f"world_size={world_size} hca_count={hca_count}"
+                f"world_size={world_size} max_rails={MAX_RAILS}"
             )
         self._world_size = int(world_size)
         self._rank = int(rank)
         self._threads = int(threads)
         self._slots = int(slots)
         self._flag_stride = int(flag_stride)
-        self._hca_count = int(hca_count)
 
     @cute.jit
     def __call__(
@@ -211,25 +208,19 @@ class _RoceAllGatherLaunch:
                         st_relaxed_sys_u64(ctrl_base, seq)
 
                 # 3. wait for every peer's payload-stripe flags
-                if Int32(tidx) < Int32(self._world_size * self._hca_count):
-                    peer = Int32(tidx) // Int32(self._hca_count)
-                    hca = Int32(tidx) - peer * Int32(self._hca_count)
-                    if peer != Int32(self._rank):
-                        flag_addr = flag_base + (
-                            (Int64(peer) * Int64(self._slots) + slot)
-                            * Int64(self._hca_count)
-                            + Int64(hca)
-                        ) * Int64(self._flag_stride)
-                        timed_out = spin_until_eq_acquire_sys_u64(
-                            flag_addr, seq, spin_limit
-                        )
-                        if timed_out != Uint32(0):
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                            fence_sc_sys()
-                            st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                            st_release_gpu_u64(poison_ptr, seq)
+                wait_slot_flags(
+                    Int32(tidx),
+                    self._world_size,
+                    self._rank,
+                    self._slots,
+                    self._flag_stride,
+                    flag_base,
+                    slot,
+                    seq,
+                    ctrl_base,
+                    poison_ptr,
+                    spin_limit,
+                )
                 cute.arch.sync_threads()
                 # A wait that timed out in this block leaves the peer slot unreliable:
                 # skip the data phase so nothing derived from it is stored.
@@ -293,7 +284,6 @@ def _process_key(
     threads: int,
     slots: int,
     flag_stride: int,
-    hca_count: int,
     device_index: int,
 ) -> tuple[object, ...]:
     """Cache key of one compiled launcher specialization."""
@@ -303,7 +293,6 @@ def _process_key(
         int(threads),
         int(slots),
         int(flag_stride),
-        int(hca_count),
         int(device_index),
     )
 
@@ -320,24 +309,21 @@ def get_launcher(
     threads: int,
     slots: int,
     flag_stride: int,
-    hca_count: int,
     device_index: int,
 ) -> Callable[..., None]:
     """Compile the launcher for ``key`` once and return it."""
     process_key = _process_key(
-        world_size, rank, threads, slots, flag_stride, hca_count, device_index
+        world_size, rank, threads, slots, flag_stride, device_index
     )
     del device_index
-    launch = _RoceAllGatherLaunch(
-        world_size, rank, threads, slots, flag_stride, hca_count
-    )
+    launch = _RoceAllGatherLaunch(world_size, rank, threads, slots, flag_stride)
     cache_key = (
         int(world_size),
         int(rank),
         int(threads),
         int(slots),
         int(flag_stride),
-        int(hca_count),
+        int(MAX_RAILS),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -362,7 +348,7 @@ def get_launcher(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.allgather", 9, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.allgather", 10, cache_key),
     )
 
     def run(

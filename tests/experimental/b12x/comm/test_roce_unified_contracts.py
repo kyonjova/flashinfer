@@ -18,7 +18,7 @@ def test_public_intrinsics_surface_and_sleep_ns_validation():
         PACK_BYTES,
         intrinsics,
     )
-    from b12x.comm.roce import _cute_intrinsics, _oneshot_cute
+    from b12x.comm.roce import _cute_intrinsics, _oneshot_cute, _proxy, _routes
 
     assert PACK_BYTES == 16
     assert HOST_POLL_SLEEP_NS == 128
@@ -27,10 +27,29 @@ def test_public_intrinsics_surface_and_sleep_ns_validation():
     assert intrinsics.HOST_POLL_SLEEP_NS == HOST_POLL_SLEEP_NS
     assert intrinsics.GPU_WAKE_SLEEP_NS == GPU_WAKE_SLEEP_NS
 
+    assert _cute_intrinsics.ROCE_MAX_RAILS == 2
+    assert _routes.MAX_RAILS == _cute_intrinsics.ROCE_MAX_RAILS
+    assert _cute_intrinsics.CTRL16_ACTIVE_RAILS == 0x003C
+    assert intrinsics.ROCE_MAX_RAILS == 2
+    assert intrinsics.CTRL16_ACTIVE_RAILS == 0x003C
+    assert _oneshot_cute.MAX_RAILS == _cute_intrinsics.ROCE_MAX_RAILS
+    assert callable(_oneshot_cute.wait_slot_flags)
+    layout = _proxy.Layout(4, 4096, 65536, 65536)
+    assert (layout.send_off - layout.flag_off) // (
+        4 * layout.slots * layout.flag_stride
+    ) == _cute_intrinsics.ROCE_MAX_RAILS
+    assert (layout.varlen_recv_off - layout.pipe_flag_off) // (
+        2 * 4 * layout.max_chunks * layout.flag_stride
+    ) == _cute_intrinsics.ROCE_MAX_RAILS
+    assert (layout.total_bytes - layout.varlen_flag_off) // (
+        layout.slots * 4 * layout.varlen_max_chunks * layout.flag_stride
+    ) == _cute_intrinsics.ROCE_MAX_RAILS
+
     for name in (
         "atomic_add_relaxed_gpu_u32",
         "fence_sc_gpu",
         "fence_sc_sys",
+        "ld_acquire_sys_u32",
         "ld_global_v4_u32",
         "ld_relaxed_gpu_u64",
         "ld_relaxed_sys_u64",
@@ -55,14 +74,13 @@ def test_public_intrinsics_surface_and_sleep_ns_validation():
     with pytest.raises(ValueError):
         _cute_intrinsics._validate_sleep_ns(1 << 32)
 
-    assert _oneshot_cute._process_key(torch.bfloat16, 4, 0, 512, 2, 128, 2, 0) == (
+    assert _oneshot_cute._process_key(torch.bfloat16, 4, 0, 512, 2, 128, 0) == (
         "bfloat16",
         4,
         0,
         512,
         2,
         128,
-        2,
         0,
     )
     assert (
@@ -82,7 +100,7 @@ def test_oneshot_launcher_rejects_zero_ready_address_on_multiblock(monkeypatch):
     monkeypatch.setattr(_oneshot_cute, "require_min_compute_sms", lambda *a, **kw: None)
     _oneshot_cute.get_launcher.cache_clear()
     try:
-        launcher = _oneshot_cute.get_launcher("bfloat16", 4, 0, 512, 2, 128, 2, 0)
+        launcher = _oneshot_cute.get_launcher("bfloat16", 4, 0, 512, 2, 128, 0)
         with pytest.raises(ValueError, match="non-zero ready_address"):
             launcher(
                 16, 32, 64, 1024, 64, 128, 192, 256, 4096, 16, 32, 48, 0, 64, 1000, 4
@@ -169,9 +187,7 @@ def test_preparation_plan_resource_scope_wraps_prepare_resources(monkeypatch):
         hca_names=("mlx5_0",),
         peer_hosts=("h0", "h1"),
         topology="roce_rdma",
-        setup=FrozenMapping(
-            {"threads": 512, "slots": 2, "flag_stride": 128, "hca_count": 1}
-        ),
+        setup=FrozenMapping({"threads": 512, "slots": 2, "flag_stride": 128}),
         call=FrozenMapping({"dtypes": ("bfloat16",)}),
     )
 
@@ -317,7 +333,7 @@ def test_roce_oneshot_init_and_device_pointer_scope_cuda_device(monkeypatch):
     fake_backend = SimpleNamespace(
         Proxy=_FakeProxy,
         Layout=_FakeLayout,
-        load=lambda: SimpleNamespace(roce_abi_version=lambda: 15),
+        load=lambda: SimpleNamespace(roce_abi_version=lambda: 16),
     )
 
     rt = roce_oneshot.RoceOneshotAllReduce(

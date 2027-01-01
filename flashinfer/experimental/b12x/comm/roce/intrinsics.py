@@ -8,13 +8,16 @@ without pulling runtime or unrelated collective kernels.
 from __future__ import annotations
 
 from ._cute_intrinsics import (
+    CTRL16_ACTIVE_RAILS,
     GPU_WAKE_SLEEP_NS,
     HOST_POLL_SLEEP_NS,
     PACK_BYTES,
+    ROCE_MAX_RAILS,
     atomic_add_relaxed_gpu_u32,
     f32_as_u32,
     fence_sc_gpu,
     fence_sc_sys,
+    ld_acquire_sys_u32,
     ld_global_v4_u32,
     ld_relaxed_gpu_u32,
     ld_relaxed_gpu_u64,
@@ -35,13 +38,16 @@ from ._cute_intrinsics import (
 )
 
 __all__ = [
+    "CTRL16_ACTIVE_RAILS",
     "GPU_WAKE_SLEEP_NS",
     "HOST_POLL_SLEEP_NS",
     "PACK_BYTES",
+    "ROCE_MAX_RAILS",
     "atomic_add_relaxed_gpu_u32",
     "f32_as_u32",
     "fence_sc_gpu",
     "fence_sc_sys",
+    "ld_acquire_sys_u32",
     "ld_global_v4_u32",
     "ld_relaxed_gpu_u32",
     "ld_relaxed_gpu_u64",

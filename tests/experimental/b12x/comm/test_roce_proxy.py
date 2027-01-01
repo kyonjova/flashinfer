@@ -121,7 +121,7 @@ def test_layout_places_variable_length_area_after_two_shot():
         lib = load()
     except RuntimeError as exc:  # no C compiler or libibverbs headers
         pytest.skip(str(exc))
-    assert lib.roce_abi_version() == ABI_VERSION == 15
+    assert lib.roce_abi_version() == ABI_VERSION == 16
     piped = Layout(4, 2 << 20, 64 << 20)
     assert piped.varlen_bytes == 0
     assert piped.varlen_recv_off == piped.varlen_flag_off == piped.total_bytes
@@ -217,7 +217,7 @@ def test_proxy_rejects_mismatched_gid_index_sequence():
 
 
 def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
-    """Real C proxy checks: ABI 15, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
+    """Real C proxy checks: ABI 16, fixed rail stride, full 10x10 credits, W=3..16 bounds, arrival, and guards."""
     import shutil
     import subprocess
     from pathlib import Path
@@ -225,7 +225,7 @@ def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
     from b12x.comm.roce import _ring_scatter_gather_cute as rsg
     from b12x.comm.roce._proxy import ABI_VERSION
 
-    assert ABI_VERSION == 15
+    assert ABI_VERSION == 16
     assert rsg.KIND_RING_RS == 7
     assert rsg.KIND_RING_AG == 8
     assert rsg.KIND_RING_RSAG == 9
@@ -404,8 +404,139 @@ static void check_unknown_kind(uint32_t kind) {
   assert(strstr(roce_error(&ctx), "unknown op kind") != NULL);
 }
 
+static uint64_t recorded_flag_addrs[32];
+static unsigned recorded_flag_count;
+static int record_flag_post(struct ibv_qp* qp, struct ibv_send_wr* wr,
+                            struct ibv_send_wr** bad) {
+  (void)qp;
+  (void)bad;
+  struct ibv_send_wr* cur = wr;
+  while (cur->next != NULL) {
+    cur = cur->next;
+  }
+  if (recorded_flag_count < 32) {
+    recorded_flag_addrs[recorded_flag_count++] = cur->wr.rdma.remote_addr;
+  }
+  return 0;
+}
+
+static void check_abi16_fixed_rail_stride(void) {
+  assert(CTRL_ACTIVE_RAILS == 0x003C);
+  assert(ROCE_MAX_RAILS == 2);
+  uint64_t layout[17] = {0};
+  assert(roce_layout(4, 4096, 65536, 4096, layout) == 0);
+  uint8_t* region = (uint8_t*)calloc(1, layout[4]);
+  assert(region != NULL);
+
+  struct ibv_context verbs = {0};
+  verbs.ops.post_send = record_flag_post;
+  verbs.ops.poll_cq = empty_cq;
+  struct ibv_qp qp = {.context = &verbs};
+  struct ibv_cq cq = {.context = &verbs};
+  struct ibv_mr mr = {0};
+
+  roce_ctx_t ctx = {0};
+  ctx.region = region;
+  ctx.region_bytes = layout[4];
+  ctx.world = 4;
+  ctx.rank = 1;
+  ctx.n_hca = 1;
+  ctx.n_rail = 1;
+  ctx.n_lane = 1;
+  ctx.slot_bytes = 4096;
+  ctx.recv_off = layout[0];
+  ctx.flag_off = layout[1];
+  ctx.send_off = layout[2];
+  ctx.ctrl_off = layout[3];
+  ctx.pipe_send_off = layout[7];
+  ctx.pipe_recv_off = layout[8];
+  ctx.pipe_flag_off = layout[9];
+  ctx.shard_cap = layout[10];
+  ctx.pipe_bytes = layout[12];
+  ctx.varlen_recv_off = layout[13];
+  ctx.varlen_flag_off = layout[14];
+  ctx.varlen_bytes = layout[15];
+  ctx.hca[0].mr = &mr;
+  ctx.hca[0].cq = &cq;
+  for (int p = 0; p < 4; p++) {
+    ctx.peer_addr[p] = 0x100000000ull * (uint64_t)(p + 1);
+    ctx.rail_hca[p][0] = 0;
+    ctx.hca[0].qp[p][0] = &qp;
+  }
+
+  // 1. One-shot (post_op) with n_rail=1 uses fixed ROCE_MAX_RAILS=2 stride.
+  recorded_flag_count = 0;
+  assert(post_op(&ctx, 1u, 64u) == 0);
+  assert(recorded_flag_count == 3);
+  uint64_t expected_oneshot_off =
+      ctx.flag_off + ((uint64_t)ctx.rank * ROCE_SLOTS + 1u) * ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
+  for (int i = 0; i < 3; i++) {
+    int peer = (ctx.rank + i + 1) % ctx.world;
+    assert(recorded_flag_addrs[i] == ctx.peer_addr[peer] + expected_oneshot_off);
+  }
+
+  // 2. Two-shot / scatter-gather (post_pipe_chunk) with n_rail=1 uses fixed ROCE_MAX_RAILS=2 stride.
+  recorded_flag_count = 0;
+  assert(post_pipe_chunk(&ctx, 2u, 0, 3u, 64u, 16u) == 0);
+  assert(recorded_flag_count == 3);
+  uint64_t expected_pipe_off =
+      ctx.pipe_flag_off + (((uint64_t)0 * ctx.world + ctx.rank) * ROCE_MAX_CHUNKS + 3u) *
+                              ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
+  for (int i = 0; i < 3; i++) {
+    int peer = (ctx.rank + i + 1) % ctx.world;
+    assert(recorded_flag_addrs[i] == ctx.peer_addr[peer] + expected_pipe_off);
+  }
+
+  // 3. Forwarded pipe chunk (forward_pipe_chunk) with n_rail=1 uses fixed ROCE_MAX_RAILS=2 stride.
+  recorded_flag_count = 0;
+  ctx.relay_to[2] = 3;
+  assert(forward_pipe_chunk(&ctx, 2u, 2, 5u, 64u, 16u) == 0);
+  assert(recorded_flag_count == 1);
+  uint64_t expected_fwd_off =
+      ctx.pipe_flag_off + (((uint64_t)ctx.world + 2u) * ROCE_MAX_CHUNKS + 5u) *
+                              ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
+  assert(recorded_flag_addrs[0] == ctx.peer_addr[3] + expected_fwd_off);
+
+  // 4. Ring2 (post_ring2_step) with n_rail=1 uses fixed ROCE_MAX_RAILS=2 stride.
+  uint8_t dummy_ring = 1;
+  ctx.ring = &dummy_ring;
+  ctx.ring_open = 0;
+  recorded_flag_count = 0;
+  assert(post_ring2_step(&ctx, 3u, 64u, 0) == 0);
+  assert(recorded_flag_count == 2);
+  uint64_t expected_ring2_off =
+      ctx.flag_off + ((uint64_t)ctx.rank * ROCE_SLOTS + 1u) * ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
+  assert(recorded_flag_addrs[0] == ctx.peer_addr[0] + expected_ring2_off);
+  assert(recorded_flag_addrs[1] == ctx.peer_addr[2] + expected_ring2_off);
+
+  // 5. Bidirectional ring (post_ring_bidir_chunk) with n_rail=1 uses fixed ROCE_MAX_RAILS=2 stride.
+  recorded_flag_count = 0;
+  assert(post_ring_bidir_chunk(&ctx, 4u, 0, 2, 64u, 1u, 16u, -1, 0, 4, 7u) == 0);
+  assert(recorded_flag_count == 1);
+  uint64_t expected_bidir_off =
+      ctx.pipe_flag_off + ((uint64_t)4 * ROCE_MAX_CHUNKS + 7u) * ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
+  assert(recorded_flag_addrs[0] == ctx.peer_addr[2] + expected_bidir_off);
+  ctx.ring = NULL;
+
+  // 6. Varlen (run_varlen_op) with n_rail=1 uses fixed ROCE_MAX_RAILS=2 stride.
+  recorded_flag_count = 0;
+  *ctrl_u64(region + ctx.ctrl_off, CTRL_READY_VL) = 5u;
+  assert(run_varlen_op(&ctx, 5u, 64u, 4u, 1u) == 0);
+  assert(recorded_flag_count == 3);
+  uint64_t expected_vl_off =
+      ctx.varlen_flag_off + (((uint64_t)1 * ctx.world + ctx.rank) * ROCE_VARLEN_MAX_CHUNKS + 0u) *
+                                ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
+  for (int i = 0; i < 3; i++) {
+    int peer = (ctx.rank + i + 1) % ctx.world;
+    assert(recorded_flag_addrs[i] == ctx.peer_addr[peer] + expected_vl_off);
+  }
+
+  free(region);
+}
+
 int main(void) {
-  assert(ROCE_ABI_VERSION == 15);
+  assert(ROCE_ABI_VERSION == 16);
+  check_abi16_fixed_rail_stride();
   check_relayed_credit_rail();
   check_u64_credits_and_release();
   check_ring_flag_bounds();
@@ -510,9 +641,9 @@ int main(void) {
     }
   }
 
-  // pipe_chunk_arrived() checks all rails for ring AG rows (world + dir).
+  // pipe_chunk_arrived() checks active rails at fixed ROCE_MAX_RAILS stride for both n_rail=2 and n_rail=1.
   {
-    const size_t flag_bytes = (size_t)(2 * 4 * ROCE_MAX_CHUNKS * 2) * ROCE_FLAG_STRIDE;
+    const size_t flag_bytes = (size_t)(2 * 4 * ROCE_MAX_CHUNKS * ROCE_MAX_RAILS) * ROCE_FLAG_STRIDE;
     uint8_t* flags = (uint8_t*)calloc(1, flag_bytes);
     assert(flags != NULL);
     roce_ctx_t fctx = {0};
@@ -523,7 +654,7 @@ int main(void) {
     uint32_t slot_idx = 5u;
     int dir = 1;
     uint64_t base = (((uint64_t)fctx.world + (uint64_t)dir) * ROCE_MAX_CHUNKS + slot_idx) *
-                    (uint64_t)fctx.n_rail * ROCE_FLAG_STRIDE;
+                    (uint64_t)ROCE_MAX_RAILS * ROCE_FLAG_STRIDE;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
     *(uint64_t*)(flags + base) = 42u;
     assert(pipe_chunk_arrived(&fctx, 42u, dir, slot_idx) == 0);
@@ -541,6 +672,12 @@ int main(void) {
     assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 0);
     *(uint64_t*)(flags + base + ROCE_FLAG_STRIDE) = seq;
     assert(pipe_chunk_arrived(&fctx, seq, dir, slot_idx) == 1);
+    // With n_rail=1, ABI 16 still indexes at ROCE_MAX_RAILS stride and ignores rail 1.
+    fctx.n_rail = 1;
+    memset(flags, 0, flag_bytes);
+    assert(pipe_chunk_arrived(&fctx, 99u, dir, slot_idx) == 0);
+    *(uint64_t*)(flags + base) = 99u;
+    assert(pipe_chunk_arrived(&fctx, 99u, dir, slot_idx) == 1);
     free(flags);
   }
 
@@ -807,7 +944,7 @@ def _open_test_ring_proxy(proxy_cls, *, candidates, layout, region_ptr):
 
 
 def test_ring_blob_handshake_rejects_window_and_size_mismatch():
-    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 15."""
+    """Ring connect rejects mismatched RING_WINDOW or ring region sizes while keeping ABI 16."""
     import ctypes
     import mmap
     import struct
@@ -819,7 +956,7 @@ def test_ring_blob_handshake_rejects_window_and_size_mismatch():
     except RuntimeError as exc:  # no C compiler or libibverbs headers
         pytest.skip(str(exc))
 
-    assert lib.roce_abi_version() == ABI_VERSION == 15
+    assert lib.roce_abi_version() == ABI_VERSION == 16
     blob_bytes = int(lib.roce_blob_bytes())
     assert blob_bytes == 1176
 
@@ -1491,6 +1628,7 @@ int main(void) {
   ctx.slot_bytes = 4096;
 
   assert(roce_start(&ctx) == 0);
+  assert(__atomic_load_n(ctrl_u32(region, CTRL_ACTIVE_RAILS), __ATOMIC_ACQUIRE) == 0u);
 
   // Trigger an unknown op kind at seq 1 so proxy_main sets failed=1 and exits.
   volatile uint8_t* ctrl = region;
@@ -1513,6 +1651,23 @@ int main(void) {
 
   roce_stop(&ctx);
   assert(atomic_load(&ctx.running) == 0);
+
+  // 3. Connected contexts (n_rail in 1..ROCE_MAX_RAILS) must republish CTRL_ACTIVE_RAILS
+  //    on roce_start() even after the caller zeroes the control page while stopped
+  //    (matching stop -> region.zero_() -> seed CTRL_SEQ -> start).
+  for (int rail = 1; rail <= ROCE_MAX_RAILS; rail++) {
+    memset(region, 0, sizeof(region));
+    ctx.n_rail = rail;
+    ctx.last_seq = 7ull;
+    ctx.started = 1;
+    __atomic_store_n(ctrl_u64(ctrl, CTRL_SEQ), 7ull, __ATOMIC_RELEASE);
+    assert(__atomic_load_n(ctrl_u32(region, CTRL_ACTIVE_RAILS), __ATOMIC_ACQUIRE) == 0u);
+    assert(roce_start(&ctx) == 0);
+    assert(__atomic_load_n(ctrl_u32(region, CTRL_ACTIVE_RAILS), __ATOMIC_ACQUIRE) ==
+           (uint32_t)rail);
+    roce_stop(&ctx);
+    assert(atomic_load(&ctx.running) == 0);
+  }
 
   printf("OK\n");
   return 0;

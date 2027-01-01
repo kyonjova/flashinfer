@@ -30,9 +30,7 @@ def test_compile_declared_dtypes():
                 "dtypes": ("float16", "bfloat16", "float32"),
             }
         ),
-        setup=FrozenMapping(
-            {"threads": 512, "slots": 2, "flag_stride": 16, "hca_count": 2}
-        ),
+        setup=FrozenMapping({"threads": 512, "slots": 2, "flag_stride": 16}),
     )
     payload = TUNING.encode_query(query)
     ordinal = torch.cuda.current_device()
@@ -81,9 +79,7 @@ def test_materialization_does_not_consume_a_shared_program_dictionary(monkeypatc
         peer_hosts=("rank-0", "rank-1"),
         hca_names=("hca-0",),
         call=FrozenMapping({"dtypes": ("bfloat16",)}),
-        setup=FrozenMapping(
-            {"threads": 512, "slots": 2, "flag_stride": 16, "hca_count": 1}
-        ),
+        setup=FrozenMapping({"threads": 512, "slots": 2, "flag_stride": 16}),
     )
     programs = {torch.bfloat16: object(), "gather": object()}
     monkeypatch.setattr(module.compile_roce, "_function", lambda *_: programs)
@@ -101,9 +97,9 @@ def test_materialization_does_not_consume_a_shared_program_dictionary(monkeypatc
 def test_unsupported_dtype_fails_alike_whatever_the_spelling():
     """The launcher boundary raises one ValueError for a torch.dtype or a name."""
     with pytest.raises(ValueError, match="unsupported RoCE one-shot dtype"):
-        get_launcher(torch.float8_e4m3fn, 2, 0, 32, 4, 4, 1, 0)
+        get_launcher(torch.float8_e4m3fn, 2, 0, 32, 4, 4, 0)
     with pytest.raises(ValueError, match="unsupported RoCE one-shot dtype"):
-        get_launcher("float8_e4m3fn", 2, 0, 32, 4, 4, 1, 0)
+        get_launcher("float8_e4m3fn", 2, 0, 32, 4, 4, 0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA compilation")
@@ -122,7 +118,6 @@ def test_compile_ring_rs_ag_launchers_for_closed_ring():
                 "threads": 512,
                 "slots": 2,
                 "flag_stride": 16,
-                "hca_count": 2,
                 "pipe_chunks": 64,
                 "ring_rs_ag": True,
             }
@@ -156,7 +151,6 @@ def test_compile_ring_rs_ag_launchers_for_closed_ring():
                 "threads": 512,
                 "slots": 2,
                 "flag_stride": 16,
-                "hca_count": 2,
                 "pipe_chunks": 64,
                 "ring_rs_ag": True,
                 "ring_rsag_allreduce": True,
@@ -553,18 +547,17 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
         ):
             compiled_ring_ops.clear()
             rt_case._region = torch.empty((PACK_BYTES,), dtype=torch.uint8)
-            rt_case._launcher_key = lambda dtype: ("bfloat16", 4, 0, 512, 2, 16, 2, 0)
+            rt_case._launcher_key = lambda dtype: ("bfloat16", 4, 0, 512, 2, 16, 0)
             rt_case._twoshot_launcher_key = lambda dtype: (
                 "bfloat16",
                 4,
                 0,
                 512,
                 16,
-                2,
                 64,
                 0,
             )
-            rt_case._gather_launcher_key = lambda: (4, 0, 512, 2, 16, 2, 0)
+            rt_case._gather_launcher_key = lambda: (4, 0, 512, 2, 16, 0)
             rt_case._aligned_scratch = lambda *a: None
             rt_case._gather_scratch = lambda *a: None
             rt_case._prepare_resources((torch.bfloat16,), padded_gather=False)
@@ -613,3 +606,65 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
                 if half_shard % cp != 0:
                     partial_tail_hits += 1
     assert partial_tail_hits > 0
+
+
+def test_query_from_runtime_and_compile_keys_are_rail_agnostic():
+    """2-rail and 1-rail runtimes produce identical setup and compile ProgramKeys across mesh, ring, and chain."""
+    from types import SimpleNamespace
+    from b12x.comm.roce import _preparation as prep
+    from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
+
+    def make_rt(*, rail_count: int, ring: bool, ring_open: bool):
+        rt = object.__new__(RoceOneshotAllReduce)
+        rt.world_size = 4
+        rt.rank = 0
+        rt.ring = ring
+        rt.ring_open = ring_open
+        rt.pipe_bytes = 64 << 20
+        rt.max_varlen_bytes = 4 << 20
+        rt.rail_count = rail_count
+        rt.hca_names = ("mlx5_0", "mlx5_1")[:rail_count]
+        rt._threads = 512
+        rt._layout = SimpleNamespace(
+            slots=2, flag_stride=128, max_chunks=64, varlen_max_chunks=512
+        )
+        rt.ring_rs_ag = bool(ring and not ring_open)
+        rt.ring_rsag_allreduce = bool(ring and not ring_open)
+        return rt
+
+    peers = ("h0", "h1", "h2", "h3")
+    for ring, ring_open in ((False, False), (True, False), (False, True)):
+        q2 = prep.query_from_runtime(
+            make_rt(rail_count=2, ring=ring, ring_open=ring_open),
+            surface="AllReduce.all_reduce",
+            call={"dtypes": ("bfloat16",)},
+            topology="roce_rdma",
+            peer_hosts=peers,
+        )
+        q1 = prep.query_from_runtime(
+            make_rt(rail_count=1, ring=ring, ring_open=ring_open),
+            surface="AllReduce.all_reduce",
+            call={"dtypes": ("bfloat16",)},
+            topology="roce_rdma",
+            peer_hosts=peers,
+        )
+        assert "hca_count" not in q2.setup
+        assert "hca_count" not in q1.setup
+        assert q2.setup == q1.setup
+        if torch.cuda.is_available():
+            ordinal = torch.cuda.current_device()
+            desc2 = describe_compilation(
+                CompileJob.create(
+                    "b12x.comm.roce._preparation:compile_roce",
+                    TUNING.encode_query(q2),
+                    ordinal,
+                )
+            )
+            desc1 = describe_compilation(
+                CompileJob.create(
+                    "b12x.comm.roce._preparation:compile_roce",
+                    TUNING.encode_query(q1),
+                    ordinal,
+                )
+            )
+            assert set(desc2.programs) == set(desc1.programs)

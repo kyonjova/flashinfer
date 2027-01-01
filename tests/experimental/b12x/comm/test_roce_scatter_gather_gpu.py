@@ -332,8 +332,8 @@ def test_ring_scatter_gather_opcodes_and_fault_guards():
     assert rsg.OPERATIONS == ("ring_rs", "ring_ag", "ring_rsag")
 
     with pytest.raises(ValueError, match="unsupported RoCE ring collective"):
-        rsg._RoceRingScatterGatherLaunch("invalid_op", "bfloat16", 4, 0, 512, 16, 2, 64)
+        rsg._RoceRingScatterGatherLaunch("invalid_op", "bfloat16", 4, 0, 512, 16, 64)
     with pytest.raises(ValueError, match="requires world_size >= 3"):
-        rsg._RoceRingScatterGatherLaunch("ring_rs", "bfloat16", 2, 0, 512, 16, 2, 64)
+        rsg._RoceRingScatterGatherLaunch("ring_rs", "bfloat16", 2, 0, 512, 16, 64)
     with pytest.raises(ValueError, match="unsupported RoCE ring collective dtype"):
-        rsg.get_launcher("ring_rs", torch.float8_e4m3fn, 4, 0, 512, 16, 2, 64, 0)
+        rsg.get_launcher("ring_rs", torch.float8_e4m3fn, 4, 0, 512, 16, 64, 0)

@@ -657,17 +657,17 @@ def test_roce_spin_barrier_launchers_record_min_compute_sms_and_reject_undersize
         mod.get_launcher.cache_clear()
 
     try:
-        r_one = _oneshot_cute.get_launcher("bfloat16", 4, 0, 512, 2, 64, 1, 0)
-        r_r2 = _ring2_cute.get_launcher("bfloat16", 4, 0, 512, 2, 64, 1, 0)
-        r_ts = _twoshot_cute.get_launcher("bfloat16", 4, 0, 512, 64, 1, 8, 0)
-        r_ag = _allgather_cute.get_launcher(4, 0, 512, 2, 64, 1, 0)
+        r_one = _oneshot_cute.get_launcher("bfloat16", 4, 0, 512, 2, 64, 0)
+        r_r2 = _ring2_cute.get_launcher("bfloat16", 4, 0, 512, 2, 64, 0)
+        r_ts = _twoshot_cute.get_launcher("bfloat16", 4, 0, 512, 64, 8, 0)
+        r_ag = _allgather_cute.get_launcher(4, 0, 512, 2, 64, 0)
         r_sg = _scatter_gather_cute.get_launcher(
-            "reduce_scatter", "bfloat16", 4, 0, 512, 64, 1, 8, 0
+            "reduce_scatter", "bfloat16", 4, 0, 512, 64, 8, 0
         )
         r_rsg = _ring_scatter_gather_cute.get_launcher(
-            "ring_rsag", "bfloat16", 4, 0, 512, 64, 1, 8, 0
+            "ring_rsag", "bfloat16", 4, 0, 512, 64, 8, 0
         )
-        r_vl = _varlen_cute.get_launcher(4, 0, 512, 64, 1, 8, 0)
+        r_vl = _varlen_cute.get_launcher(4, 0, 512, 64, 8, 0)
 
         cases = [
             (

@@ -70,7 +70,7 @@ from ._cute_intrinsics import (
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
-from ._oneshot_cute import _DTYPE_NAMES, PACK_BYTES
+from ._oneshot_cute import _DTYPE_NAMES, MAX_RAILS, PACK_BYTES
 from ._twoshot_cute import (
     _CTRL_PIPE_DONE,
     _CTRL_READY_AG,
@@ -97,15 +97,12 @@ class _RoceScatterGatherLaunch(_RoceTwoshotLaunch):
         rank: int,
         threads: int,
         flag_stride: int,
-        hca_count: int,
         max_chunks: int,
     ) -> None:
         """Bind one specialization: operation, dtype, world size, rank, and layout constants."""
         if operation not in OPERATIONS:
             raise ValueError(f"unsupported RoCE pipelined operation {operation!r}")
-        super().__init__(
-            dtype_name, world_size, rank, threads, flag_stride, hca_count, max_chunks
-        )
+        super().__init__(dtype_name, world_size, rank, threads, flag_stride, max_chunks)
         self._operation = operation
 
     @cute.jit
@@ -283,11 +280,19 @@ class _RoceScatterGatherLaunch(_RoceTwoshotLaunch):
                     )
 
                 # 3. reduce our shard in fixed rank order as peers' chunks arrive
+                active_rails = self._load_active_rails(Int32(tidx), ctrl_base)
                 local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
                 for chunk in cutlass.range(chunks, unroll=1):
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         self._wait_chunk(
-                            flag_base, 0, chunk, seq, ctrl_base, poison_ptr, spin_limit
+                            flag_base,
+                            0,
+                            chunk,
+                            seq,
+                            ctrl_base,
+                            poison_ptr,
+                            spin_limit,
+                            active_rails,
                         )
                     cute.arch.sync_threads()
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -359,10 +364,18 @@ class _RoceScatterGatherLaunch(_RoceTwoshotLaunch):
                     )
 
                 # 3. gather every peer's shard
+                active_rails = self._load_active_rails(Int32(tidx), ctrl_base)
                 for chunk in cutlass.range(chunks, unroll=1):
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         self._wait_chunk(
-                            flag_base, 1, chunk, seq, ctrl_base, poison_ptr, spin_limit
+                            flag_base,
+                            1,
+                            chunk,
+                            seq,
+                            ctrl_base,
+                            poison_ptr,
+                            spin_limit,
+                            active_rails,
                         )
                     cute.arch.sync_threads()
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -442,7 +455,6 @@ def get_launcher(
     rank: int,
     threads: int,
     flag_stride: int,
-    hca_count: int,
     max_chunks: int,
     device_index: int,
 ) -> Callable[..., None]:
@@ -461,7 +473,6 @@ def get_launcher(
         int(rank),
         int(threads),
         int(flag_stride),
-        int(hca_count),
         int(max_chunks),
         int(device_index),
     )
@@ -472,10 +483,9 @@ def get_launcher(
         rank,
         threads,
         flag_stride,
-        hca_count,
         max_chunks,
     )
-    cache_key = process_key[:-1]
+    cache_key = (*process_key[:-1], int(MAX_RAILS))
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
@@ -502,7 +512,7 @@ def get_launcher(
             1,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "comm.roce.scatter_gather", 5, cache_key
+                "comm.roce.scatter_gather", 6, cache_key
             ),
         )
 
