@@ -271,7 +271,7 @@ def test_gdn_decode_compile_jobs_differentiate_recurrent_block_v() -> None:
 def test_gdp_prefill_window_tiles_ladder_is_unpinned_and_bounded(
     device: DeviceIdentity | None,
 ) -> None:
-    assert GDP_PREFILL_TUNING.candidate_contract_version == 3
+    assert GDP_PREFILL_TUNING.candidate_contract_version == 4
     query = _gdp_prefill_query(heads=24, num_householder=3, max_tokens=2048, max_seqs=4)
     capacity = tiles_capacity(query.max_tokens, query.max_seqs)
     w_sm121 = gdp_default_window_tiles(
@@ -288,11 +288,21 @@ def test_gdp_prefill_window_tiles_ladder_is_unpinned_and_bounded(
         query.max_seqs,
         window_bytes_budget=GDP_SM120_WINDOW_BYTES_BUDGET,
     )
-    expected_ladder = tuple(
-        sorted({capacity, -(-capacity // 2), -(-capacity // 4), w_sm121, w_sm120})
-    )
+    is_sm121 = device is not None and device.compute_capability == (12, 1)
+    expected_set = {capacity, -(-capacity // 2), -(-capacity // 4), w_sm121, w_sm120}
+    if is_sm121:
+        expected_set.add(
+            gdp_default_window_tiles(
+                query.heads,
+                query.num_householder,
+                query.max_tokens,
+                query.max_seqs,
+                window_bytes_budget=12 << 20,
+            )
+        )
+    expected_ladder = tuple(sorted(expected_set))
     assert len(expected_ladder) > 1
-    assert len(expected_ladder) <= 5
+    assert len(expected_ladder) <= (6 if is_sm121 else 5)
 
     params = GDP_PREFILL_TUNING.parameters(query, device)
     assert params["window_tiles"] == expected_ladder
@@ -336,7 +346,8 @@ def test_gdp_prefill_window_tiles_ladder_filters_smem_illegal_windows() -> None:
         default = GDP_PREFILL_TUNING.default_config(query, device)
         assert capacity not in windows
         assert default.window_tiles in windows
-        assert 1 < len(windows) <= 5
+        max_len = 5 if device is _SM121_48 else 4
+        assert 1 < len(windows) <= max_len
         for w in windows:
             assert (
                 gdp_recurrence_shared_bytes(4, min(GDP_V_SPLIT_CHOICES), 2, w)

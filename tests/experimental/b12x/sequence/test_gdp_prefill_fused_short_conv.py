@@ -285,7 +285,7 @@ def _prepare(
 
 def test_cpu_fused_short_conv_query_caps_and_zero_extra_smem_invariants() -> None:
     assert TUNING.query_schema_version == 23
-    assert TUNING.candidate_contract_version == 3
+    assert TUNING.candidate_contract_version == 4
     assert CONV_KERNEL_SIZE == 4
     assert CONV_STATE_LENGTH == 3
 

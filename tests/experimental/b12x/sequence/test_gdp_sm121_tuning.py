@@ -170,7 +170,7 @@ def test_cpu_sm121_prefill_8mib_window_budget_contract(
     max_seqs: int,
 ) -> None:
     assert SM121_WINDOW_BYTES_BUDGET == 8 << 20
-    assert PREFILL_TUNING.candidate_contract_version == 3
+    assert PREFILL_TUNING.candidate_contract_version == 4
 
     query = _prefill_query(
         heads=heads,
@@ -197,8 +197,25 @@ def test_cpu_sm121_prefill_8mib_window_budget_contract(
     params = PREFILL_TUNING.parameters(query, _SM121)
     windows = params["window_tiles"]
     assert expected_wt in windows
-    assert 1 <= len(windows) <= 5
+    assert (
+        default_window_tiles(
+            heads,
+            num_householder,
+            max_tokens,
+            max_seqs,
+            window_bytes_budget=12 << 20,
+        )
+        in windows
+    )
+    assert 1 <= len(windows) <= 6
     assert windows == tuple(sorted(set(windows)))
+    assert (
+        PREFILL_TUNING.parameters(query, DetectedDevice(0, _SM121))["window_tiles"]
+        == windows
+    )
+    for non_sm121 in (_SM120, None):
+        non_sm121_windows = PREFILL_TUNING.parameters(query, non_sm121)["window_tiles"]
+        assert 1 <= len(non_sm121_windows) <= 5
     choices = {config for _, config in PREFILL_TUNING.choices(query, _SM121)}
     assert cfg in choices
 

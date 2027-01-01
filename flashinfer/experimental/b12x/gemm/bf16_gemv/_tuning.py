@@ -342,11 +342,18 @@ def _sm121_medium_m_wide_tc_split2_searchable(query, sm121: bool) -> bool:
 
 def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
     """On SM121, 2-CTA DSMEM split-K TC-GEMV beats cuBLAS and split_k=1 across
-    M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0) in cold DRAM."""
+    cold-DRAM medium-M projections:
+    - M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0), all output dtypes.
+    - M=9..16, N=7168..8192, K=6144..7168 (K % 128 == 0), bias-free BF16 output."""
+    if not _sm121_medium_m_wide_tc_split2_searchable(query, sm121):
+        return False
+    if query.out_features >= 2048 and query.in_features <= 5120:
+        return True
     return (
-        _sm121_medium_m_wide_tc_split2_searchable(query, sm121)
-        and query.out_features >= 2048
-        and query.in_features <= 5120
+        query.output_dtype == "bfloat16"
+        and query.bias_dtype is None
+        and 7168 <= query.out_features <= 8192
+        and 6144 <= query.in_features <= 7168
     )
 
 
@@ -361,11 +368,15 @@ def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
     - TP-sharded / K=5120 band (32320 <= N <= 1048560, 2048 <= K <= 5120,
       K % 128 == 0): M=9..16 (all), bias-free M=17..32 (2048 <= K <= 5120),
       bias-free M=33..48 (K == 2048 or 4096 <= K <= 5120), and bias-free
-      M=49..64 (K == 4096)."""
+      M=49..64 (K == 4096).
+    - Wide-K LM band (32768 <= N <= 163840, 6144 <= K <= 7168, K % 128 == 0):
+      bias-free M=9..16."""
     if not (sm121 and _tc_eligible(query) and query.in_features % 128 == 0):
         return False
     if (query.out_features + 15) // 16 > _CUDA_MAX_GRID_Y:
         return False
+    if 32768 <= query.out_features <= 163840 and 6144 <= query.in_features <= 7168:
+        return query.bias_dtype is None and 9 <= query.max_rows <= 16
     if not (query.out_features >= 32320 and 2048 <= query.in_features <= 5120):
         return False
     if 9 <= query.max_rows <= 16:
@@ -379,6 +390,24 @@ def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
     if query.max_rows <= 48:
         return query.in_features == 2048 or 4096 <= query.in_features <= 5120
     return query.in_features == 4096
+
+
+def _sm121_wide_lm_tc_split2_searchable(query, sm121: bool) -> bool:
+    """Include 2-CTA DSMEM split-K TC-GEMV in SM121 autotune search for
+    bias-free wide-K LM heads (32768 <= N <= 163840, 6144 <= K <= 7168,
+    K % 128 == 0, M=17..64) so autotuning races it against Bf16PrefillKernel
+    without changing default_config where prefill remains faster on some tiles."""
+    if _sm121_wide_lm_tc_split2(query, sm121):
+        return True
+    return (
+        sm121
+        and _tc_eligible(query)
+        and query.bias_dtype is None
+        and 17 <= query.max_rows <= 64
+        and 32768 <= query.out_features <= 163840
+        and 6144 <= query.in_features <= 7168
+        and query.in_features % 128 == 0
+    )
 
 
 def _sm121_dense_prefill_default(
@@ -736,7 +765,7 @@ def _tc_split_k_candidates(query, device=None):
     if (
         (
             _sm121_medium_m_wide_tc_split2_searchable(query, sm121_dev)
-            or _sm121_wide_lm_tc_split2(query, sm121_dev)
+            or _sm121_wide_lm_tc_split2_searchable(query, sm121_dev)
         )
         and chunks % 2 == 0
         and 2 not in cands
@@ -968,7 +997,7 @@ def _parameters(query, device):
     )
     sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2_searchable(
         query, sm121
-    ) or _sm121_wide_lm_tc_split2(query, sm121)
+    ) or _sm121_wide_lm_tc_split2_searchable(query, sm121)
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -1109,7 +1138,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "tc"}),
         ),
     ),
-    candidate_contract_version=40,
+    candidate_contract_version=41,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

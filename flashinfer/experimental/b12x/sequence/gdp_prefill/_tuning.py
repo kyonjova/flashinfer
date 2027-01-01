@@ -33,6 +33,7 @@ STAGE_CHOICES = (2, 3, 4)
 # alongside streaming Q/K/V/output and FP32 recurrent state.
 SM120_WINDOW_BYTES_BUDGET = 72 << 20
 SM121_WINDOW_BYTES_BUDGET = 8 << 20
+SM121_MID_WINDOW_BYTES_BUDGET = 12 << 20
 
 
 def _align(value: int, multiple: int) -> int:
@@ -329,13 +330,19 @@ def _window_tiles_candidates(
 ) -> tuple[int, ...]:
     capacity = tiles_capacity(query.max_tokens, query.max_seqs)
     default = _default_config(query, device)
+    ident = _device_identity(device)
+    is_sm121 = getattr(ident, "compute_capability", None) == (12, 1)
     # Bracket single-window, half-capacity, quarter-capacity, and the SM121
-    # (8 MiB) and SM120 (72 MiB) L2-budget windows. Caps.__post_init__ already
-    # bounds prologue SMEM (tiles_capacity <= 6253), so recurrence SMEM fits
-    # for all Caps-created queries; the filter below is defense-in-depth for
-    # direct TuningContract callers that construct GdpPrefillQuery directly.
-    # Because default.window_tiles always equals either the SM121 or SM120
-    # budget window, the deduplicated ladder has at most five candidates.
+    # (8 MiB) and SM120 (72 MiB) L2-budget windows. On SM121 (24 MiB L2), also
+    # include an intermediate 12 MiB budget rung so autotuning can trade fewer
+    # recurrence waves against L2 residency without inflating the SM120/SM103
+    # candidate ladder. Caps.__post_init__ already bounds prologue SMEM
+    # (tiles_capacity <= 6253), so recurrence SMEM fits for all Caps-created
+    # queries; the filter below is defense-in-depth for direct TuningContract
+    # callers that construct GdpPrefillQuery directly. Because
+    # default.window_tiles always equals either the SM121 or SM120 budget
+    # window, the deduplicated ladder has at most five candidates on non-SM121
+    # devices and at most six on SM121.
     candidates = {
         capacity,
         -(-capacity // 2),
@@ -356,6 +363,16 @@ def _window_tiles_candidates(
             window_bytes_budget=SM120_WINDOW_BYTES_BUDGET,
         ),
     }
+    if is_sm121:
+        candidates.add(
+            default_window_tiles(
+                query.heads,
+                query.num_householder,
+                query.max_tokens,
+                query.max_seqs,
+                window_bytes_budget=SM121_MID_WINDOW_BYTES_BUDGET,
+            )
+        )
     legal = tuple(
         sorted(
             window
@@ -409,7 +426,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_tuning_parameters,
 )
 
@@ -424,6 +441,7 @@ __all__ = [
     "MAX_HOUSEHOLDER",
     "RecordLayout",
     "SM120_WINDOW_BYTES_BUDGET",
+    "SM121_MID_WINDOW_BYTES_BUDGET",
     "SM121_WINDOW_BYTES_BUDGET",
     "SM12X_SHARED_MEMORY_LIMIT",
     "STAGE_CHOICES",

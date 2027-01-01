@@ -1567,13 +1567,13 @@ def test_multi_device_default_membership_across_l2_and_n_blocks_guards(
     n_blocks = (n + 15) // 16
     from b12x.gemm.bf16_gemv._tuning import (
         _sm121_medium_m_wide_tc_split2_searchable,
-        _sm121_wide_lm_tc_split2,
+        _sm121_wide_lm_tc_split2_searchable,
     )
 
     sm121_dev = _device_compute_capability(device) == (12, 1)
     sm121_wide_split2 = _sm121_medium_m_wide_tc_split2_searchable(
         q, sm121_dev
-    ) or _sm121_wide_lm_tc_split2(q, sm121_dev)
+    ) or _sm121_wide_lm_tc_split2_searchable(q, sm121_dev)
     if n_blocks >= 96:
         allowed_splits = {1, 2} if sm121_wide_split2 else {1}
         assert all(c.split_k in allowed_splits for c in selected if c.backend == "tc")

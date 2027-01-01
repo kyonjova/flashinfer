@@ -76,7 +76,7 @@ def _assert_contract_invariants(
 
 def test_bf16_gemv_candidate_contract_version():
     assert TUNING.config_schema_version == 26
-    assert TUNING.candidate_contract_version == 40
+    assert TUNING.candidate_contract_version == 41
 
 
 @pytest.mark.parametrize(
@@ -308,6 +308,10 @@ def test_sm121_dense_prefill_boundaries_keep_torch(
         (16, 8192, 2048, "bfloat16", 2),
         (16, 8192, 5120, "bfloat16", 2),
         (9, 8192, 4096, "float32", 2),
+        (9, 7168, 6144, "bfloat16", 2),
+        (12, 8192, 6144, "bfloat16", 2),
+        (16, 7168, 7168, "bfloat16", 2),
+        (12, 8192, 7168, "bfloat16", 2),
     ],
 )
 def test_sm121_m9_to_m16_wide_n_defaults_to_tc(
@@ -328,19 +332,39 @@ def test_sm121_m9_to_m16_wide_n_defaults_to_tc(
 
 
 @pytest.mark.parametrize(
-    "m,n,k,expected",
+    "m,n,k,out_dtype,expected",
     [
-        (9, 2048, 512, GemvConfig(backend="tc", split_k=1)),  # K < 1024 keeps sk=1
-        (16, 4096, 7168, GemvConfig(backend="torch")),  # K > 5120 keeps torch
-        (16, 2048, 1088, GemvConfig(backend="tc", split_k=1)),  # K % 128 != 0
-        (16, 12288, 4096, GemvConfig(backend="torch")),  # N > 8192 keeps torch
+        (9, 2048, 512, "bfloat16", GemvConfig(backend="tc", split_k=1)),
+        (16, 4096, 7168, "bfloat16", GemvConfig(backend="torch")),
+        (16, 6144, 7168, "bfloat16", GemvConfig(backend="torch")),
+        (16, 8192, 7168, "float32", GemvConfig(backend="torch")),
+        (16, 8192, 8192, "bfloat16", GemvConfig(backend="torch")),
+        (16, 2048, 1088, "bfloat16", GemvConfig(backend="tc", split_k=1)),
+        (16, 12288, 4096, "bfloat16", GemvConfig(backend="torch")),
     ],
 )
 def test_sm121_m9_to_m16_wide_n_boundaries(
-    m: int, n: int, k: int, expected: GemvConfig
+    m: int, n: int, k: int, out_dtype: str, expected: GemvConfig
 ) -> None:
-    q = _q(max_rows=m, in_features=k, out_features=n)
+    q = _q(max_rows=m, in_features=k, out_features=n, output_dtype=out_dtype)
     assert _assert_contract_invariants(q, SM121) == expected
+
+
+@pytest.mark.parametrize("n,k", [(7168, 6144), (8192, 7168)])
+def test_sm121_m9_to_m16_wide_k_biased_keeps_torch_default_and_tc_searchable(
+    n: int, k: int
+) -> None:
+    q = _q(
+        max_rows=12,
+        in_features=k,
+        out_features=n,
+        output_dtype="bfloat16",
+        bias_dtype="bfloat16",
+    )
+    assert _assert_contract_invariants(q, SM121) == GemvConfig(backend="torch")
+    assert GemvConfig(backend="tc", split_k=2) in {
+        c for _, c in TUNING.choices(q, SM121)
+    }
 
 
 @pytest.mark.parametrize("n,k", [(17, 2048), (32, 1024), (64, 2048), (128, 4096)])
@@ -460,6 +484,16 @@ def test_sm121_m3_small_n_uses_rows_per_tile_1(n: int, k: int) -> None:
             "bfloat16",
             "bfloat16",
             "float32",
+            False,
+            GemvConfig(backend="tc", split_k=2),
+        ),
+        (
+            12,
+            8192,
+            7168,
+            "bfloat16",
+            "bfloat16",
+            "bfloat16",
             False,
             GemvConfig(backend="tc", split_k=2),
         ),
