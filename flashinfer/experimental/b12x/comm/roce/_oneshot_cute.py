@@ -101,6 +101,38 @@ register_program_cache(_PREPARED_LAUNCHERS)
 
 
 @cute.jit
+def _wait_active_rail_flag(
+    active_rails: Uint32,
+    flag_addr: Int64,
+    peer: Int32,
+    hca: Int32,
+    seq: Uint64,
+    ctrl_base: Int64,
+    poison_ptr: Int64,
+    spin_limit: Uint32,
+    *,
+    sleep_ns: cutlass.Constexpr[int] = 0,
+) -> None:
+    """Poll one ABI-16 stripe flag if ``hca < active_rails``, or latch poison on fault."""
+    timed_out = Uint32(0)
+    if active_rails == Uint32(0):
+        timed_out = Uint32(1)
+    elif active_rails > Uint32(MAX_RAILS):
+        timed_out = Uint32(1)
+    elif Uint32(hca) < active_rails:
+        timed_out = spin_until_eq_acquire_sys_u64(
+            flag_addr, seq, spin_limit, sleep_ns=sleep_ns
+        )
+    if timed_out != Uint32(0):
+        st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+        st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+        st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+        fence_sc_sys()
+        st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+        st_release_gpu_u64(poison_ptr, seq)
+
+
+@cute.jit
 def wait_slot_flags(
     tidx: Int32,
     world_size: cutlass.Constexpr[int],
@@ -123,25 +155,20 @@ def wait_slot_flags(
         hca = tidx_i - peer * Int32(MAX_RAILS)
         if peer != Int32(rank):
             active_rails = ld_acquire_sys_u32(ctrl_base + Int64(CTRL16_ACTIVE_RAILS))
-            timed_out = Uint32(0)
-            if active_rails == Uint32(0):
-                timed_out = Uint32(1)
-            elif active_rails > Uint32(MAX_RAILS):
-                timed_out = Uint32(1)
-            elif Uint32(hca) < active_rails:
-                flag_addr = flag_base + (
-                    (Int64(peer) * Int64(slots) + slot) * Int64(MAX_RAILS) + Int64(hca)
-                ) * Int64(flag_stride)
-                timed_out = spin_until_eq_acquire_sys_u64(
-                    flag_addr, seq, spin_limit, sleep_ns=sleep_ns
-                )
-            if timed_out != Uint32(0):
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                fence_sc_sys()
-                st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                st_release_gpu_u64(poison_ptr, seq)
+            flag_addr = flag_base + (
+                (Int64(peer) * Int64(slots) + slot) * Int64(MAX_RAILS) + Int64(hca)
+            ) * Int64(flag_stride)
+            _wait_active_rail_flag(
+                active_rails,
+                flag_addr,
+                peer,
+                hca,
+                seq,
+                ctrl_base,
+                poison_ptr,
+                spin_limit,
+                sleep_ns=sleep_ns,
+            )
 
 
 class _RoceOneshotLaunch:

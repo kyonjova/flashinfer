@@ -135,12 +135,34 @@ def test_health_reads_unsigned_sequence_and_diagnostics(sequence, kind):
     runtime._ctrl_u32_np = runtime._ctrl_u32.numpy()
     assert not runtime.poisoned
     runtime._ctrl_u32[12:15] = torch.tensor([3, 1, kind], dtype=torch.uint32)
+    runtime._ctrl_u32[15] = 2
     runtime._ctrl_u64[1] = sequence
     assert runtime.poisoned
     with pytest.raises(RuntimeError, match=f"sequence {sequence}") as error:
         runtime.check_health()
     assert "rank 3" in str(error.value)
     assert ("unusable byte count" if kind else "HCA 1") in str(error.value)
+
+
+@pytest.mark.parametrize("bad_rails", [0, ROCE_MAX_RAILS + 1])
+def test_health_reports_invalid_active_rails(bad_rails):
+    from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
+
+    runtime = RoceOneshotAllReduce.__new__(RoceOneshotAllReduce)
+    runtime._proxy = None
+    runtime.rank = 0
+    control = torch.zeros(64, dtype=torch.uint8)
+    runtime._ctrl_u64 = control[:16].view(torch.uint64)
+    runtime._ctrl_u32 = control.view(torch.uint32)
+    runtime._ctrl_u64_np = runtime._ctrl_u64.numpy()
+    runtime._ctrl_u32_np = runtime._ctrl_u32.numpy()
+    runtime._ctrl_u32[12:16] = torch.tensor([1, 0, 0, bad_rails], dtype=torch.uint32)
+    runtime._ctrl_u64[1] = 1
+    with pytest.raises(
+        RuntimeError, match=f"invalid CTRL_ACTIVE_RAILS={bad_rails}"
+    ) as error:
+        runtime.check_health()
+    assert "sequence 1" in str(error.value)
 
 
 def _inspect_control_ptx(ptx, launch):
@@ -245,6 +267,11 @@ def test_compile_and_ptx(mode, dtype, world, arch, tmp_path):
         "mul.wide.u32",
     ):
         assert instruction in ptx, (mode, instruction)
+    assert ptx.count("ld.acquire.sys.global.u32") == 1, (
+        mode,
+        arch,
+        ptx.count("ld.acquire.sys.global.u32"),
+    )
     if mode in ("ring2", "oneshot"):
         assert "ld.acquire.gpu.global.u64" in ptx
     else:

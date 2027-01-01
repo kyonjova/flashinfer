@@ -61,7 +61,13 @@ from ._cute_intrinsics import (
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
-from ._oneshot_cute import _DTYPE_NAMES, _RoceOneshotLaunch, MAX_RAILS, PACK_BYTES
+from ._oneshot_cute import (
+    MAX_RAILS,
+    PACK_BYTES,
+    _DTYPE_NAMES,
+    _RoceOneshotLaunch,
+    _wait_active_rail_flag,
+)
 
 # Control-record byte offsets (see _roce_proxy.c).
 _CTRL_SLOT_KIND = 0x0018
@@ -93,6 +99,17 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         return Int32((Int64(shard) * Int64(size_packs)) // Int64(self._world_size))
 
     @cute.jit
+    def _load_active_rails(self, tidx: Int32, ctrl_base: Int64) -> Uint32:
+        """Load ABI-16 active rail count once per waiting ``(peer, rail)`` thread."""
+        active_rails = Uint32(0)
+        if tidx < Int32(self._world_size * MAX_RAILS):
+            if tidx // Int32(MAX_RAILS) != Int32(self._rank):
+                active_rails = ld_acquire_sys_u32(
+                    ctrl_base + Int64(CTRL16_ACTIVE_RAILS)
+                )
+        return active_rails
+
+    @cute.jit
     def _wait_chunk(
         self,
         flag_base: Int64,
@@ -102,6 +119,7 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
         ctrl_base: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
+        active_rails: Uint32,
     ) -> None:
         """One thread per (peer, rail) waits for chunk ``chunk``'s active ABI-16 stripe flags."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -109,34 +127,25 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
             peer = Int32(tidx) // Int32(MAX_RAILS)
             hca = Int32(tidx) - peer * Int32(MAX_RAILS)
             if peer != Int32(self._rank):
-                active_rails = ld_acquire_sys_u32(
-                    ctrl_base + Int64(CTRL16_ACTIVE_RAILS)
-                )
-                timed_out = Uint32(0)
-                if active_rails == Uint32(0):
-                    timed_out = Uint32(1)
-                elif active_rails > Uint32(MAX_RAILS):
-                    timed_out = Uint32(1)
-                elif Uint32(hca) < active_rails:
-                    flag_addr = flag_base + (
-                        (
-                            (Int64(phase * self._world_size) + Int64(peer))
-                            * Int64(self._max_chunks)
-                            + Int64(chunk)
-                        )
-                        * Int64(MAX_RAILS)
-                        + Int64(hca)
-                    ) * Int64(self._flag_stride)
-                    timed_out = spin_until_eq_acquire_sys_u64(
-                        flag_addr, seq, spin_limit
+                flag_addr = flag_base + (
+                    (
+                        (Int64(phase * self._world_size) + Int64(peer))
+                        * Int64(self._max_chunks)
+                        + Int64(chunk)
                     )
-                if timed_out != Uint32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                    fence_sc_sys()
-                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                    st_release_gpu_u64(poison_ptr, seq)
+                    * Int64(MAX_RAILS)
+                    + Int64(hca)
+                ) * Int64(self._flag_stride)
+                _wait_active_rail_flag(
+                    active_rails,
+                    flag_addr,
+                    peer,
+                    hca,
+                    seq,
+                    ctrl_base,
+                    poison_ptr,
+                    spin_limit,
+                )
 
     @cute.jit
     def _arrive(
@@ -297,11 +306,19 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
                 )
 
             # 3. reduce our shard in fixed rank order as peers' chunks arrive
+            active_rails = self._load_active_rails(Int32(tidx), ctrl_base)
             local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
             for chunk in cutlass.range(chunks, unroll=1):
                 if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                     self._wait_chunk(
-                        flag_base, 0, chunk, seq, ctrl_base, poison_ptr, spin_limit
+                        flag_base,
+                        0,
+                        chunk,
+                        seq,
+                        ctrl_base,
+                        poison_ptr,
+                        spin_limit,
+                        active_rails,
                     )
                 cute.arch.sync_threads()
                 if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -349,7 +366,14 @@ class _RoceTwoshotLaunch(_RoceOneshotLaunch):
             for chunk in cutlass.range(chunks, unroll=1):
                 if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                     self._wait_chunk(
-                        flag_base, 1, chunk, seq, ctrl_base, poison_ptr, spin_limit
+                        flag_base,
+                        1,
+                        chunk,
+                        seq,
+                        ctrl_base,
+                        poison_ptr,
+                        spin_limit,
+                        active_rails,
                     )
                 cute.arch.sync_threads()
                 if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):

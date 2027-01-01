@@ -58,7 +58,12 @@ from ._cute_intrinsics import (
     st_relaxed_sys_u32,
     st_relaxed_sys_u64,
 )
-from ._oneshot_cute import _DTYPE_NAMES, MAX_RAILS, PACK_BYTES
+from ._oneshot_cute import (
+    MAX_RAILS,
+    PACK_BYTES,
+    _DTYPE_NAMES,
+    _wait_active_rail_flag,
+)
 from ._twoshot_cute import (
     _CTRL_PIPE_DONE,
     _CTRL_READY_AG,
@@ -108,38 +113,34 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
         ctrl_base: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
+        active_rails: Uint32,
     ) -> None:
         """Wait for CW (dir=0) and CCW (dir=1) ABI-16 stripe flags across active rails."""
         tidx, _, _ = cute.arch.thread_idx()
         if Int32(tidx) < Int32(2 * MAX_RAILS):
             direction = Int32(tidx) // Int32(MAX_RAILS)
             hca = Int32(tidx) - direction * Int32(MAX_RAILS)
-            active_rails = ld_acquire_sys_u32(ctrl_base + Int64(CTRL16_ACTIVE_RAILS))
-            timed_out = Uint32(0)
-            if active_rails == Uint32(0):
-                timed_out = Uint32(1)
-            elif active_rails > Uint32(MAX_RAILS):
-                timed_out = Uint32(1)
-            elif Uint32(hca) < active_rails:
-                flag_addr = flag_base + (
-                    (
-                        (Int64(row_base) + Int64(direction)) * Int64(self._max_chunks)
-                        + Int64(slot_idx)
-                    )
-                    * Int64(MAX_RAILS)
-                    + Int64(hca)
-                ) * Int64(self._flag_stride)
-                timed_out = spin_until_eq_acquire_sys_u64(flag_addr, seq, spin_limit)
-            if timed_out != Uint32(0):
-                ccw_peer = (self._rank + self._world_size - 1) % self._world_size
-                cw_peer = (self._rank + 1) % self._world_size
-                peer = Int32(ccw_peer) if direction == Int32(0) else Int32(cw_peer)
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                fence_sc_sys()
-                st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                st_release_gpu_u64(poison_ptr, seq)
+            ccw_peer = (self._rank + self._world_size - 1) % self._world_size
+            cw_peer = (self._rank + 1) % self._world_size
+            peer = Int32(ccw_peer) if direction == Int32(0) else Int32(cw_peer)
+            flag_addr = flag_base + (
+                (
+                    (Int64(row_base) + Int64(direction)) * Int64(self._max_chunks)
+                    + Int64(slot_idx)
+                )
+                * Int64(MAX_RAILS)
+                + Int64(hca)
+            ) * Int64(self._flag_stride)
+            _wait_active_rail_flag(
+                active_rails,
+                flag_addr,
+                peer,
+                hca,
+                seq,
+                ctrl_base,
+                poison_ptr,
+                spin_limit,
+            )
 
     @cute.jit
     def _gather_dst_offset(
@@ -320,6 +321,12 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                     fence_sc_sys()
                     st_relaxed_sys_u64(ctrl_base, seq)
 
+            active_rails = Uint32(0)
+            if Int32(tidx) < Int32(2 * MAX_RAILS):
+                active_rails = ld_acquire_sys_u32(
+                    ctrl_base + Int64(CTRL16_ACTIVE_RAILS)
+                )
+
             # 2. Reduce-scatter phase (ring_rs and ring_rsag).
             if cutlass.const_expr(
                 self._operation == "ring_rs" or self._operation == "ring_rsag"
@@ -398,6 +405,7 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                                 ctrl_base,
                                 poison_ptr,
                                 spin_limit,
+                                active_rails,
                             )
                         cute.arch.sync_threads()
                         if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -449,6 +457,7 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                             ctrl_base,
                             poison_ptr,
                             spin_limit,
+                            active_rails,
                         )
                     cute.arch.sync_threads()
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -575,6 +584,7 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                                 ctrl_base,
                                 poison_ptr,
                                 spin_limit,
+                                active_rails,
                             )
                         cute.arch.sync_threads()
                         if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):

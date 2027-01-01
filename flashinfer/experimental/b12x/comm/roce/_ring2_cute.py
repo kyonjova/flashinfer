@@ -69,7 +69,6 @@ from ._cute_intrinsics import (
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
     spin_until_eq_acquire_gpu_u64,
-    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
@@ -82,6 +81,7 @@ from ._oneshot_cute import (
     _RoceOneshotLaunch,
     _dummy,
     _process_key,
+    _wait_active_rail_flag,
 )
 
 KIND_RING2_STEP1 = 5
@@ -180,6 +180,7 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
         bidx: Int32,
         tidx: Int32,
         gdim: Int32,
+        active_rails: Uint32,
     ) -> None:
         """Block 0 waits for active ``cw`` and ``ccw`` ABI-16 flags, then wakes peer blocks in L2."""
         if bidx == Int32(0):
@@ -189,29 +190,20 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                 if tidx >= Int32(MAX_RAILS):
                     peer = Int32(self._ccw)
                     hca = tidx - Int32(MAX_RAILS)
-                active_rails = ld_acquire_sys_u32(
-                    ctrl_base + Int64(CTRL16_ACTIVE_RAILS)
+                flag_addr = flag_base + (
+                    (Int64(peer) * Int64(self._slots) + slot) * Int64(MAX_RAILS)
+                    + Int64(hca)
+                ) * Int64(self._flag_stride)
+                _wait_active_rail_flag(
+                    active_rails,
+                    flag_addr,
+                    peer,
+                    hca,
+                    seq,
+                    ctrl_base,
+                    poison_ptr,
+                    spin_limit,
                 )
-                timed_out = Uint32(0)
-                if active_rails == Uint32(0):
-                    timed_out = Uint32(1)
-                elif active_rails > Uint32(MAX_RAILS):
-                    timed_out = Uint32(1)
-                elif Uint32(hca) < active_rails:
-                    flag_addr = flag_base + (
-                        (Int64(peer) * Int64(self._slots) + slot) * Int64(MAX_RAILS)
-                        + Int64(hca)
-                    ) * Int64(self._flag_stride)
-                    timed_out = spin_until_eq_acquire_sys_u64(
-                        flag_addr, seq, spin_limit
-                    )
-                if timed_out != Uint32(0):
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                    fence_sc_sys()
-                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                    st_release_gpu_u64(poison_ptr, seq)
             cute.arch.sync_threads()
             if gdim != Int32(1):
                 if tidx == Int32(0):
@@ -357,6 +349,12 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
             )
 
             # Step 1c: wait for direct neighbors' seq1 stripe flags.
+            active_rails = Uint32(0)
+            if bidx == Int32(0):
+                if tidx < Int32(2 * MAX_RAILS):
+                    active_rails = ld_acquire_sys_u32(
+                        ctrl_base + Int64(CTRL16_ACTIVE_RAILS)
+                    )
             self._wait_neighbors(
                 flag_base,
                 slot1,
@@ -368,6 +366,7 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                 bidx,
                 tidx,
                 gdim,
+                active_rails,
             )
 
             failed = ld_relaxed_gpu_u64(poison_ptr)
@@ -435,6 +434,7 @@ class RoceRing2AllReduceLaunch(_RoceOneshotLaunch):
                     bidx,
                     tidx,
                     gdim,
+                    active_rails,
                 )
 
                 failed2 = ld_relaxed_gpu_u64(poison_ptr)

@@ -1628,6 +1628,7 @@ int main(void) {
   ctx.slot_bytes = 4096;
 
   assert(roce_start(&ctx) == 0);
+  assert(__atomic_load_n(ctrl_u32(region, CTRL_ACTIVE_RAILS), __ATOMIC_ACQUIRE) == 0u);
 
   // Trigger an unknown op kind at seq 1 so proxy_main sets failed=1 and exits.
   volatile uint8_t* ctrl = region;
@@ -1650,6 +1651,23 @@ int main(void) {
 
   roce_stop(&ctx);
   assert(atomic_load(&ctx.running) == 0);
+
+  // 3. Connected contexts (n_rail in 1..ROCE_MAX_RAILS) must republish CTRL_ACTIVE_RAILS
+  //    on roce_start() even after the caller zeroes the control page while stopped
+  //    (matching stop -> region.zero_() -> seed CTRL_SEQ -> start).
+  for (int rail = 1; rail <= ROCE_MAX_RAILS; rail++) {
+    memset(region, 0, sizeof(region));
+    ctx.n_rail = rail;
+    ctx.last_seq = 7ull;
+    ctx.started = 1;
+    __atomic_store_n(ctrl_u64(ctrl, CTRL_SEQ), 7ull, __ATOMIC_RELEASE);
+    assert(__atomic_load_n(ctrl_u32(region, CTRL_ACTIVE_RAILS), __ATOMIC_ACQUIRE) == 0u);
+    assert(roce_start(&ctx) == 0);
+    assert(__atomic_load_n(ctrl_u32(region, CTRL_ACTIVE_RAILS), __ATOMIC_ACQUIRE) ==
+           (uint32_t)rail);
+    roce_stop(&ctx);
+    assert(atomic_load(&ctx.running) == 0);
+  }
 
   printf("OK\n");
   return 0;

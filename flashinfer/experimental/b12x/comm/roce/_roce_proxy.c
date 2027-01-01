@@ -2534,6 +2534,10 @@ int roce_start(roce_ctx_t* c) {
     c->last_seq = __atomic_load_n(ctrl_u64(ctrl, CTRL_SEQ), __ATOMIC_ACQUIRE);
     c->started = 1;
   }
+  if (c->region != NULL && c->n_rail >= 1 && c->n_rail <= ROCE_MAX_RAILS) {
+    __atomic_store_n(ctrl_u32(c->region + c->ctrl_off, CTRL_ACTIVE_RAILS), (uint32_t)c->n_rail,
+                     __ATOMIC_RELEASE);
+  }
   atomic_store(&c->failed, 0);
   c->err[0] = '\0';
   atomic_store(&c->running, 1);

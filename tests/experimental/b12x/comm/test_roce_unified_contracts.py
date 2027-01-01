@@ -18,7 +18,7 @@ def test_public_intrinsics_surface_and_sleep_ns_validation():
         PACK_BYTES,
         intrinsics,
     )
-    from b12x.comm.roce import _cute_intrinsics, _oneshot_cute
+    from b12x.comm.roce import _cute_intrinsics, _oneshot_cute, _proxy, _routes
 
     assert PACK_BYTES == 16
     assert HOST_POLL_SLEEP_NS == 128
@@ -28,11 +28,22 @@ def test_public_intrinsics_surface_and_sleep_ns_validation():
     assert intrinsics.GPU_WAKE_SLEEP_NS == GPU_WAKE_SLEEP_NS
 
     assert _cute_intrinsics.ROCE_MAX_RAILS == 2
+    assert _routes.MAX_RAILS == _cute_intrinsics.ROCE_MAX_RAILS
     assert _cute_intrinsics.CTRL16_ACTIVE_RAILS == 0x003C
     assert intrinsics.ROCE_MAX_RAILS == 2
     assert intrinsics.CTRL16_ACTIVE_RAILS == 0x003C
-    assert _oneshot_cute.MAX_RAILS == 2
+    assert _oneshot_cute.MAX_RAILS == _cute_intrinsics.ROCE_MAX_RAILS
     assert callable(_oneshot_cute.wait_slot_flags)
+    layout = _proxy.Layout(4, 4096, 65536, 65536)
+    assert (layout.send_off - layout.flag_off) // (
+        4 * layout.slots * layout.flag_stride
+    ) == _cute_intrinsics.ROCE_MAX_RAILS
+    assert (layout.varlen_recv_off - layout.pipe_flag_off) // (
+        2 * 4 * layout.max_chunks * layout.flag_stride
+    ) == _cute_intrinsics.ROCE_MAX_RAILS
+    assert (layout.total_bytes - layout.varlen_flag_off) // (
+        layout.slots * 4 * layout.varlen_max_chunks * layout.flag_stride
+    ) == _cute_intrinsics.ROCE_MAX_RAILS
 
     for name in (
         "atomic_add_relaxed_gpu_u32",

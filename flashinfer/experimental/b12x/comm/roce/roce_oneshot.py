@@ -1941,6 +1941,15 @@ class RoceOneshotAllReduce:
                     "above the call's limit); every rank stopped before sending, and "
                     "the runtime is poisoned"
                 )
+            active_rails = int(self._ctrl_u32_np[15])
+            if active_rails == 0 or active_rails > MAX_RAILS:
+                raise RuntimeError(
+                    f"RoCE collective on rank {self.rank} observed invalid "
+                    f"CTRL_ACTIVE_RAILS={active_rails} (expected 1..{MAX_RAILS}) at "
+                    f"sequence {failed_seq}; the runtime is poisoned (its epoch stopped "
+                    f"at {failed_seq - 1}, later launches do nothing) and rank data is "
+                    "no longer trustworthy"
+                )
             raise RuntimeError(
                 f"RoCE collective on rank {self.rank} timed out waiting for rank "
                 f"{peer}, HCA {hca}, at sequence {failed_seq}; the runtime is "

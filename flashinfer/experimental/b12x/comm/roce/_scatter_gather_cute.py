@@ -280,11 +280,19 @@ class _RoceScatterGatherLaunch(_RoceTwoshotLaunch):
                     )
 
                 # 3. reduce our shard in fixed rank order as peers' chunks arrive
+                active_rails = self._load_active_rails(Int32(tidx), ctrl_base)
                 local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
                 for chunk in cutlass.range(chunks, unroll=1):
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         self._wait_chunk(
-                            flag_base, 0, chunk, seq, ctrl_base, poison_ptr, spin_limit
+                            flag_base,
+                            0,
+                            chunk,
+                            seq,
+                            ctrl_base,
+                            poison_ptr,
+                            spin_limit,
+                            active_rails,
                         )
                     cute.arch.sync_threads()
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -356,10 +364,18 @@ class _RoceScatterGatherLaunch(_RoceTwoshotLaunch):
                     )
 
                 # 3. gather every peer's shard
+                active_rails = self._load_active_rails(Int32(tidx), ctrl_base)
                 for chunk in cutlass.range(chunks, unroll=1):
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         self._wait_chunk(
-                            flag_base, 1, chunk, seq, ctrl_base, poison_ptr, spin_limit
+                            flag_base,
+                            1,
+                            chunk,
+                            seq,
+                            ctrl_base,
+                            poison_ptr,
+                            spin_limit,
+                            active_rails,
                         )
                     cute.arch.sync_threads()
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
