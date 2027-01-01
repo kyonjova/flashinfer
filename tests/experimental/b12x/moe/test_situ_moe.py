@@ -951,7 +951,17 @@ def test_inkling2_mini_geometry(
     _prepare(plan, device)
     state = require_prepared(plan, "moe.situ_moe")
     assert state.config.use_decode_kernel is expected_decode
-    assert state.config.prefill_tile_m == expected_bm
+    expected_tile_m = (
+        64
+        if (
+            torch.cuda.get_device_capability(device) == (12, 1)
+            and weight_format == "nvfp4"
+            and has_csf
+            and tokens == 2048
+        )
+        else expected_bm
+    )
+    assert state.config.prefill_tile_m == expected_tile_m
     scratch = _alloc_aligned_scratch(plan)
     out = torch.empty_like(x)
 
@@ -2866,3 +2876,541 @@ def test_pdl_reused_scratch_changing_inputs_cuda_graph(monkeypatch):
             assert cos > 0.995, (
                 f"PDL CUDA-graph replay mismatch fmt={fmt} step={step}: cos={cos}"
             )
+
+
+def test_weight_and_scale_operands_preserve_3d_rank_above_int32_numel():
+    """Weight and scale memref descriptors must stay 3D so E*N*K > 2^31-1 does not overflow int32."""
+    pytest.importorskip("cutlass")
+
+    from b12x.moe.situ_moe import _preparation as prep
+    from b12x.moe.situ_moe._tuning import SituMoeConfig, SituMoeQuery
+
+    assert prep._COMPILE_VERSION == 8
+
+    # E=896, H=2048, I=1024 MXFP8 w13 has 3,758,096,384 elements (> 2^31 - 1).
+    # Demand-paged CPU allocations avoid faulting physical memory while exercising
+    # real DLPack + CuTe build_memref_desc packing via __c_pointers__().
+    e, h, inter, top_k, m = 896, 2048, 1024, 16, 4
+    w13_mx = torch.empty((e, 2 * inter, h), dtype=torch.uint8)
+    assert w13_mx.numel() > (1 << 31) - 1
+    w2_mx = torch.empty((e, h, inter), dtype=torch.uint8)
+    s13_mx = torch.empty((e, 2 * inter, h // 32), dtype=torch.uint8)
+    s2_mx = torch.empty((e, h, inter // 32), dtype=torch.uint8)
+
+    for use_decode, tile_m in ((True, 0), (False, 32)):
+        q = SituMoeQuery(
+            weight_format="mxfp8",
+            hidden=h,
+            intermediate=inter,
+            num_experts=e,
+            top_k=top_k,
+            max_tokens=m if use_decode else 32,
+            has_csf=False,
+        )
+        cfg = SituMoeConfig(
+            use_decode_kernel=use_decode,
+            prefill_tile_m=tile_m,
+            fused_route_sum=not use_decode,
+        )
+        state = prep.PreparedSituMoe(
+            query=q,
+            config=cfg,
+            device=torch.device("cpu"),
+            programs={},
+            dummy_u32=torch.zeros((1,), dtype=torch.uint32),
+            dummy_i32=torch.zeros((1,), dtype=torch.int32),
+        )
+        layout, total_bytes = prep._scratch_layout(q, cfg)
+        arena = torch.empty((total_bytes,), dtype=torch.uint8)
+        sv = prep._slice_scratch(arena, layout)
+        x = torch.empty((q.max_tokens, h), dtype=torch.bfloat16)
+        out = torch.empty((q.max_tokens, h), dtype=torch.bfloat16)
+        ids = torch.zeros((q.max_tokens * top_k,), dtype=torch.int32)
+        wts = torch.ones((q.max_tokens * top_k,), dtype=torch.float32)
+
+        ops, _ = state._build_cached_operands(
+            x=x,
+            ids_flat=ids,
+            weights_flat=wts,
+            w13=w13_mx,
+            s13=s13_mx,
+            w2=w2_mx,
+            s2=s2_mx,
+            output=out,
+            g13=None,
+            g2=None,
+            s13_exc=None,
+            s13_slab_offsets=None,
+            s2_exc=None,
+            s2_slab_offsets=None,
+            arena=arena,
+            sv=sv,
+        )
+        assert ops is not None
+        # fc1/fc2 tuples place (op_w, op_s) at indices (2, 3) for MXFP8.
+        for label, op in (
+            ("fc1.w13", ops.fc1[2]),
+            ("fc1.s13", ops.fc1[3]),
+            ("fc2.w2", ops.fc2[2]),
+            ("fc2.s2", ops.fc2[3]),
+        ):
+            assert len(op.shape) == 3, f"{label} expected rank 3, got {op.shape}"
+            assert op.__c_pointers__(), f"{label} memref descriptor packing failed"
+
+    # Also verify NVFP4 (both dense and CSF scales) preserves 3D rank above 2^31-1 elements.
+    inter_nv = 2048
+    w13_nv = torch.empty((e, 2 * inter_nv, h // 2), dtype=torch.uint8)
+    assert w13_nv.numel() > (1 << 31) - 1
+    w2_nv = torch.empty((e, h, inter_nv // 2), dtype=torch.uint8)
+    s13_nv_dense = torch.empty((e, 2 * inter_nv, h // 16), dtype=torch.uint8)
+    s2_nv_dense = torch.empty((e, h, inter_nv // 16), dtype=torch.uint8)
+    s13_nv_csf = torch.empty(
+        (e, (2 * inter_nv) // 16, 16 * (1 + (h // 16) // 2)), dtype=torch.uint8
+    )
+    s2_nv_csf = torch.empty(
+        (e, h // 16, 16 * (1 + (inter_nv // 16) // 2)), dtype=torch.uint8
+    )
+    g13_nv = torch.ones((2 * e,), dtype=torch.float32)
+    g2_nv = torch.ones((2 * e,), dtype=torch.float32)
+    exc_empty = torch.empty((0,), dtype=torch.uint32)
+    off1_csf = torch.zeros((e * ((2 * inter_nv) // 16) + 1,), dtype=torch.int32)
+    off2_csf = torch.zeros((e * (h // 16) + 1,), dtype=torch.int32)
+
+    for has_csf in (False, True):
+        for use_decode, tile_m in ((True, 0), (False, 32)):
+            q = SituMoeQuery(
+                weight_format="nvfp4",
+                hidden=h,
+                intermediate=inter_nv,
+                num_experts=e,
+                top_k=top_k,
+                max_tokens=m if use_decode else 32,
+                has_csf=has_csf,
+            )
+            cfg = SituMoeConfig(
+                use_decode_kernel=use_decode,
+                prefill_tile_m=tile_m,
+                fused_route_sum=not use_decode,
+            )
+            state = prep.PreparedSituMoe(
+                query=q,
+                config=cfg,
+                device=torch.device("cpu"),
+                programs={},
+                dummy_u32=torch.zeros((1,), dtype=torch.uint32),
+                dummy_i32=torch.zeros((1,), dtype=torch.int32),
+            )
+            layout, total_bytes = prep._scratch_layout(q, cfg)
+            arena = torch.empty((total_bytes,), dtype=torch.uint8)
+            sv = prep._slice_scratch(arena, layout)
+            x = torch.empty((q.max_tokens, h), dtype=torch.bfloat16)
+            out = torch.empty((q.max_tokens, h), dtype=torch.bfloat16)
+            ids = torch.zeros((q.max_tokens * top_k,), dtype=torch.int32)
+            wts = torch.ones((q.max_tokens * top_k,), dtype=torch.float32)
+
+            ops, _ = state._build_cached_operands(
+                x=x,
+                ids_flat=ids,
+                weights_flat=wts,
+                w13=w13_nv,
+                s13=s13_nv_csf if has_csf else s13_nv_dense,
+                w2=w2_nv,
+                s2=s2_nv_csf if has_csf else s2_nv_dense,
+                output=out,
+                g13=g13_nv,
+                g2=g2_nv,
+                s13_exc=exc_empty if has_csf else None,
+                s13_slab_offsets=off1_csf if has_csf else None,
+                s2_exc=exc_empty if has_csf else None,
+                s2_slab_offsets=off2_csf if has_csf else None,
+                arena=arena,
+                sv=sv,
+            )
+            assert ops is not None
+            # fc1/fc2 tuples place (op_w, op_s) at indices (3, 4) for NVFP4.
+            for label, op in (
+                ("fc1.w13", ops.fc1[3]),
+                ("fc1.s13", ops.fc1[4]),
+                ("fc2.w2", ops.fc2[3]),
+                ("fc2.s2", ops.fc2[4]),
+            ):
+                assert len(op.shape) == 3, f"{label} expected rank 3, got {op.shape}"
+                assert op.__c_pointers__(), f"{label} memref descriptor packing failed"
+
+
+def test_compile_situ_moe_uses_rank3_weight_and_scale_fake_operands(monkeypatch):
+    """compile_situ_moe fake weight/scale operand ranks must match runtime 3D operands."""
+    pytest.importorskip("cutlass")
+
+    from contextlib import nullcontext
+
+    from b12x._lib.utils import device as device_utils
+    from b12x.moe.situ_moe import _preparation as prep
+    from b12x.moe.situ_moe._tuning import SituMoeConfig, SituMoeQuery
+
+    recorded: dict[str, tuple[int, tuple[int, ...]]] = {}
+
+    def _fake_compile(_kernel, *args, compile_spec=None, **_kwargs):
+        ranks = tuple(len(a.shape) for a in args if hasattr(a, "shape"))
+        recorded[compile_spec.kernel_id] = (compile_spec.version, ranks)
+        return object()
+
+    monkeypatch.setattr(prep, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(device_utils, "current_cuda_stream", lambda: object())
+    prep.compile_situ_moe.cache_clear()
+    try:
+        for wfmt, w_idx, s_idx in (("nvfp4", 3, 4), ("mxfp8", 2, 3)):
+            for use_decode, tile_m, prefix in (
+                (True, 0, "decode"),
+                (False, 32, "prefill"),
+            ):
+                q = SituMoeQuery(
+                    weight_format=wfmt,
+                    hidden=2048,
+                    intermediate=1024,
+                    num_experts=896,
+                    top_k=16,
+                    max_tokens=4 if use_decode else 32,
+                    has_csf=False,
+                )
+                cfg = SituMoeConfig(
+                    use_decode_kernel=use_decode,
+                    prefill_tile_m=tile_m,
+                    fused_route_sum=not use_decode,
+                )
+                prep.compile_situ_moe(
+                    prep._compile_query_payload(q, cfg),
+                    prep.FrozenMapping(cfg.to_dict()),
+                    0,
+                    False,
+                )
+                for stage in ("fc1", "fc2"):
+                    op_name = f"moe.situ_moe.{prefix}_{stage}_{wfmt}"
+                    ver, ranks = recorded[op_name]
+                    assert ver == prep._COMPILE_VERSION == 8
+                    assert ranks[w_idx] == 3, f"{op_name} weight rank={ranks[w_idx]}"
+                    assert ranks[s_idx] == 3, f"{op_name} scale rank={ranks[s_idx]}"
+    finally:
+        prep.compile_situ_moe.cache_clear()
+
+
+@_requires_sm120
+@pytest.mark.parametrize("use_decode,m", [(True, 4), (False, 32)])
+def test_mxfp8_weights_exceeding_int32_numel_parity(use_decode: bool, m: int):
+    """End-to-end CUDA parity when w13 numel exceeds 2^31-1 (E=896, H=2048, I=1024)."""
+    device = torch.device("cuda")
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < 8 * (1 << 30):
+        pytest.skip("requires >= 8 GiB free GPU memory for >2 GiB MXFP8 expert table")
+
+    e, h, inter, top_k = 896, 2048, 1024, 4
+    active_experts = (0, 511, 512, 895)  # spans below, at, and above 2^31-byte offset
+    torch.manual_seed(6100 + m)
+
+    try:
+        # Zero-initialize full 3.5 GiB w13 and 1.75 GiB w2 tables, then populate only
+        # the 4 routed experts so reference dequantization stays lightweight.
+        w13 = torch.zeros((e, 2 * inter, h), dtype=torch.uint8, device=device)
+        s13_raw = torch.full(
+            (e, 2 * inter, h // 32), 127, dtype=torch.uint8, device=device
+        )
+        w2 = torch.zeros((e, h, inter), dtype=torch.uint8, device=device)
+        s2_raw = torch.full((e, h, inter // 32), 127, dtype=torch.uint8, device=device)
+
+        sub_w13, sub_s13, sub_w2, sub_s2 = _make_mxfp8_weights(
+            len(active_experts), h, inter, device
+        )
+        for idx, exp_id in enumerate(active_experts):
+            w13[exp_id].copy_(sub_w13[idx])
+            s13_raw[exp_id].copy_(sub_s13[idx])
+            w2[exp_id].copy_(sub_w2[idx])
+            s2_raw[exp_id].copy_(sub_s2[idx])
+
+        assert w13.numel() == 3_758_096_384 > (1 << 31) - 1
+        prep13 = situ_moe.prepare_mxfp8_scale(
+            s13_raw, num_experts=e, rows=2 * inter, k=h
+        )
+        prep2 = situ_moe.prepare_mxfp8_scale(s2_raw, num_experts=e, rows=h, k=inter)
+
+        x = (
+            torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5
+        ).contiguous()
+        ids = (
+            torch.tensor(active_experts, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(m, top_k)
+            .contiguous()
+        )
+        weights = torch.softmax(
+            torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+        ).contiguous()
+
+        caps = situ_moe.Caps(
+            device=device,
+            weight_format="mxfp8",
+            hidden=h,
+            intermediate=inter,
+            num_experts=e,
+            top_k=top_k,
+            max_tokens=m,
+            has_csf=False,
+            deterministic_output=not use_decode,
+        )
+        override = situ_moe.SituMoeConfig(
+            use_decode_kernel=use_decode,
+            prefill_tile_m=0 if use_decode else 32,
+            fused_route_sum=False,
+        )
+        plan = situ_moe.plan(caps, override=override)
+        _prepare(plan, device)
+        sc = _alloc_aligned_scratch(plan)
+        out = torch.full((m, h), float("nan"), dtype=torch.bfloat16, device=device)
+        bnd = situ_moe.bind(
+            plan,
+            scratch=sc,
+            x=x,
+            ids=ids,
+            weights=weights,
+            w13=w13,
+            s13=prep13,
+            w2=w2,
+            s2=prep2,
+            output=out,
+        )
+        situ_moe.run(bnd)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+
+        sub_ids = (
+            torch.arange(len(active_experts), dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(m, top_k)
+            .contiguous()
+        )
+        # Compare bit-exactly against a compact 4-expert (< 2^31) run with identical weights.
+        caps_small = situ_moe.Caps(
+            device=device,
+            weight_format="mxfp8",
+            hidden=h,
+            intermediate=inter,
+            num_experts=len(active_experts),
+            top_k=top_k,
+            max_tokens=m,
+            has_csf=False,
+            deterministic_output=not use_decode,
+        )
+        plan_small = situ_moe.plan(caps_small, override=override)
+        _prepare(plan_small, device)
+        sc_small = _alloc_aligned_scratch(plan_small)
+        out_small = torch.full(
+            (m, h), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        prep13_small = situ_moe.prepare_mxfp8_scale(
+            sub_s13, num_experts=len(active_experts), rows=2 * inter, k=h
+        )
+        prep2_small = situ_moe.prepare_mxfp8_scale(
+            sub_s2, num_experts=len(active_experts), rows=h, k=inter
+        )
+        situ_moe.run(
+            situ_moe.bind(
+                plan_small,
+                scratch=sc_small,
+                x=x,
+                ids=sub_ids,
+                weights=weights,
+                w13=sub_w13,
+                s13=prep13_small,
+                w2=sub_w2,
+                s2=prep2_small,
+                output=out_small,
+            )
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out, out_small), (
+            "large (>2^31) MXFP8 weight table must match compact 4-expert output bit-exactly"
+        )
+
+        ref = _reference_situ_moe(
+            x,
+            sub_ids,
+            weights,
+            _dequant_mxfp8(sub_w13, sub_s13),
+            _dequant_mxfp8(sub_w2, sub_s2),
+            is_nvfp4=False,
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        rel_l2 = (
+            (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+        ).item()
+        assert cos > 0.999 and rel_l2 < 0.05, (
+            f"large MXFP8 weight table parity failed: cos={cos}, rel_l2={rel_l2}"
+        )
+    finally:
+        torch.cuda.empty_cache()
+
+
+@_requires_sm120
+@pytest.mark.parametrize("use_decode,m", [(True, 4), (False, 32)])
+def test_nvfp4_weights_exceeding_int32_numel_parity(use_decode: bool, m: int):
+    """End-to-end CUDA parity when NVFP4 w13 numel exceeds 2^31-1 (E=896, H=2048, I=2048)."""
+    device = torch.device("cuda")
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < 8 * (1 << 30):
+        pytest.skip("requires >= 8 GiB free GPU memory for >2 GiB NVFP4 expert table")
+
+    e, h, inter, top_k = 896, 2048, 2048, 4
+    active_experts = (0, 511, 512, 895)  # spans below, at, and above 2^31-byte offset
+    torch.manual_seed(6200 + m)
+
+    try:
+        w13 = torch.zeros((e, 2 * inter, h // 2), dtype=torch.uint8, device=device)
+        s13 = torch.full(
+            (e, 2 * inter, h // 16), 0x38, dtype=torch.uint8, device=device
+        )
+        g13 = torch.cat(
+            [
+                torch.full((e,), 0.08, dtype=torch.float32, device=device),
+                torch.full((e,), 1.0, dtype=torch.float32, device=device),
+            ]
+        )
+        w2 = torch.zeros((e, h, inter // 2), dtype=torch.uint8, device=device)
+        s2 = torch.full((e, h, inter // 16), 0x38, dtype=torch.uint8, device=device)
+        g2 = torch.cat(
+            [
+                torch.full((e,), 0.08, dtype=torch.float32, device=device),
+                torch.full((e,), 1.0, dtype=torch.float32, device=device),
+            ]
+        )
+
+        sub_w13, sub_s13, sub_g13, sub_w2, sub_s2, sub_g2 = _make_nvfp4_weights(
+            len(active_experts), h, inter, device
+        )
+        for idx, exp_id in enumerate(active_experts):
+            w13[exp_id].copy_(sub_w13[idx])
+            s13[exp_id].copy_(sub_s13[idx])
+            g13[exp_id] = sub_g13[idx]
+            g13[e + exp_id] = sub_g13[len(active_experts) + idx]
+            w2[exp_id].copy_(sub_w2[idx])
+            s2[exp_id].copy_(sub_s2[idx])
+            g2[exp_id] = sub_g2[idx]
+            g2[e + exp_id] = sub_g2[len(active_experts) + idx]
+
+        assert w13.numel() == 3_758_096_384 > (1 << 31) - 1
+        x = (
+            torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5
+        ).contiguous()
+        ids = (
+            torch.tensor(active_experts, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(m, top_k)
+            .contiguous()
+        )
+        weights = torch.softmax(
+            torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+        ).contiguous()
+
+        caps = situ_moe.Caps(
+            device=device,
+            weight_format="nvfp4",
+            hidden=h,
+            intermediate=inter,
+            num_experts=e,
+            top_k=top_k,
+            max_tokens=m,
+            has_csf=False,
+            deterministic_output=not use_decode,
+        )
+        override = situ_moe.SituMoeConfig(
+            use_decode_kernel=use_decode,
+            prefill_tile_m=0 if use_decode else 32,
+            fused_route_sum=False,
+        )
+        plan = situ_moe.plan(caps, override=override)
+        _prepare(plan, device)
+        sc = _alloc_aligned_scratch(plan)
+        out = torch.full((m, h), float("nan"), dtype=torch.bfloat16, device=device)
+        bnd = situ_moe.bind(
+            plan,
+            scratch=sc,
+            x=x,
+            ids=ids,
+            weights=weights,
+            w13=w13,
+            s13=s13,
+            g13=g13,
+            w2=w2,
+            s2=s2,
+            g2=g2,
+            output=out,
+        )
+        situ_moe.run(bnd)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+
+        sub_ids = (
+            torch.arange(len(active_experts), dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(m, top_k)
+            .contiguous()
+        )
+        # Compare bit-exactly against a compact 4-expert (< 2^31) run with identical weights.
+        caps_small = situ_moe.Caps(
+            device=device,
+            weight_format="nvfp4",
+            hidden=h,
+            intermediate=inter,
+            num_experts=len(active_experts),
+            top_k=top_k,
+            max_tokens=m,
+            has_csf=False,
+            deterministic_output=not use_decode,
+        )
+        plan_small = situ_moe.plan(caps_small, override=override)
+        _prepare(plan_small, device)
+        sc_small = _alloc_aligned_scratch(plan_small)
+        out_small = torch.full(
+            (m, h), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        situ_moe.run(
+            situ_moe.bind(
+                plan_small,
+                scratch=sc_small,
+                x=x,
+                ids=sub_ids,
+                weights=weights,
+                w13=sub_w13,
+                s13=sub_s13,
+                g13=sub_g13,
+                w2=sub_w2,
+                s2=sub_s2,
+                g2=sub_g2,
+                output=out_small,
+            )
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out, out_small), (
+            "large (>2^31) NVFP4 weight table must match compact 4-expert output bit-exactly"
+        )
+
+        ref = _reference_situ_moe(
+            x,
+            sub_ids,
+            weights,
+            _dequant_nvfp4(sub_w13, sub_s13, sub_g13),
+            _dequant_nvfp4(sub_w2, sub_s2, sub_g2),
+            is_nvfp4=True,
+        )
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        rel_l2 = (
+            (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+        ).item()
+        assert cos > 0.999 and rel_l2 < 0.05, (
+            f"large NVFP4 weight table parity failed: cos={cos}, rel_l2={rel_l2}"
+        )
+    finally:
+        torch.cuda.empty_cache()

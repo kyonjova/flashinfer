@@ -24,6 +24,13 @@ SMALL_BUILD_TASKS_MAX_ROUTES = 512
 SMALL_BUILD_TASKS_MAX_EXPERTS = 1024
 CSF_MAX_FLAT_ELEMENTS = 1 << 24
 _CUDA_MAX_GRID_Y = 65535
+_SM121_ROUTE_BM32_MIN_EXPERTS = 128
+_SM121_ROUTE_BM32_MAX_EXPERTS = 896
+_SM121_ROUTE_BM32_MAX_HIDDEN = 2304
+_SM121_ROUTE_BM32_MAX_TOKENS = 1024
+_SM121_NON_CSF_BM32_MAX_ROUTES_PER_EXPERT = 32
+_SM121_CSF_BM32_MAX_ROUTES_PER_EXPERT = 20
+_SM121_CSF_BM64_MAX_TOKENS = 2048
 
 
 def quant_nvfp4_smem_bytes(k_dim: int) -> int:
@@ -360,16 +367,51 @@ def default_config(query: SituMoeQuery, device=None) -> SituMoeConfig:
             prefill_tile_m=0,
             fused_route_sum=False,
         )
+    in_sm121_measured_moe_band = (
+        is_sm121
+        and _SM121_ROUTE_BM32_MIN_EXPERTS
+        <= query.num_experts
+        <= _SM121_ROUTE_BM32_MAX_EXPERTS
+        and query.hidden <= _SM121_ROUTE_BM32_MAX_HIDDEN
+    )
     if is_sm121 and 192 <= query.max_tokens <= 256:
+        preferred_m = 32
+    elif (
+        in_sm121_measured_moe_band
+        and not query.has_csf
+        and 257 <= query.max_tokens <= _SM121_ROUTE_BM32_MAX_TOKENS
+        and query.max_tokens * query.top_k
+        <= _SM121_NON_CSF_BM32_MAX_ROUTES_PER_EXPERT * query.num_experts
+    ):
+        # On SM121 (48 SMs, 273 GB/s LPDDR5X), when expected routes per expert
+        # (max_tokens * top_k / num_experts) stay <= 32, BM=32 uses tile_n=64
+        # whenever k_dim is aligned (k_dim % 256 == 0 for NVFP4, % 128 == 0 for
+        # MXFP8; tile_n=128 otherwise), avoids padded M-row waste of BM=64/128,
+        # and enables default PDL (_situ_pdl_default for prefill_tile_m <= 32).
         preferred_m = 32
     elif is_sm121 and not query.has_csf and query.max_tokens >= 512:
         # On SM121 (48 SMs, 273 GB/s LPDDR5X), non-CSF BM=64 and BM=128 share
         # tile_n=128 and use_pdl=False while BM=128 stays at >=2 CTAs/SM in
         # 99 KiB SMEM (36.5 KiB NVFP4, 34.5 KiB MXFP8), halving LPDDR5X weight
-        # loads on experts with >64 routes and reducing empty sentinel tasks.
-        # Inline-CSF keeps BM=64 for 257 <= M < 2048 because its decoded scale
-        # slab pushes BM=128 above the 2-CTA/SM shared-memory threshold.
+        # loads on experts with >32 average routes and reducing empty sentinel tasks.
         preferred_m = 128
+    elif (
+        in_sm121_measured_moe_band
+        and query.has_csf
+        and 257 <= query.max_tokens <= _SM121_CSF_BM64_MAX_TOKENS
+    ):
+        # For inline-CSF NVFP4 on SM121, BM=32 wins when average routes per
+        # expert stay <= 20 (max_tokens <= 1024), while BM=64 retains 2 CTAs/SM
+        # occupancy through max_tokens <= 2048 instead of dropping to 1 CTA/SM
+        # under BM=128.
+        if (
+            query.max_tokens <= _SM121_ROUTE_BM32_MAX_TOKENS
+            and query.max_tokens * query.top_k
+            <= _SM121_CSF_BM32_MAX_ROUTES_PER_EXPERT * query.num_experts
+        ):
+            preferred_m = 32
+        else:
+            preferred_m = 64
     else:
         preferred_m = (
             16 if query.max_tokens <= 256 else (128 if query.max_tokens >= 2048 else 64)

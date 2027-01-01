@@ -796,12 +796,19 @@ def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
     active_sms = int(get_active_sm_count(device.index))
     sm_ver = get_sm_version(device.index)
 
+    from b12x.moe._fused_router_topk_tuning import _sm121_auto_dsmem_split_k
+
     # E=128 (n_blocks=8) has max_split >= 5 on all SM12x SKUs (>= 48 SMs).
     expected_sk_nodsmem_128 = fused_moe.fused_router_topk_split_k(
         5120, 128, active_sms, allow_dsmem=False
     )
     expected_sk_dsmem_128 = fused_moe.fused_router_topk_split_k(
         5120, 128, active_sms, allow_dsmem=True
+    )
+    expected_sk_dsmem_128_m16 = (
+        _sm121_auto_dsmem_split_k(5120, 128, 16, active_sms)
+        if sm_ver == 121
+        else expected_sk_dsmem_128
     )
 
     # Explicit use_dsmem=False selects the global-scratch path.
@@ -838,12 +845,14 @@ def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
     )
     want_auto_m16 = (
         sm_ver in (120, 121)
-        and (sm_ver == 120 or 8 * expected_sk_dsmem_128 <= active_sms)
-        and sm120_dsmem_cluster_feasible(device.index, num_splits=expected_sk_dsmem_128)
+        and expected_sk_dsmem_128_m16 is not None
+        and sm120_dsmem_cluster_feasible(
+            device.index, num_splits=expected_sk_dsmem_128_m16
+        )
     )
     assert r_auto_m16.use_dsmem is want_auto_m16
     assert r_auto_m16.split_k == (
-        expected_sk_dsmem_128 if want_auto_m16 else expected_sk_nodsmem_128
+        expected_sk_dsmem_128_m16 if want_auto_m16 else expected_sk_nodsmem_128
     )
 
     monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "0")
@@ -947,8 +956,8 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
 
     # 4. SM121 (48-SM GB10) enables auto DSMEM strictly inside the measured single-wave
-    #    band (E in [64, 256], H in [2048, 5120], M in [1, 16]; split_k=2 only at M=16),
-    #    enforces single-wave cluster validation with fallback, and keeps M=32 / E=384 / E=256 M=8 off.
+    #    band (E in [64, 384], H in [2048, 7168], M in [1, 16]; split_k=2 only at M=16),
+    #    enforces single-wave cluster validation with fallback, and keeps M=32 / E=384 M=8 / E=256 M=8 off.
     monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
     monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 48)
     monkeypatch.setattr(mod, "sm120_dsmem_auto_enabled", lambda *_a, **_kw: True)
@@ -987,6 +996,32 @@ def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
     assert r_sm121_e256_m16.split_k == 2
     assert r_sm121_e256_m16.warps == 10
     assert calls == [(2, True)]
+    assert seen_require_single_wave == [True]
+
+    calls.clear()
+    r_sm121_e384_m8 = mod.compile_fused_router_topk(0, 7168, 384, 16, max_rows=8)
+    assert r_sm121_e384_m8.use_dsmem is False
+    assert r_sm121_e384_m8.split_k == 1
+    assert calls == [(1, False)]
+
+    calls.clear()
+    seen_require_single_wave.clear()
+    r_sm121_e384_m16 = mod.compile_fused_router_topk(0, 7168, 384, 16, max_rows=16)
+    assert r_sm121_e384_m16.use_dsmem is True
+    assert r_sm121_e384_m16.split_k == 2
+    assert r_sm121_e384_m16.warps == 8
+    assert calls == [(2, True)]
+    assert seen_require_single_wave == [True]
+
+    calls.clear()
+    seen_require_single_wave.clear()
+    r_sm121_e128_h7168_m16 = mod.compile_fused_router_topk(
+        0, 7168, 128, 16, max_rows=16
+    )
+    assert r_sm121_e128_h7168_m16.use_dsmem is True
+    assert r_sm121_e128_h7168_m16.split_k == 4
+    assert r_sm121_e128_h7168_m16.warps == 7
+    assert calls == [(4, True)]
     assert seen_require_single_wave == [True]
 
     # Single-wave post-compile validation failure on SM121 falls back cleanly to global split-K.

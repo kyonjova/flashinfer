@@ -216,7 +216,7 @@ class SituDecodeFC1MXFP8Kernel:
         self,
         mAQ: cute.Tensor,  # [M, H] u8 (E4M3FN)
         mAS: cute.Tensor,  # [M, H//32] u8 (UE8M0)
-        mW13: cute.Tensor,  # flat u8 view of [E, 2*I, H]
+        mW13: cute.Tensor,  # contiguous [E, 2*I, H] u8
         mS13: cute.Tensor,  # [E, 2*I, H//32] u8 (UE8M0)
         mWeights: cute.Tensor,  # [R] f32
         mActiveExperts: cute.Tensor,  # [max_slots] i32
@@ -456,7 +456,7 @@ class SituDecodeFC2MXFP8Kernel:
         self,
         mAQ: cute.Tensor,  # [R, I] u8 (E4M3FN)
         mAS: cute.Tensor,  # [R, I//32] u8 (UE8M0)
-        mW2: cute.Tensor,  # flat u8 view of [E, H, I]
+        mW2: cute.Tensor,  # contiguous [E, H, I] u8
         mS2: cute.Tensor,  # [E, H, I//32] u8 (UE8M0)
         mActiveExperts: cute.Tensor,  # [max_slots] i32
         mActiveCounts: cute.Tensor,  # [max_slots] i32

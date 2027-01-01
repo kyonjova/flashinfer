@@ -94,6 +94,17 @@ def _sm121_l2_state_bytes_max(device) -> int:
     return max(1, resolve_l2_cache_bytes(device, compute_capability=(12, 1)) // 6)
 
 
+def _sm121_single_window_bytes_max(device) -> int:
+    # A single-window plan allocates one workspace ring slot instead of two,
+    # keeping up to 5/8 of L2 (15 MiB on 24 MiB GB10) resident alongside the
+    # recurrent state and active operands while eliminating cross-window
+    # state reloads.
+    return max(
+        1,
+        (resolve_l2_cache_bytes(device, compute_capability=(12, 1)) * 5) // 8,
+    )
+
+
 def _device_sm_count(device) -> int | None:
     identity = _device_identity(device)
     sm_count = getattr(identity, "sm_count", None)
@@ -121,6 +132,23 @@ def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
         #    amortizes state DRAM traffic across 65-260 tiles on LPDDR5X.
         state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
         sm_count = _device_sm_count(device)
+        single_window_bytes = (
+            tiles_capacity(query.max_tokens, query.max_seqs)
+            * query.heads
+            * WORKSPACE_RECORD_BYTES
+        )
+        is_underfill_v32 = (
+            sm_count is not None
+            and 4 * query.max_seqs * query.heads <= sm_count
+            and query.max_tokens >= _SM121_MIN_TOKENS_PER_SEQ_UNDERFILL * query.max_seqs
+        )
+        single_window_budget = _sm121_single_window_bytes_max(device)
+        if (
+            state_bytes <= _sm121_l2_state_bytes_max(device)
+            and not is_underfill_v32
+            and single_window_bytes <= single_window_budget
+        ):
+            return single_window_budget
         if (
             state_bytes <= _SM121_SMALL_STATE_BYTES_MAX
             and sm_count is not None
@@ -351,7 +379,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.RUNTIME),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     parameters=_tuning_parameters,
 )
 

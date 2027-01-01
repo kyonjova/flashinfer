@@ -15,7 +15,12 @@ from b12x.moe.situ_moe._tuning import (
     SituMoeQuery,
     default_config,
 )
-from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
+from b12x.preparation import (
+    DetectedDevice,
+    DeviceIdentity,
+    PreparationSession,
+    PreparedCall,
+)
 from b12x.preparation._efficiency import AutotuneEffort, autotune_effort
 
 _SM121 = DeviceIdentity(
@@ -97,28 +102,35 @@ def _make_query(
         ("nvfp4", False, 192, (False, 32, True), (False, 16, True)),
         ("nvfp4", False, 256, (False, 32, True), (False, 16, True)),
         ("nvfp4", True, 256, (False, 32, True), (False, 16, True)),
-        # SM121 non-CSF BM=128 prefill promotion for 512 <= M < 2048; boundaries stay BM=64.
-        ("nvfp4", False, 257, (False, 64, True), (False, 64, True)),
-        ("nvfp4", False, 511, (False, 64, True), (False, 64, True)),
-        ("nvfp4", False, 512, (False, 128, True), (False, 64, True)),
+        # SM121 non-CSF route-density BM=32 through R = M*K/E <= 32 (M=512 at E=128, K=8 -> R=32),
+        # promoting to BM=128 once R > 32 (M >= 513 at E=128, K=8).
+        ("nvfp4", False, 257, (False, 32, True), (False, 64, True)),
+        ("nvfp4", False, 511, (False, 32, True), (False, 64, True)),
+        ("nvfp4", False, 512, (False, 32, True), (False, 64, True)),
+        ("nvfp4", False, 513, (False, 128, True), (False, 64, True)),
         ("nvfp4", False, 1024, (False, 128, True), (False, 64, True)),
         ("nvfp4", False, 1536, (False, 128, True), (False, 64, True)),
         ("nvfp4", False, 2047, (False, 128, True), (False, 64, True)),
         ("nvfp4", False, 2048, (False, 128, True), (False, 128, True)),
-        # Inline-CSF keeps BM=64 for 257 <= M < 2048 on SM121 and non-SM121.
+        # Inline-CSF at E=128, K=8 uses BM=32 while R <= 20 (M <= 320), BM=64 through M <= 2048,
+        # and BM=128 above M=2048 on SM121; non-SM121 stays unchanged.
+        ("nvfp4", True, 320, (False, 32, True), (False, 64, True)),
+        ("nvfp4", True, 321, (False, 64, True), (False, 64, True)),
         ("nvfp4", True, 511, (False, 64, True), (False, 64, True)),
         ("nvfp4", True, 512, (False, 64, True), (False, 64, True)),
         ("nvfp4", True, 1024, (False, 64, True), (False, 64, True)),
         ("nvfp4", True, 2047, (False, 64, True), (False, 64, True)),
-        ("nvfp4", True, 2048, (False, 128, True), (False, 128, True)),
-        # MXFP8 preserves M <= 4 decode boundary on SM121, adopts BM=32 in 192..256,
-        # and promotes to BM=128 for M >= 512 on SM121.
+        ("nvfp4", True, 2048, (False, 64, True), (False, 128, True)),
+        ("nvfp4", True, 2049, (False, 128, True), (False, 128, True)),
+        # MXFP8 preserves M <= 4 decode boundary on SM121, uses BM=32 through R <= 32
+        # (M <= 512 at E=128, K=8), and promotes to BM=128 once R > 32.
         ("mxfp8", False, 4, (True, 0, False), (True, 0, False)),
         ("mxfp8", False, 8, (False, 16, True), (False, 16, True)),
         ("mxfp8", False, 16, (False, 16, True), (False, 16, True)),
         ("mxfp8", False, 256, (False, 32, True), (False, 16, True)),
-        ("mxfp8", False, 511, (False, 64, True), (False, 64, True)),
-        ("mxfp8", False, 512, (False, 128, True), (False, 64, True)),
+        ("mxfp8", False, 511, (False, 32, True), (False, 64, True)),
+        ("mxfp8", False, 512, (False, 32, True), (False, 64, True)),
+        ("mxfp8", False, 513, (False, 128, True), (False, 64, True)),
         ("mxfp8", False, 1024, (False, 128, True), (False, 64, True)),
         ("mxfp8", False, 2047, (False, 128, True), (False, 64, True)),
         ("mxfp8", False, 2048, (False, 128, True), (False, 128, True)),
@@ -160,14 +172,17 @@ def test_sm121_defaults_and_non_sm121_invariance(
 @pytest.mark.parametrize(
     "weight_format,has_csf,max_tokens,exp_sm121_bm,exp_other_bm",
     [
-        ("nvfp4", False, 511, 64, 64),
-        ("nvfp4", False, 512, 128, 64),
+        ("nvfp4", False, 511, 32, 64),
+        ("nvfp4", False, 512, 32, 64),
+        ("nvfp4", False, 513, 128, 64),
         ("nvfp4", False, 1024, 128, 64),
         ("nvfp4", False, 2047, 128, 64),
         ("nvfp4", True, 512, 64, 64),
         ("nvfp4", True, 1024, 64, 64),
-        ("mxfp8", False, 511, 64, 64),
-        ("mxfp8", False, 512, 128, 64),
+        ("nvfp4", True, 2048, 64, 128),
+        ("mxfp8", False, 511, 32, 64),
+        ("mxfp8", False, 512, 32, 64),
+        ("mxfp8", False, 513, 128, 64),
         ("mxfp8", False, 1536, 128, 64),
     ],
 )
@@ -335,6 +350,148 @@ def test_default_effort_races_decode_and_all_fitting_tiles(
     for cfg in def_cfgs:
         if not cfg.use_decode_kernel:
             assert cfg.fused_route_sum is (not deterministic_output)
+
+
+@pytest.mark.parametrize(
+    "weight_format,has_csf,e,k,h,inter,m,exp_sm121_bm,exp_other_bm",
+    [
+        # Dense low-E control (E=64, K=6): R=48 at M=512 stays BM=128 on SM121.
+        ("nvfp4", False, 64, 6, 2048, 1024, 512, 128, 64),
+        ("mxfp8", False, 64, 6, 2048, 1024, 512, 128, 64),
+        # 256-expert Flash LatentMoE (K=8): R=16 at M=512, R=32 at M=1024, R=64 at M=2048.
+        ("nvfp4", False, 256, 8, 2048, 1024, 512, 32, 64),
+        ("nvfp4", False, 256, 8, 2048, 1024, 1024, 32, 64),
+        ("nvfp4", False, 256, 8, 2048, 1024, 2048, 128, 128),
+        ("nvfp4", True, 256, 8, 2048, 1024, 512, 32, 64),
+        ("nvfp4", True, 256, 8, 2048, 1024, 1024, 64, 64),
+        ("nvfp4", True, 256, 8, 2048, 1024, 2048, 64, 128),
+        ("mxfp8", False, 256, 8, 2048, 1024, 512, 32, 64),
+        ("mxfp8", False, 256, 8, 2048, 1024, 1024, 32, 64),
+        ("mxfp8", False, 256, 8, 2048, 1024, 2048, 128, 128),
+        # 512-expert K=16 LatentMoE (H=1536, I=768).
+        ("nvfp4", True, 512, 16, 1536, 768, 512, 32, 64),
+        ("nvfp4", True, 512, 16, 1536, 768, 1024, 64, 64),
+        ("nvfp4", True, 512, 16, 1536, 768, 2048, 64, 128),
+        ("nvfp4", True, 512, 16, 1536, 768, 4096, 128, 128),
+        ("mxfp8", False, 512, 16, 1536, 768, 512, 32, 64),
+        ("mxfp8", False, 512, 16, 1536, 768, 1024, 32, 64),
+        ("mxfp8", False, 512, 16, 1536, 768, 2048, 128, 128),
+        # 896-expert K=16 Kimi LatentMoE (H=1024/2048).
+        ("nvfp4", False, 896, 16, 1024, 512, 512, 32, 64),
+        ("nvfp4", False, 896, 16, 1024, 512, 1024, 32, 64),
+        ("nvfp4", False, 896, 16, 1024, 512, 2048, 128, 128),
+        ("nvfp4", True, 896, 16, 1024, 512, 512, 32, 64),
+        ("nvfp4", True, 896, 16, 1024, 512, 1024, 32, 64),
+        ("nvfp4", True, 896, 16, 1024, 512, 2048, 64, 128),
+        ("nvfp4", True, 896, 16, 1024, 512, 4096, 128, 128),
+        ("nvfp4", True, 896, 16, 2048, 1024, 512, 32, 64),
+        ("nvfp4", True, 896, 16, 2048, 1024, 1024, 32, 64),
+        ("nvfp4", True, 896, 16, 2048, 1024, 2048, 64, 128),
+        ("nvfp4", True, 896, 16, 2048, 1024, 4096, 128, 128),
+        ("mxfp8", False, 896, 16, 1024, 512, 512, 32, 64),
+        ("mxfp8", False, 896, 16, 1024, 512, 1024, 32, 64),
+        ("mxfp8", False, 896, 16, 1024, 512, 2048, 128, 128),
+        # Out-of-band guards (E > 896, E < 128, H > 2304) stay on prior SM121 behavior.
+        ("nvfp4", False, 1024, 16, 1024, 512, 512, 128, 64),
+        ("nvfp4", True, 1024, 16, 1024, 512, 2048, 128, 128),
+        ("nvfp4", False, 128, 8, 3072, 1536, 512, 128, 64),
+        ("nvfp4", True, 128, 8, 3072, 1536, 2048, 128, 128),
+        ("mxfp8", False, 128, 8, 3072, 1536, 512, 128, 64),
+    ],
+)
+def test_sm121_route_density_defaults_and_bounds(
+    weight_format: str,
+    has_csf: bool,
+    e: int,
+    k: int,
+    h: int,
+    inter: int,
+    m: int,
+    exp_sm121_bm: int,
+    exp_other_bm: int,
+) -> None:
+    q = _make_query(
+        weight_format=weight_format,
+        has_csf=has_csf,
+        num_experts=e,
+        top_k=k,
+        hidden=h,
+        intermediate=inter,
+        max_tokens=m,
+    )
+    cfg_121 = TUNING.default_config(q, _SM121)
+    assert cfg_121 == SituMoeConfig(
+        use_decode_kernel=False, prefill_tile_m=exp_sm121_bm, fused_route_sum=True
+    )
+    assert TUNING.default_config(q, DetectedDevice(0, _SM121)) == cfg_121
+    TUNING.validate_config(q, cfg_121, _SM121)
+    for dev in (_SM120, _SM103, _SM89, None):
+        assert TUNING.default_config(q, dev) == SituMoeConfig(
+            use_decode_kernel=False, prefill_tile_m=exp_other_bm, fused_route_sum=True
+        )
+
+
+def test_sm121_prefill_tile_m_is_monotonic_in_tokens() -> None:
+    """SM121 prefill_tile_m must never dip as max_tokens grows across any tested geometry."""
+    geometries = (
+        ("nvfp4", False, 64, 6, 2048, 1024),
+        ("nvfp4", False, 128, 8, 2304, 1152),
+        ("nvfp4", True, 128, 8, 2304, 1152),
+        ("mxfp8", False, 128, 8, 2304, 1152),
+        ("nvfp4", False, 256, 8, 2048, 1024),
+        ("nvfp4", True, 256, 8, 2048, 1024),
+        ("mxfp8", False, 256, 8, 2048, 1024),
+        ("nvfp4", True, 512, 16, 1536, 768),
+        ("mxfp8", False, 512, 16, 1536, 768),
+        ("nvfp4", False, 896, 16, 1024, 512),
+        ("nvfp4", True, 896, 16, 1024, 512),
+        ("mxfp8", False, 896, 16, 1024, 512),
+        ("nvfp4", True, 896, 16, 2048, 1024),
+    )
+    tokens_seq = (
+        17,
+        64,
+        128,
+        191,
+        192,
+        256,
+        257,
+        320,
+        321,
+        384,
+        511,
+        512,
+        513,
+        640,
+        1024,
+        1025,
+        1536,
+        2047,
+        2048,
+        2049,
+        4096,
+    )
+    for wfmt, has_csf, e, k, h, inter in geometries:
+        prev_bm = 0
+        for m in tokens_seq:
+            cfg = TUNING.default_config(
+                _make_query(
+                    weight_format=wfmt,
+                    has_csf=has_csf,
+                    num_experts=e,
+                    top_k=k,
+                    hidden=h,
+                    intermediate=inter,
+                    max_tokens=m,
+                ),
+                _SM121,
+            )
+            assert not cfg.use_decode_kernel
+            assert cfg.prefill_tile_m >= prev_bm, (
+                f"non-monotonic BM at {wfmt} csf={has_csf} E={e} K={k} M={m}: "
+                f"{cfg.prefill_tile_m} < {prev_bm}"
+            )
+            prev_bm = cfg.prefill_tile_m
 
 
 def _make_nvfp4_tensors(
@@ -764,3 +921,139 @@ def test_sm121_cudagraph_replay_and_live_autotune(tmp_path) -> None:
                 cfg
                 for _, cfg in TUNING.eligible_plan(plan_tune.query, _SM121).candidates
             ]
+
+
+@_requires_sm121
+@pytest.mark.parametrize(
+    "weight_format,has_csf,tokens,exp_bm,leg_bm",
+    [
+        ("nvfp4", False, 512, 32, 128),
+        ("mxfp8", False, 512, 32, 128),
+        ("nvfp4", True, 2048, 64, 128),
+    ],
+)
+def test_sm121_route_density_default_parity_and_cudagraph(
+    weight_format: str,
+    has_csf: bool,
+    tokens: int,
+    exp_bm: int,
+    leg_bm: int,
+) -> None:
+    """Live SM121 parity and CUDAGraph replay for the route-density BM=32 and CSF BM=64 defaults."""
+    dev = torch.device("cuda:0")
+    e, h, inter, k = 128, 512, 256, 8
+    maker = _make_nvfp4_tensors if weight_format == "nvfp4" else _make_mxfp8_tensors
+    t1 = maker(e, h, inter, tokens, k, dev, seed=1101 + tokens + int(has_csf))
+    t2 = maker(e, h, inter, tokens, k, dev, seed=1151 + tokens + int(has_csf))
+    if has_csf:
+        pytest.importorskip("triton")
+        from b12x._lib.quant.csf_encode import encode_csf_source
+
+        t1["s13"] = situ_moe.prepare_csf_scales(
+            encode_csf_source(t1["s13"], quantization="nvfp4")
+        )
+        t1["s2"] = situ_moe.prepare_csf_scales(
+            encode_csf_source(t1["s2"], quantization="nvfp4")
+        )
+    caps = situ_moe.Caps(
+        device=dev,
+        weight_format=weight_format,
+        hidden=h,
+        intermediate=inter,
+        num_experts=e,
+        top_k=k,
+        max_tokens=tokens,
+        has_csf=has_csf,
+    )
+    plan_def = situ_moe.plan(caps)
+    leg_cfg = SituMoeConfig(
+        use_decode_kernel=False,
+        prefill_tile_m=leg_bm,
+        fused_route_sum=True,
+    )
+    plan_leg = situ_moe.plan(caps, override=leg_cfg)
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+        session.prepare(
+            (
+                plan_def.request(
+                    name="situ_route_def",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+                plan_leg.request(
+                    name="situ_route_leg",
+                    prepare_call=lambda s: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        assert plan_def.selection.config == SituMoeConfig(
+            use_decode_kernel=False,
+            prefill_tile_m=exp_bm,
+            fused_route_sum=True,
+        )
+        assert plan_leg.selection.config == leg_cfg
+
+        sc_def = _poisoned_scratch(plan_def)
+        out_def = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        bd_def = situ_moe.bind(plan_def, scratch=sc_def, output=out_def, **t1)
+        situ_moe.run(bd_def)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_def).all()
+
+        sc_leg = _poisoned_scratch(plan_leg)
+        out_leg = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        situ_moe.run(situ_moe.bind(plan_leg, scratch=sc_leg, output=out_leg, **t1))
+        torch.cuda.synchronize()
+        cos = torch.nn.functional.cosine_similarity(
+            out_def.float().reshape(-1), out_leg.float().reshape(-1), dim=0
+        ).item()
+        assert cos > 0.9999
+        tol = 5e-2 if weight_format == "nvfp4" else 2.5e-1
+        torch.testing.assert_close(out_def, out_leg, atol=tol, rtol=tol)
+
+        # CUDAGraph capture & replay under live-mutated x/ids/weights.
+        capture_stream = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(capture_stream):
+            capture_stream.wait_stream(torch.cuda.current_stream(dev))
+            situ_moe.run(bd_def)
+            capture_stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    situ_moe.run(bd_def)
+                t1["x"].copy_(t2["x"])
+                t1["ids"].copy_(t2["ids"])
+                t1["weights"].copy_(t2["weights"])
+                out_def.fill_(float("nan"))
+                graph.replay()
+                capture_stream.synchronize()
+            finally:
+                graph.reset()
+        assert torch.isfinite(out_def).all()
+        out_eager = torch.full(
+            (tokens, h), float("nan"), dtype=torch.bfloat16, device=dev
+        )
+        situ_moe.run(
+            situ_moe.bind(
+                plan_def,
+                scratch=_poisoned_scratch(plan_def),
+                output=out_eager,
+                x=t2["x"],
+                ids=t2["ids"],
+                weights=t2["weights"],
+                w13=t1["w13"],
+                s13=t1["s13"],
+                g13=t1["g13"],
+                w2=t1["w2"],
+                s2=t1["s2"],
+                g2=t1["g2"],
+            )
+        )
+        torch.cuda.synchronize()
+        cos_g = torch.nn.functional.cosine_similarity(
+            out_def.float().reshape(-1), out_eager.float().reshape(-1), dim=0
+        ).item()
+        assert cos_g > 0.9999

@@ -587,8 +587,8 @@ class SituPrefillNVFP4Kernel:
         mAQ: cute.Tensor,  # [M_act, K//2] u8
         mAS: cute.Tensor,  # [M_act, K//16] u8
         mAOuter: cute.Tensor,  # [M_act] f32
-        mW: cute.Tensor,  # flat u8 view of [E, N, K//2]
-        mS: cute.Tensor,  # flat u8 view of dense [E, N, K//16] OR CSF fixed
+        mW: cute.Tensor,  # contiguous [E, N, K//2] u8
+        mS: cute.Tensor,  # contiguous dense [E, N, K//16] OR CSF fixed [E, SLABS, slab_bytes] u8
         mExc: cute.Tensor,  # [num_exc] u32
         mSlabOffs: cute.Tensor,  # [E * num_slabs + 1] i32
         mG: cute.Tensor,  # [2 * E] f32
@@ -1322,7 +1322,7 @@ class SituPrefillMXFP8Kernel:
         self,
         mAQ: cute.Tensor,  # [M_act, K] u8 (E4M3FN)
         mAS: cute.Tensor,  # [M_act, K//32] u8 (UE8M0)
-        mW: cute.Tensor,  # flat u8 view of [E, N, K]
+        mW: cute.Tensor,  # contiguous [E, N, K] u8
         mS: cute.Tensor,  # [E, N, K//32] u8 (UE8M0)
         mWeights: cute.Tensor,  # [R] f32
         mRows: cute.Tensor,  # [E, capacity] i32

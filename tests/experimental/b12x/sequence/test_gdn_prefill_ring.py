@@ -216,6 +216,87 @@ def test_sm121_fp32_intermediate_preserves_large_state_window_budget() -> None:
     assert [cfg for _, cfg in TUNING.choices(query, sm121)] == [cfg_121]
 
 
+@pytest.mark.parametrize(
+    ("key_heads", "value_heads", "max_seqs", "max_tokens", "expected_w", "expected_v"),
+    [
+        # BF16 v_split=64 plans fitting in <= 15 MiB (5/8 of 24 MiB GB10 L2) use 1 window:
+        (8, 16, 1, 768, 49, 64),
+        (12, 24, 1, 512, 33, 64),
+        (16, 32, 1, 384, 25, 64),
+        (16, 32, 1, 512, 33, 64),
+        (20, 40, 1, 256, 17, 64),
+        (20, 40, 1, 384, 25, 64),
+        (16, 48, 1, 256, 17, 64),
+        (28, 56, 1, 256, 17, 64),
+        (32, 64, 1, 256, 17, 64),
+        (8, 16, 2, 1024, 66, 64),
+        (8, 16, 4, 1024, 68, 64),
+        (16, 32, 2, 512, 34, 64),
+        # Low-occupancy v_split=32 and plans > 15 MiB keep the 9 MiB multi-window budget:
+        (8, 16, 1, 1024, 41, 32),
+        (12, 24, 1, 768, 27, 64),
+        (16, 32, 1, 640, 20, 64),
+        (20, 40, 1, 512, 16, 64),
+        (16, 48, 1, 384, 13, 64),
+    ],
+)
+def test_sm121_single_window_l2_budget_and_fp32_isolation(
+    key_heads: int,
+    value_heads: int,
+    max_seqs: int,
+    max_tokens: int,
+    expected_w: int,
+    expected_v: int,
+) -> None:
+    from b12x.preparation import DetectedDevice
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    det_121 = DetectedDevice(None, sm121, l2_cache_size=24 << 20)
+    query = GdnPrefillQuery(
+        key_heads=key_heads,
+        value_heads=value_heads,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="bfloat16",
+        qk_l2norm=True,
+        checkpoint_export=False,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=2 * max_seqs + 1,
+        null_state_index=0,
+    )
+    cfg = TUNING.default_config(query, sm121)
+    assert cfg.window_tiles == expected_w
+    assert cfg.v_split == expected_v
+    assert TUNING.default_config(query, det_121) == cfg
+    TUNING.validate_config(query, cfg, det_121)
+    assert cfg in {c for _, c in TUNING.choices(query, det_121)}
+
+    # FP32-intermediate GDN retains the 9 MiB SM121 budget on the same shape.
+    fp32_q = GdnPrefillQuery(
+        key_heads=key_heads,
+        value_heads=value_heads,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="float32",
+        qk_l2norm=True,
+        checkpoint_export=False,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=2 * max_seqs + 1,
+        null_state_index=0,
+    )
+    fp32_cfg = TUNING.default_config(fp32_q, det_121)
+    assert fp32_cfg.window_tiles == default_window_tiles(
+        value_heads,
+        max_tokens,
+        max_seqs,
+        window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+    )
+
+
 @pytest.mark.parametrize("max_seqs", [1, 16])
 @pytest.mark.parametrize("autotune_effort", ["off", "default", "audit"])
 def test_sm121_parameter_space_keeps_both_l2_and_amortized_windows_reachable(

@@ -183,7 +183,7 @@ def test_kda_caps_and_query_contract_do_not_gain_gdn_policy():
         kda_tuning.TUNING.query_schema_version,
         kda_tuning.TUNING.config_schema_version,
         kda_tuning.TUNING.candidate_contract_version,
-    ) == (22, 22, 4)
+    ) == (22, 22, 5)
 
 
 @pytest.mark.parametrize("policy", ("auto", "sequential_k1"))

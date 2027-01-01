@@ -356,7 +356,7 @@ def test_gdp_prefill_window_tiles_ladder_filters_smem_illegal_windows() -> None:
 def test_kda_prefill_includes_9mib_window_candidate_on_all_devices(
     device: DeviceIdentity | None,
 ) -> None:
-    assert KDA_PREFILL_TUNING.candidate_contract_version == 4
+    assert KDA_PREFILL_TUNING.candidate_contract_version == 5
     # heads=24, max_tokens=4096, max_seqs=1 -> 9 MiB window is 27 tiles, which is
     # neither a power of two nor equal to capacity (257) or the 36 MiB default (111).
     base_query = _kda_prefill_query(heads=24, max_tokens=4096, max_seqs=1)

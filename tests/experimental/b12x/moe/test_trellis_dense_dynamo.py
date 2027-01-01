@@ -504,7 +504,7 @@ def test_eager_arguments_are_unchanged_and_low_level_compile_fails_closed(
             torch._dynamo.export(direct)(case.x)
 
 
-def test_unbacked_plan_handle_traces() -> None:
+def test_unbacked_plan_handle_traces(monkeypatch: pytest.MonkeyPatch) -> None:
     unbacked_sources = (
         r".*\.(?:[A-Za-z0-9_]*handle|launch_order|"
         r"(?:[A-Za-z0-9_]*handles|plans|quantizers)\[\d+\])$"
@@ -516,9 +516,17 @@ def test_unbacked_plan_handle_traces() -> None:
         captured.append(graph_module.code)
         return graph_module
 
+    # Use CPU FakeTensors so AOTAutograd's _apply_mutations copy_ epilogue runs
+    # on CPU-only PyTorch builds that are not linked with CUDA support.
+    monkeypatch.setattr(
+        trellis_api,
+        "require_prepared",
+        lambda plan, _component, _device=None: plan._prepared.state,
+    )
+    torch._dynamo.reset()
     backend = aot_autograd(fw_compiler=fw_compiler)
     with FakeTensorMode(allow_non_fake_inputs=True):
-        case = _prepared_case()
+        case = _prepared_case(device="cpu")
         holder = _PlanHolder(case.plan)
 
         def forward(

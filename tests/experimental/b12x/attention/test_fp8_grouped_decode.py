@@ -1220,6 +1220,15 @@ def test_fp8_grouped_decode_max_heads_h14_topk2048_cuda_graph_parity() -> None:
 
 
 def test_grouped_helper_bounds_and_cta_sizing() -> None:
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+        _FP8GroupBuildKernel,
+        _GROUPED_SPLIT_MIN_Q_CNT,
+        _MAX_SPLITS,
+        _MAX_SPLITS_GROUPED,
+        _MERGE_MAX_SPLITS,
+        fp8_grouped_decode_scratch_shapes,
+    )
+
     assert fp8_grouped_decode_carry_slots(1) == 1
     assert fp8_grouped_decode_carry_slots(16) == 16
     assert fp8_grouped_decode_carry_slots(128) == 16
@@ -1228,4 +1237,131 @@ def test_grouped_helper_bounds_and_cta_sizing() -> None:
     )
     assert (
         fp8_grouped_decode_num_ctas(max_q_rows=4, device="cpu", available_sms=48) == 48
+    )
+    assert _MAX_SPLITS == 24
+    assert _MAX_SPLITS_GROUPED == 48
+    assert _GROUPED_SPLIT_MIN_Q_CNT == 4
+    assert _MAX_SPLITS <= _MAX_SPLITS_GROUPED <= _MERGE_MAX_SPLITS == 64
+
+    # Scratch sizing stays unchanged for single-row and multi-row decode.
+    carry_1, counts_1, _ = fp8_grouped_decode_scratch_shapes(
+        max_q_rows=1, topk=2048, num_ctas=24
+    )
+    assert carry_1[0] == (24 * 1 * 3584,)
+    assert counts_1[0] == (24,)
+
+    kernel = _FP8GroupBuildKernel(carry_slots=8)
+    assert kernel.max_splits == 24
+    assert kernel.grouped_max_splits == 48
+    assert kernel.grouped_min_q_cnt == 4
+
+    with pytest.raises(ValueError, match="grouped_max_splits"):
+        _FP8GroupBuildKernel(carry_slots=8, max_splits=24, grouped_max_splits=65)
+    with pytest.raises(ValueError, match="grouped_max_splits"):
+        _FP8GroupBuildKernel(carry_slots=8, max_splits=24, grouped_max_splits=16)
+    with pytest.raises(ValueError, match="max_splits"):
+        _FP8GroupBuildKernel(carry_slots=8, max_splits=0)
+    with pytest.raises(ValueError, match="grouped_min_q_cnt"):
+        _FP8GroupBuildKernel(carry_slots=8, grouped_min_q_cnt=0)
+
+
+def test_fp8_grouped_decode_dynamic_grouped_splits_and_single_query_guard() -> None:
+    """Verify grouped W>=4 long-context decode unlocks up to 48 splits while W=1 stays <= 24."""
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+        fp8_grouped_decode_scratch_shapes,
+    )
+
+    device = require_b12x()
+    num_heads, width_pages, topk = 12, 1536, 2048  # 98,304 tokens = 48 * 32 pages
+    q_rows = 8
+    num_ctas = fp8_grouped_decode_num_ctas(max_q_rows=q_rows, device=device)
+    carry_spec, counts_spec, meta_spec = fp8_grouped_decode_scratch_shapes(
+        max_q_rows=q_rows, topk=topk, num_ctas=num_ctas
+    )
+    carry_pairs = torch.empty(carry_spec[0], dtype=carry_spec[1], device=device)
+    split_counts = torch.empty(counts_spec[0], dtype=counts_spec[1], device=device)
+    group_meta = torch.empty(meta_spec[0], dtype=meta_spec[1], device=device)
+
+    prob = _make_fp8_problem(
+        num_requests=1,
+        request_ids=[0] * q_rows,
+        seqlens=[width_pages * _PAGE_SIZE - 3 * i for i in range(q_rows)],
+        num_heads=num_heads,
+        width_pages=width_pages,
+        device=device,
+        seed=701,
+    )
+    out_indices = torch.empty((q_rows, topk), dtype=torch.int32, device=device)
+    out_scores = torch.empty((q_rows, topk), dtype=torch.float32, device=device)
+
+    # 1. Grouped B=1, W=8 (max_q_cnt=8 >= 4) selects up to min(num_ctas, 48) splits.
+    run_fp8_grouped_decode(
+        q_bytes=prob["q_fp8"].view(torch.uint8),
+        weights=prob["weights"],
+        index_k_cache=prob["index_k_cache"],
+        page_table=prob["page_table"],
+        request_ids=prob["request_ids"],
+        seqlens=prob["seqlens"],
+        active_width=None,
+        topk=topk,
+        out_indices=out_indices,
+        out_scores=out_scores,
+        carry_pairs=carry_pairs,
+        split_counts=split_counts,
+        group_meta=group_meta,
+        num_ctas=num_ctas,
+    )
+    torch.cuda.synchronize(device)
+    assert int(group_meta[0].item()) == 1
+    assert int(group_meta[1].item()) == min(num_ctas, 48)
+    _assert_grouped_matches_reference(
+        q_fp8=prob["q_fp8"],
+        weights=prob["weights"],
+        index_k_cache=prob["index_k_cache"],
+        page_table=prob["page_table"],
+        request_ids=prob["request_ids"],
+        seqlens=prob["seqlens"],
+        out_indices=out_indices,
+        out_scores=out_scores,
+        topk=topk,
+    )
+
+    # 2. Shrinking the same 8-row allocation dynamically to B=1, W=1 keeps splits <= 24.
+    rids_w1 = torch.tensor([0] + [-1] * (q_rows - 1), dtype=torch.int32, device=device)
+    sl_w1 = torch.tensor(
+        [width_pages * _PAGE_SIZE] + [0] * (q_rows - 1),
+        dtype=torch.int32,
+        device=device,
+    )
+    out_indices.fill_(-999)
+    out_scores.fill_(float("nan"))
+    run_fp8_grouped_decode(
+        q_bytes=prob["q_fp8"].view(torch.uint8),
+        weights=prob["weights"],
+        index_k_cache=prob["index_k_cache"],
+        page_table=prob["page_table"],
+        request_ids=rids_w1,
+        seqlens=sl_w1,
+        active_width=None,
+        topk=topk,
+        out_indices=out_indices,
+        out_scores=out_scores,
+        carry_pairs=carry_pairs,
+        split_counts=split_counts,
+        group_meta=group_meta,
+        num_ctas=num_ctas,
+    )
+    torch.cuda.synchronize(device)
+    assert int(group_meta[0].item()) == 1
+    assert int(group_meta[1].item()) == min(num_ctas, 24)
+    _assert_grouped_matches_reference(
+        q_fp8=prob["q_fp8"],
+        weights=prob["weights"],
+        index_k_cache=prob["index_k_cache"],
+        page_table=prob["page_table"],
+        request_ids=rids_w1,
+        seqlens=sl_w1,
+        out_indices=out_indices,
+        out_scores=out_scores,
+        topk=topk,
     )

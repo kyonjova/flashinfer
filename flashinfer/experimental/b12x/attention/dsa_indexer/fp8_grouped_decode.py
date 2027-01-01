@@ -68,6 +68,9 @@ _STEP_TOKENS = _PAGES_PER_STEP * _PAGE_SIZE
 _TOPK_MAX = 2048
 _MAX_HEADS = 14
 _MAX_SPLITS = 24
+_MAX_SPLITS_GROUPED = 48
+_GROUPED_SPLIT_MIN_Q_CNT = 4
+_MERGE_MAX_SPLITS = 64
 _MERGE_SMEM_CAP = 3072
 _BUILD_SMEM_GROUPS = 512
 # Per-group descriptor layout in group_meta (after 2 header words):
@@ -764,9 +767,30 @@ def _issue_4page_step_range(
 class _FP8GroupBuildKernel:
     """Group query rows by request_id (<= carry_slots per tile) and choose split-K."""
 
-    def __init__(self, carry_slots: int, max_splits: int = _MAX_SPLITS):
+    def __init__(
+        self,
+        carry_slots: int,
+        max_splits: int = _MAX_SPLITS,
+        grouped_max_splits: int = _MAX_SPLITS_GROUPED,
+        grouped_min_q_cnt: int = _GROUPED_SPLIT_MIN_Q_CNT,
+    ):
         self.carry_slots = int(carry_slots)
         self.max_splits = int(max_splits)
+        self.grouped_max_splits = int(grouped_max_splits)
+        self.grouped_min_q_cnt = int(grouped_min_q_cnt)
+        if not (1 <= self.max_splits <= _MERGE_MAX_SPLITS):
+            raise ValueError(
+                f"max_splits must be in [1, {_MERGE_MAX_SPLITS}], got {self.max_splits}"
+            )
+        if not (self.max_splits <= self.grouped_max_splits <= _MERGE_MAX_SPLITS):
+            raise ValueError(
+                f"grouped_max_splits must be in [{self.max_splits}, {_MERGE_MAX_SPLITS}], "
+                f"got {self.grouped_max_splits}"
+            )
+        if self.grouped_min_q_cnt < 1:
+            raise ValueError(
+                f"grouped_min_q_cnt must be >= 1, got {self.grouped_min_q_cnt}"
+            )
 
     @cute.jit
     def __call__(
@@ -984,12 +1008,16 @@ class _FP8GroupBuildKernel:
             cute.arch.sync_threads()
             chunk_base += Int32(smem_groups)
 
-        # Parallel flush of buffered group descriptors [0..smem_lim).
+        # Parallel flush of buffered group descriptors [0..smem_lim) and
+        # per-lane max query-count scan across active groups.
         smem_lim = num_groups if num_groups < Int32(smem_groups) else Int32(smem_groups)
+        local_max_q_cnt = Int32(0)
         g = tx
         while g < smem_lim:
             g_off = Int32(2) + g * Int32(_GROUP_STRIDE)
             cnt_g = Int32(s_q_cnt[g])
+            if cnt_g > local_max_q_cnt:
+                local_max_q_cnt = cnt_g
             group_meta[g_off] = Int32(s_req_id[g])
             group_meta[g_off + Int32(1)] = cnt_g
             ql = Int32(0)
@@ -999,21 +1027,35 @@ class _FP8GroupBuildKernel:
                 )
                 ql += Int32(1)
             g += Int32(32)
+        if num_groups > Int32(smem_groups):
+            g = Int32(smem_groups) + tx
+            while g < num_groups:
+                g_off = Int32(2) + g * Int32(_GROUP_STRIDE)
+                cnt_g = Int32(group_meta[g_off + Int32(1)])
+                if cnt_g > local_max_q_cnt:
+                    local_max_q_cnt = cnt_g
+                g += Int32(32)
 
-        # Warp max-reduction for global_max_len.
+        # Warp max-reductions for global_max_len and global_max_q_cnt.
         for delta in cutlass.range_constexpr(5):
             other = cute.arch.shuffle_sync_down(local_max_len, offset=1 << delta)
             if other > local_max_len:
                 local_max_len = other
+            other_q = cute.arch.shuffle_sync_down(local_max_q_cnt, offset=1 << delta)
+            if other_q > local_max_q_cnt:
+                local_max_q_cnt = other_q
 
         if tx == Int32(0):
             global_max_len = local_max_len
             max_pages = (global_max_len + Int32(_PAGE_SIZE - 1)) // Int32(_PAGE_SIZE)
+            eff_max_splits = Int32(self.max_splits)
+            if local_max_q_cnt >= Int32(self.grouped_min_q_cnt):
+                eff_max_splits = Int32(self.grouped_max_splits)
             splits = Int32(1)
             if num_groups > Int32(0) and max_pages > Int32(8):
                 splits = num_ctas // num_groups
-                if splits > Int32(self.max_splits):
-                    splits = Int32(self.max_splits)
+                if splits > eff_max_splits:
+                    splits = eff_max_splits
                 # Keep at least 32 pages (2048 tokens) per split so merge volume stays bounded.
                 max_by_pages = (max_pages + Int32(31)) // Int32(32)
                 if splits > max_by_pages:
@@ -1845,10 +1887,10 @@ class _FP8GroupedMergeKernel:
             Int32, cute.make_layout((_WARPS,)), byte_alignment=16
         )
         s_counts = smem.allocate_tensor(
-            Int32, cute.make_layout((64,)), byte_alignment=16
+            Int32, cute.make_layout((_MERGE_MAX_SPLITS,)), byte_alignment=16
         )
         s_offsets = smem.allocate_tensor(
-            Int32, cute.make_layout((65,)), byte_alignment=16
+            Int32, cute.make_layout((_MERGE_MAX_SPLITS + 1,)), byte_alignment=16
         )
         s_ctrl = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
 
@@ -2638,9 +2680,21 @@ def run_fp8_grouped_decode(
 
         build_spec = KernelCompileSpec.from_key(
             "attention.dsa_indexer.fp8_grouped_build",
-            3,
-            (eff_slots, _MAX_SPLITS, _BUILD_SMEM_GROUPS),
-            labels=("carry_slots", "max_splits", "smem_groups"),
+            4,
+            (
+                eff_slots,
+                _MAX_SPLITS,
+                _MAX_SPLITS_GROUPED,
+                _GROUPED_SPLIT_MIN_Q_CNT,
+                _BUILD_SMEM_GROUPS,
+            ),
+            labels=(
+                "carry_slots",
+                "max_splits",
+                "grouped_max_splits",
+                "grouped_min_q_cnt",
+                "smem_groups",
+            ),
         )
         score_spec = KernelCompileSpec.from_key(
             "attention.dsa_indexer.fp8_grouped_score",

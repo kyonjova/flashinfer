@@ -44,7 +44,7 @@ from ._tuning import (
 )
 from .api import Binding, Caps
 
-_COMPILE_VERSION = 7
+_COMPILE_VERSION = 8
 
 _NVFP4_WEIGHT_DTYPES = tuple(
     d for d in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)) if d is not None
@@ -343,8 +343,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                     _fake_operand(cutlass.Uint8, 2, 16),
                     _fake_operand(cutlass.Uint8, 2, 8),
                     _fake_operand(cutlass.Float32, 1, 4),
-                    _fake_operand(cutlass.Uint8, 1, 16),
-                    _fake_operand(cutlass.Uint8, 1, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
                     _fake_operand(cutlass.Uint32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Float32, 1, 4),
@@ -377,8 +377,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                     _fake_operand(cutlass.Uint8, 2, 16),
                     _fake_operand(cutlass.Uint8, 2, 8),
                     _fake_operand(cutlass.Float32, 1, 4),
-                    _fake_operand(cutlass.Uint8, 1, 16),
-                    _fake_operand(cutlass.Uint8, 1, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
                     _fake_operand(cutlass.Uint32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Float32, 1, 4),
@@ -409,7 +409,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 fc1_args = (
                     _fake_operand(cutlass.Uint8, 2, 16),
                     _fake_operand(cutlass.Uint8, 2, 8),
-                    _fake_operand(cutlass.Uint8, 1, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
                     _fake_operand(cutlass.Uint8, 3, 8),
                     _fake_operand(cutlass.Float32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
@@ -438,7 +438,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 fc2_args = (
                     _fake_operand(cutlass.Uint8, 2, 16),
                     _fake_operand(cutlass.Uint8, 2, 8),
-                    _fake_operand(cutlass.Uint8, 1, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
                     _fake_operand(cutlass.Uint8, 3, 8),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
@@ -551,8 +551,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                     _fake_operand(cutlass.Uint8, 2, 16),
                     _fake_operand(cutlass.Uint8, 2, 8),
                     _fake_operand(cutlass.Float32, 1, 4),
-                    _fake_operand(cutlass.Uint8, 1, 16),
-                    _fake_operand(cutlass.Uint8, 1, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
                     _fake_operand(cutlass.Uint32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Float32, 1, 4),
@@ -604,7 +604,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 prefill_args = (
                     _fake_operand(cutlass.Uint8, 2, 16),
                     _fake_operand(cutlass.Uint8, 2, 8),
-                    _fake_operand(cutlass.Uint8, 1, 16),
+                    _fake_operand(cutlass.Uint8, 3, 16),
                     _fake_operand(cutlass.Uint8, 3, 8),
                     _fake_operand(cutlass.Float32, 1, 4),
                     _fake_operand(cutlass.Int32, 2, 4),
@@ -830,8 +830,11 @@ class PreparedSituMoe:
         route_out = None if cfg.fused_route_sum else sv["route_out"][:r]
         fc2_out = output if cfg.fused_route_sum else route_out
 
-        w13_flat = w13.view(torch.uint8).reshape(-1)
-        w2_flat = w2.view(torch.uint8).reshape(-1)
+        # Keep natural 3D [E, N, K] / [E, slabs, slab_bytes] rank so each dynamic
+        # shape dimension stays well below CuTeDSL's 32-bit memref descriptor limit
+        # even when E * N * K exceeds 2^31 - 1 elements (strides are 64-bit).
+        w13_u8 = w13.view(torch.uint8)
+        w2_u8 = w2.view(torch.uint8)
 
         retained: list[torch.Tensor] = [
             arena,
@@ -840,8 +843,8 @@ class PreparedSituMoe:
             inter,
             aq2,
             as2,
-            w13_flat,
-            w2_flat,
+            w13_u8,
+            w2_u8,
         ]
         if route_out is not None:
             retained.append(route_out)
@@ -852,8 +855,8 @@ class PreparedSituMoe:
         op_inter = _kernel_operand(inter, cutlass.BFloat16, 16)
         op_aq2 = _kernel_operand(aq2, cutlass.Uint8, 16)
         op_as2 = _kernel_operand(as2, cutlass.Uint8, 8)
-        op_w13 = _kernel_operand(w13_flat, cutlass.Uint8, 16)
-        op_w2 = _kernel_operand(w2_flat, cutlass.Uint8, 16)
+        op_w13 = _kernel_operand(w13_u8, cutlass.Uint8, 16)
+        op_w2 = _kernel_operand(w2_u8, cutlass.Uint8, 16)
         op_ids = _kernel_operand(ids_flat, cutlass.Int32, 4)
         op_weights = _kernel_operand(weights_flat, cutlass.Float32, 4)
         op_fc2_out = _kernel_operand(fc2_out, cutlass.BFloat16, 16)
@@ -862,16 +865,16 @@ class PreparedSituMoe:
         if is_nvfp4:
             aouter1 = sv["aouter1"][:m]
             aouter2 = sv["aouter2"][:r]
-            s13_flat = s13.view(torch.uint8).reshape(-1)
-            s2_flat = s2.view(torch.uint8).reshape(-1)
+            s13_u8 = s13.view(torch.uint8)
+            s2_u8 = s2.view(torch.uint8)
             g13_flat = g13.reshape(-1)
             g2_flat = g2.reshape(-1)
-            retained.extend([aouter1, aouter2, s13_flat, s2_flat, g13_flat, g2_flat])
+            retained.extend([aouter1, aouter2, s13_u8, s2_u8, g13_flat, g2_flat])
 
             op_aouter1 = _kernel_operand(aouter1, cutlass.Float32, 4)
             op_aouter2 = _kernel_operand(aouter2, cutlass.Float32, 4)
-            op_s13 = _kernel_operand(s13_flat, cutlass.Uint8, 16)
-            op_s2 = _kernel_operand(s2_flat, cutlass.Uint8, 16)
+            op_s13 = _kernel_operand(s13_u8, cutlass.Uint8, 16)
+            op_s2 = _kernel_operand(s2_u8, cutlass.Uint8, 16)
             op_g13 = _kernel_operand(g13_flat, cutlass.Float32, 4)
             op_g2 = _kernel_operand(g2_flat, cutlass.Float32, 4)
             exc1 = s13_exc if q.has_csf and s13_exc.numel() > 0 else self.dummy_u32

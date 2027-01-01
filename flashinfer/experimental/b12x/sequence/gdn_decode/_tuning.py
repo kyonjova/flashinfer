@@ -172,6 +172,41 @@ _SM121_RECOVERY_BLOCK_V16_MIN_HEADS = 4
 _SM121_RECOVERY_BLOCK_V16_MAX_HEADS = 128
 _SM121_RECOVERY_BLOCK_V16_MAX_SEQS = 128
 _SM121_RECOVERY_BLOCK_V16_MAX_SEQ_HEADS = 4096
+_SM121_EVICT_STATE_MIN_ACTIVE_BYTES = 12 * (1 << 20)
+_GDN_STATE_ELEMS_PER_HEAD = 128 * 128
+
+
+def _device_identity(device) -> DeviceIdentity | None:
+    if device is None:
+        return None
+    if isinstance(device, DeviceIdentity):
+        return device
+    return getattr(device, "identity", None)
+
+
+def _active_state_bytes(query: GdnQuery) -> int:
+    elem_bytes = 4 if query.state_dtype == "float32" else 2
+    return query.max_seqs * query.value_heads * _GDN_STATE_ELEMS_PER_HEAD * elem_bytes
+
+
+def _use_sm121_evict_state(
+    query: GdnQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    # On SM121 (GB10, 24 MiB L2, 273 GB/s LPDDR5X), single-token non-recovery
+    # decode whose active recurrent state reaches >= 12 MiB (half of L2)
+    # evicts resident linear/attention weights under write-back allocation.
+    # Streaming state loads/stores with L2::evict_first / .cs preserves L2
+    # residency with bit-exact outputs across both Triton KDA and CuTeDSL
+    # scalar-GDN decode.
+    identity = _device_identity(device)
+    return (
+        identity is not None
+        and identity.compute_capability == (12, 1)
+        and not (query.is_kda and query.recover_speculative_state)
+        and query.state_index_columns == 1
+        and _active_state_bytes(query) >= _SM121_EVICT_STATE_MIN_ACTIVE_BYTES
+    )
 
 
 def _use_sm121_recovery_block_v16(
@@ -186,9 +221,10 @@ def _use_sm121_recovery_block_v16(
     # _recovery._Verify/_Commit (run_kda/run_kda_commit); prepare_kda_fused_verify
     # intentionally retains 4-CTA clusters (block_v=32). Wider windows and
     # Triton KDA keep block_v=32.
+    identity = _device_identity(device)
     return (
-        device is not None
-        and device.compute_capability == (12, 1)
+        identity is not None
+        and identity.compute_capability == (12, 1)
         and query.recover_speculative_state
         and query.is_kda
         and 1 <= query.state_index_columns <= _SM121_RECOVERY_BLOCK_V16_MAX_COLUMNS
@@ -207,10 +243,11 @@ def _default_config(
 ) -> GdnConfig:
     backend = _backend(query)
     recurrent_block_v = 16 if _use_sm121_recovery_block_v16(query, device) else 32
+    evict_state = _use_sm121_evict_state(query, device)
     return GdnConfig(
         backend=backend,
         recurrent_block_v=recurrent_block_v,
-        evict_state=False,
+        evict_state=evict_state,
     )
 
 

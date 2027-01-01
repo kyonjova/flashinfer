@@ -101,6 +101,7 @@ from ._fused_router_topk_tuning import (
     TUNING,
     _dsmem_env_disabled,
     _dsmem_sm121_shape_eligible,
+    _sm121_auto_dsmem_split_k,
     _fused_router_dsmem_smem_bytes,
     _fused_router_topk_compile_key,
     _select_warps,
@@ -1780,10 +1781,15 @@ def compile_fused_router_topk(
             )
             eff_use_dsmem = True
         else:
-            cand_sk = fused_router_topk_split_k(
-                hidden, experts, sm_count, allow_dsmem=True
-            )
-            if _fused_router_auto_dsmem(
+            if get_sm_version(ordinal) == 121:
+                cand_sk = _sm121_auto_dsmem_split_k(
+                    hidden, experts, max_rows, sm_count, warps=warps
+                )
+            else:
+                cand_sk = fused_router_topk_split_k(
+                    hidden, experts, sm_count, allow_dsmem=True
+                )
+            if cand_sk is not None and _fused_router_auto_dsmem(
                 ordinal, hidden, experts, max_rows, cand_sk, warps=warps
             ):
                 eff_split_k = cand_sk

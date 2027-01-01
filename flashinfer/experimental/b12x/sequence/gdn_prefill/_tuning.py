@@ -15,6 +15,10 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    resolve_l2_cache_bytes,
+)
 from .._shared.delta_prefill.config import (
     PrefillConfig,
     sm120_prefill_geometry,
@@ -118,7 +122,7 @@ class GdnPrefillConfig(PrefillConfig):
 
 # Maximum active FP32 recurrent-state bytes that still fit alongside two 9 MiB
 # pipeline windows (~18 MiB) and operand headroom inside GB10's 24 MiB L2 cache.
-_SM121_L2_STATE_BUDGET = 4 << 20
+_SM121_L2_STATE_BUDGET = DEFAULT_SM121_L2_CACHE_BYTES // 6
 # Window budget once active FP32 recurrent state exceeds GB10's 24 MiB L2
 # headroom, capping double-buffered workspace scratch at <= 224 MiB while
 # amortizing cross-window FP32 state reloads over GB10's 273 GB/s LPDDR5X bus.
@@ -127,6 +131,35 @@ _SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
 # single-CTA-per-SM 4-stage pipelining to amortize CTA launch and prologue cost.
 _SM121_LOW_OCC_V_SPLIT_MIN_TOKENS_PER_SEQ = 1024
 _SM121_SINGLE_CTA_STAGES4_MIN_TOKENS_PER_SEQ = 2048
+
+
+def _device_identity(device):
+    if device is None:
+        return None
+    return getattr(device, "identity", device)
+
+
+def _device_sm_count(device) -> int | None:
+    identity = _device_identity(device)
+    sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+        return None
+    return sm_count
+
+
+def _sm121_l2_state_budget(device) -> int:
+    return max(1, resolve_l2_cache_bytes(device, compute_capability=(12, 1)) // 6)
+
+
+def _sm121_single_window_bytes_max(device) -> int:
+    # A single-window plan allocates one workspace ring slot instead of two,
+    # keeping up to 5/8 of L2 (15 MiB on 24 MiB GB10) resident alongside the
+    # recurrent state and active operands while eliminating cross-window
+    # state reloads.
+    return max(
+        1,
+        (resolve_l2_cache_bytes(device, compute_capability=(12, 1)) * 5) // 8,
+    )
 
 
 def _recurrent_state_bytes(query: GdnPrefillQuery) -> int:
@@ -140,14 +173,29 @@ def _recurrent_state_bytes(query: GdnPrefillQuery) -> int:
 
 
 def _window_bytes_budget(query: GdnPrefillQuery, device) -> int:
-    if device is not None and device.compute_capability == (12, 1):
+    identity = _device_identity(device)
+    if getattr(identity, "compute_capability", None) == (12, 1):
         # GB10 (SM121) has a 24 MiB L2 cache; two 9 MiB pipeline windows (~18 MiB)
         # stay L2-resident alongside the FP32 recurrent states while the active
-        # states fit within _SM121_L2_STATE_BUDGET. Once recurrent state exceeds
-        # that headroom, every window boundary spills and reloads state from DRAM,
-        # so the 112 MiB budget amortizes state reloads across fewer windows for
-        # BF16-intermediate plans while keeping FP32-intermediate defaults unchanged.
-        if _recurrent_state_bytes(query) <= _SM121_L2_STATE_BUDGET:
+        # states fit within L2/6 (4 MiB on GB10). When the entire plan fits in a
+        # single workspace window of at most 5/8 of L2 (15 MiB on GB10) under
+        # BF16-intermediate v_split=64, allocating one ring slot avoids both the
+        # second slot and cross-window state reloads. Once recurrent state exceeds
+        # L2/6 headroom, the 112 MiB budget amortizes state reloads across fewer
+        # windows for BF16-intermediate plans while keeping FP32 defaults unchanged.
+        if _recurrent_state_bytes(query) <= _sm121_l2_state_budget(device):
+            if (
+                query.intermediate_dtype == "bfloat16"
+                and _default_v_split(query, device) == 64
+            ):
+                single_window_bytes = (
+                    tiles_capacity(query.max_tokens, query.max_seqs)
+                    * int(query.heads)
+                    * WORKSPACE_RECORD_BYTES
+                )
+                single_window_budget = _sm121_single_window_bytes_max(device)
+                if single_window_bytes <= single_window_budget:
+                    return single_window_budget
             return SM121_WINDOW_BYTES_BUDGET
         if query.intermediate_dtype == "bfloat16":
             return _SM121_LARGE_WINDOW_BYTES_BUDGET
@@ -155,11 +203,13 @@ def _window_bytes_budget(query: GdnPrefillQuery, device) -> int:
 
 
 def _default_v_split(query: GdnPrefillQuery, device) -> int:
+    identity = _device_identity(device)
+    sm_count = _device_sm_count(device)
     if (
-        device is not None
-        and device.compute_capability == (12, 1)
+        getattr(identity, "compute_capability", None) == (12, 1)
+        and sm_count is not None
         and query.intermediate_dtype == "bfloat16"
-        and 2 * int(query.max_seqs) * int(query.heads) <= int(device.sm_count)
+        and 2 * int(query.max_seqs) * int(query.heads) <= sm_count
         and int(query.max_tokens)
         >= _SM121_LOW_OCC_V_SPLIT_MIN_TOKENS_PER_SEQ * int(query.max_seqs)
     ):
@@ -172,11 +222,13 @@ def _default_v_split(query: GdnPrefillQuery, device) -> int:
 
 
 def _default_stages(query: GdnPrefillQuery, device) -> int:
+    identity = _device_identity(device)
+    sm_count = _device_sm_count(device)
     if (
-        device is not None
-        and device.compute_capability == (12, 1)
+        getattr(identity, "compute_capability", None) == (12, 1)
+        and sm_count is not None
         and query.intermediate_dtype == "bfloat16"
-        and 4 * int(query.max_seqs) * int(query.heads) <= int(device.sm_count)
+        and 4 * int(query.max_seqs) * int(query.heads) <= sm_count
         and int(query.max_tokens)
         >= _SM121_SINGLE_CTA_STAGES4_MIN_TOKENS_PER_SEQ * int(query.max_seqs)
     ):
@@ -188,12 +240,12 @@ def _default_stages(query: GdnPrefillQuery, device) -> int:
 
 
 def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
+    identity = _device_identity(device)
     if (
-        device is not None
-        and device.compute_capability == (12, 0)
+        getattr(identity, "compute_capability", None) == (12, 0)
         and query.intermediate_dtype == "bfloat16"
     ):
-        v_split, stages = sm120_prefill_geometry(query, device, is_gdn=True)
+        v_split, stages = sm120_prefill_geometry(query, identity, is_gdn=True)
     else:
         v_split = _default_v_split(query, device)
         stages = _default_stages(query, device)
@@ -329,7 +381,7 @@ def _tuning_parameters(query: GdnPrefillQuery, device):
         -(-capacity // 4),
         l2_default,
     }
-    if device is not None and device.compute_capability == (12, 1):
+    if getattr(_device_identity(device), "compute_capability", None) == (12, 1):
         # Keep the 9 MiB L2-resident, 36 MiB baseline, and 112 MiB large-state
         # windows reachable in the default SM121 search space so autotuning can
         # select the best fit for the live sequence count and scratch budget.
@@ -449,7 +501,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"algorithm": "sequential"}),
         ),
     ),
-    candidate_contract_version=5,
+    candidate_contract_version=6,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )

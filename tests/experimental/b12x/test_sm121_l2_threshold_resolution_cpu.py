@@ -621,3 +621,66 @@ def test_plan_memory_requirements_uses_detected_device_l2_scope(
         assert all(cfg == result.selections["kda"].config for cfg in seen_configs)
         assert kda_tuning._window_bytes_budget(q_kda, dev) == expected_budget
         assert seen_configs[0] == kda_tuning.TUNING.default_config(q_kda, dev)
+
+
+def test_gdn_prefill_sm121_detected_device_l2_resolution() -> None:
+    """gdn_prefill accepts DetectedDevice and scales SM121 state and single-window L2 budgets."""
+    from b12x.sequence.gdn_prefill import _tuning as gdn_tuning
+
+    dev_12m = DetectedDevice(None, _SM121_48, l2_cache_size=12 * _MIB)
+    dev_24m = DetectedDevice(None, _SM121_48, l2_cache_size=24 * _MIB)
+    dev_48m = DetectedDevice(None, _SM121_48, l2_cache_size=48 * _MIB)
+    dev_sm120 = DetectedDevice(None, _SM120_170, l2_cache_size=96 * _MIB)
+
+    # Single-window boundary: V=32, K=16, S=1, T=512 -> single_window_bytes = 14.18 MiB.
+    # - 12 MiB SM121 (5/8 L2 = 7.5 MiB) -> 9 MiB multi-window (w=20)
+    # - 24 MiB SM121 (5/8 L2 = 15 MiB) -> single-window (w=33)
+    q_sw = gdn_tuning.GdnPrefillQuery(
+        key_heads=16,
+        value_heads=32,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="bfloat16",
+        qk_l2norm=True,
+        checkpoint_export=False,
+        max_tokens=512,
+        max_seqs=1,
+        max_state_slots=4,
+        null_state_index=0,
+    )
+    assert gdn_tuning.TUNING.default_config(
+        q_sw, _SM121_48
+    ) == gdn_tuning.TUNING.default_config(q_sw, dev_24m)
+    assert gdn_tuning.TUNING.default_config(q_sw, dev_24m).window_tiles == 33
+    assert gdn_tuning.TUNING.default_config(q_sw, dev_12m).window_tiles == 20
+
+    # State threshold (L2 // 6): V=32, K=16, S=3, T=16384 -> state_bytes = 6 MiB.
+    q_st6m = gdn_tuning.GdnPrefillQuery(
+        key_heads=16,
+        value_heads=32,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        intermediate_dtype="bfloat16",
+        qk_l2norm=True,
+        checkpoint_export=False,
+        max_tokens=16384,
+        max_seqs=3,
+        max_state_slots=8,
+        null_state_index=0,
+    )
+    assert (
+        gdn_tuning._window_bytes_budget(q_st6m, dev_24m)
+        == gdn_tuning._SM121_LARGE_WINDOW_BYTES_BUDGET
+    )
+    assert (
+        gdn_tuning._window_bytes_budget(q_st6m, dev_48m)
+        == gdn_tuning.SM121_WINDOW_BYTES_BUDGET
+    )
+    assert gdn_tuning.TUNING.default_config(
+        q_st6m, _SM120_170
+    ) == gdn_tuning.TUNING.default_config(q_st6m, dev_sm120)
+    assert gdn_tuning.TUNING.default_config(
+        q_st6m, DetectedDevice(None, None)
+    ) == gdn_tuning.TUNING.default_config(q_st6m, None)

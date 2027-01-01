@@ -495,7 +495,7 @@ def nvfp4_gain_ratio(num: Float32, den: Float32) -> Float32:
 
 @cute.jit
 def expand_csf_slab_to_smem(
-    mFixed: cute.Tensor,  # flat u8 view of [E, SLABS, 16 * (1 + C//2)]
+    mFixed: cute.Tensor,  # contiguous [E, SLABS, 16 * (1 + C//2)] u8
     mExc: cute.Tensor,  # flat u32 [num_exc] (partitioned by slab)
     mSlabOffs: cute.Tensor,  # [E * SLABS + 1] i32
     smem_scales_addr: Int32,  # SMEM destination [16, C] u8
@@ -598,7 +598,7 @@ def expand_csf_slab_to_smem(
 
 @cute.jit
 def load_dense_slab_to_smem(
-    mScales: cute.Tensor,  # flat u8 view of [E, N, C]
+    mScales: cute.Tensor,  # contiguous [E, N, C] u8
     smem_scales_addr: Int32,  # SMEM destination [16, C] u8
     expert: Int32,
     slab: Int32,

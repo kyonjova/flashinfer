@@ -180,7 +180,21 @@ def test_evict_state_defaults_choices_and_validation(
     expect_evict_tunable: bool,
 ) -> None:
     default = TUNING.default_config(query, device)
-    assert default.evict_state is False
+    state_bytes = (
+        query.max_seqs
+        * query.value_heads
+        * 128
+        * 128
+        * (4 if query.state_dtype == "float32" else 2)
+    )
+    expected_default_evict = (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and expect_evict_tunable
+        and query.state_index_columns == 1
+        and state_bytes >= 12 * (1 << 20)
+    )
+    assert default.evict_state is expected_default_evict
     TUNING.validate_config(query, default, device)
 
     off_choices = _choices_for_effort(query, device, "off")
@@ -906,6 +920,220 @@ def test_preparation_session_autotunes_evict_state_end_to_end(
         torch.cuda.synchronize(device)
         assert torch.isfinite(tensors["output"]).all()
         assert torch.equal(tensors["recurrent_state"][0], init_state[0])
+    finally:
+        graph.reset()
+        if prep is not None:
+            prep.close()
+        session.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "exp_sm121"),
+    [
+        # KDA float32 (64 KiB/head): threshold at 12 MiB (192 seq*heads).
+        (_kda_query(heads=32, state_dtype="float32", max_seqs=4, columns=1), False),
+        (_kda_query(heads=32, state_dtype="float32", max_seqs=5, columns=1), False),
+        (_kda_query(heads=32, state_dtype="float32", max_seqs=6, columns=1), True),
+        (_kda_query(heads=32, state_dtype="float32", max_seqs=16, columns=1), True),
+        (_kda_query(heads=48, state_dtype="float32", max_seqs=3, columns=1), False),
+        (_kda_query(heads=48, state_dtype="float32", max_seqs=4, columns=1), True),
+        (_kda_query(heads=64, state_dtype="float32", max_seqs=2, columns=1), False),
+        (_kda_query(heads=64, state_dtype="float32", max_seqs=3, columns=1), True),
+        (_kda_query(heads=64, state_dtype="float32", max_seqs=4, columns=1), True),
+        # KDA bfloat16 (32 KiB/head): threshold at 12 MiB (384 seq*heads).
+        (_kda_query(heads=32, state_dtype="bfloat16", max_seqs=8, columns=1), False),
+        (_kda_query(heads=32, state_dtype="bfloat16", max_seqs=12, columns=1), True),
+        (_kda_query(heads=32, state_dtype="bfloat16", max_seqs=16, columns=1), True),
+        (_kda_query(heads=64, state_dtype="bfloat16", max_seqs=4, columns=1), False),
+        (_kda_query(heads=64, state_dtype="bfloat16", max_seqs=6, columns=1), True),
+        (_kda_query(heads=64, state_dtype="bfloat16", max_seqs=8, columns=1), True),
+        # Scalar GDN float32 & bfloat16: same >= 12 MiB active state threshold.
+        (
+            _scalar_query(
+                key_heads=16, value_heads=32, state_dtype="float32", max_seqs=4
+            ),
+            False,
+        ),
+        (
+            _scalar_query(
+                key_heads=16, value_heads=32, state_dtype="float32", max_seqs=6
+            ),
+            True,
+        ),
+        (
+            _scalar_query(
+                key_heads=16, value_heads=48, state_dtype="float32", max_seqs=4
+            ),
+            True,
+        ),
+        (
+            _scalar_query(
+                key_heads=16, value_heads=32, state_dtype="bfloat16", max_seqs=8
+            ),
+            False,
+        ),
+        (
+            _scalar_query(
+                key_heads=16, value_heads=32, state_dtype="bfloat16", max_seqs=12
+            ),
+            True,
+        ),
+        # Multi-column verify (columns > 1) and KDA recovery stay evict_state=False.
+        (_kda_query(heads=64, state_dtype="float32", max_seqs=4, columns=2), False),
+        (
+            _scalar_query(
+                key_heads=16,
+                value_heads=32,
+                state_dtype="float32",
+                max_seqs=8,
+                columns=2,
+            ),
+            False,
+        ),
+        (
+            _kda_query(
+                heads=64,
+                state_dtype="float32",
+                max_seqs=4,
+                columns=1,
+                recover_speculative_state=True,
+            ),
+            False,
+        ),
+    ],
+)
+def test_sm121_evict_state_default_threshold_and_non_sm121_invariance(
+    query: GdnQuery,
+    exp_sm121: bool,
+) -> None:
+    cfg_121 = TUNING.default_config(query, _SM121)
+    assert cfg_121.evict_state is exp_sm121
+    assert TUNING.default_config(query, DetectedDevice(0, _SM121)) == cfg_121
+    assert TUNING.default_config(query, DetectedDevice(None, None)).evict_state is False
+    TUNING.validate_config(query, cfg_121, _SM121)
+    assert cfg_121 in _choices_for_effort(query, _SM121, "default")
+    assert _choices_for_effort(query, _SM121, "off") == {cfg_121}
+
+    for other in (_SM120, _SM103, None):
+        cfg_other = TUNING.default_config(query, other)
+        assert cfg_other.evict_state is False
+        TUNING.validate_config(query, cfg_other, other)
+
+
+@pytest.mark.parametrize(
+    ("decay_mode", "key_heads", "value_heads", "batch", "exp_sm121_evict"),
+    [
+        ("kda", 32, 32, 6, True),
+        ("kda", 32, 32, 2, False),
+        ("scalar_gdn", 16, 32, 6, True),
+    ],
+)
+@torch.inference_mode()
+def test_sm121_default_evict_state_selection_and_cudagraph_parity(
+    decay_mode: str,
+    key_heads: int,
+    value_heads: int,
+    batch: int,
+    exp_sm121_evict: bool,
+) -> None:
+    """Default PreparationSession(autotune=False) selects SM121 evict_state and matches bit-exactly."""
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 (GB10) CUDA runtime required")
+
+    kda = decay_mode == "kda"
+    caps = gdn.Caps(
+        device=device,
+        max_tokens=batch,
+        max_seqs=batch,
+        max_state_slots=batch + 2,
+        key_heads=key_heads,
+        value_heads=value_heads,
+        state_index_columns=1,
+        state_dtype=torch.float32,
+        gate_activation="sigmoid" if kda else "silu",
+        decay_mode=decay_mode,
+        null_state_index=0,
+        recover_speculative_state=False,
+    )
+    base_tensors = _make_gpu_tensors(
+        device, caps, tuple([1] * batch), seed=900 + batch + int(kda)
+    )
+    init_state = base_tensors["recurrent_state"].clone()
+    inv = gdn.invocation_from_tensors(caps, **base_tensors)
+    t_def = {k: v.clone() for k, v in base_tensors.items()}
+    t_ref = {k: v.clone() for k, v in base_tensors.items()}
+
+    decl_def = gdn.plan(caps, invocation=inv)
+    decl_ref = gdn.plan(
+        caps,
+        invocation=inv,
+        override=GdnConfig(
+            backend="triton" if kda else "cutedsl",
+            recurrent_block_v=32,
+            evict_state=False,
+        ),
+    )
+    sc_def = torch.empty(
+        decl_def.memory_requirements().scratch_nbytes, dtype=torch.uint8, device=device
+    )
+    sc_ref = torch.empty(
+        decl_ref.memory_requirements().scratch_nbytes, dtype=torch.uint8, device=device
+    )
+
+    def _pc(t, sc):
+        def _fn(state):
+            s0 = t["recurrent_state"].clone()
+            b = state.bind_kda(scratch=sc, **t) if kda else state.bind(scratch=sc, **t)
+            return PreparedCall(
+                run=lambda: state.run(b),
+                restore=lambda: t["recurrent_state"].copy_(s0),
+            )
+
+        return _fn
+
+    session = PreparationSession(
+        device=device, autotune=False, compile_workers=0, cache_dir=None
+    )
+    prep = None
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    try:
+        prep = session.prepare(
+            (
+                decl_def.request(name="def", prepare_call=_pc(t_def, sc_def)),
+                decl_ref.request(name="ref", prepare_call=_pc(t_ref, sc_ref)),
+            )
+        )
+        assert prep.selections["def"].config.evict_state is exp_sm121_evict
+        assert prep.selections["ref"].config.evict_state is False
+
+        bind_fn = gdn.bind_kda if kda else gdn.bind
+        run_fn = gdn.run_kda if kda else gdn.run
+        b_def = bind_fn(prep.plans["def"], scratch=sc_def, **t_def)
+        b_ref = bind_fn(prep.plans["ref"], scratch=sc_ref, **t_ref)
+
+        with torch.cuda.stream(stream):
+            stream.wait_stream(torch.cuda.current_stream(device))
+            t_def["recurrent_state"].copy_(init_state)
+            t_ref["recurrent_state"].copy_(init_state)
+            t_def["output"].fill_(float("nan"))
+            t_ref["output"].fill_(float("nan"))
+            run_fn(b_def, eps=1.0e-6)
+            run_fn(b_ref, eps=1.0e-6)
+            stream.synchronize()
+            assert torch.equal(t_def["output"], t_ref["output"])
+            assert torch.equal(t_def["recurrent_state"], t_ref["recurrent_state"])
+
+            t_def["recurrent_state"].copy_(init_state)
+            with session.capture(), torch.cuda.graph(graph, stream=stream):
+                run_fn(b_def, eps=1.0e-6)
+            t_def["recurrent_state"].copy_(init_state)
+            t_def["output"].fill_(float("nan"))
+            graph.replay()
+            stream.synchronize()
+            assert torch.equal(t_def["output"], t_ref["output"])
+            assert torch.equal(t_def["recurrent_state"], t_ref["recurrent_state"])
     finally:
         graph.reset()
         if prep is not None:
