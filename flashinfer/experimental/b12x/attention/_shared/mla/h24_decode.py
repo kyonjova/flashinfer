@@ -92,6 +92,8 @@ from b12x.attention._shared.mla.decode_math import (
     EPILOGUE_FINAL_BF16,
     EPILOGUE_PARTIAL_WRITEBACK,
     _NEG_INF,
+    _QK_MASK,
+    _QK_MASK_EMPTY_THRESH,
     _exp2_approx_ftz_f32,
     _log2_approx_ftz_f32,
 )
@@ -2109,25 +2111,25 @@ def s3_mask_and_scale_tag_pair(
     When ``all_valid`` is True (~95%+ of chunks), skips all index loads and masking (6 FMULs only).
     On partial chunks, shuffles ``tag`` (0/1 valid, 2 invalid) from lanes ``tid*8`` and ``tid*8+4``.
     """
-    if not all_valid:
-        tid = lane & Int32(3)
-        tag0 = cute.arch.shuffle_sync(tag, tid * Int32(8))
-        tag1 = cute.arch.shuffle_sync(tag, tid * Int32(8) + Int32(4))
-        if tag0 == Int32(2):
-            qk0[0] = Float32(-1.0e30)
-            qk0[2] = Float32(-1.0e30)
-            qk1[0] = Float32(-1.0e30)
-        if tag1 == Int32(2):
-            qk0[1] = Float32(-1.0e30)
-            qk0[3] = Float32(-1.0e30)
-            qk1[1] = Float32(-1.0e30)
-
     qk0[0] = qk0[0] * sm_scale_log2
     qk0[1] = qk0[1] * sm_scale_log2
     qk0[2] = qk0[2] * sm_scale_log2
     qk0[3] = qk0[3] * sm_scale_log2
     qk1[0] = qk1[0] * sm_scale_log2
     qk1[1] = qk1[1] * sm_scale_log2
+
+    if not all_valid:
+        tid = lane & Int32(3)
+        tag0 = cute.arch.shuffle_sync(tag, tid * Int32(8))
+        tag1 = cute.arch.shuffle_sync(tag, tid * Int32(8) + Int32(4))
+        if tag0 == Int32(2):
+            qk0[0] = Float32(_QK_MASK)
+            qk0[2] = Float32(_QK_MASK)
+            qk1[0] = Float32(_QK_MASK)
+        if tag1 == Int32(2):
+            qk0[1] = Float32(_QK_MASK)
+            qk0[3] = Float32(_QK_MASK)
+            qk1[1] = Float32(_QK_MASK)
     return qk0, qk1
 
 
@@ -2770,45 +2772,60 @@ def s7_epilogue_h24(
     sink0 = Float32(0.0)
     sink1 = Float32(0.0)
     sink2 = Float32(0.0)
+    row0_valid = (gsum0 != Float32(0.0)) and (gmax0 > Float32(_QK_MASK_EMPTY_THRESH))
+    row1_valid = (gsum1 != Float32(0.0)) and (gmax1 > Float32(_QK_MASK_EMPTY_THRESH))
+    row2_valid = (gsum2 != Float32(0.0)) and (gmax2 > Float32(_QK_MASK_EMPTY_THRESH))
     if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
         sink0 = Float32(attn_sink[gid]) * Float32(LOG2_E)
         sink1 = Float32(attn_sink[gid + Int32(8)]) * Float32(LOG2_E)
         sink2 = Float32(attn_sink[gid + Int32(16)]) * Float32(LOG2_E)
-        denom0 = gsum0 + _exp2_approx_ftz_f32(sink0 - gmax0)
-        denom1 = gsum1 + _exp2_approx_ftz_f32(sink1 - gmax1)
-        denom2 = gsum2 + _exp2_approx_ftz_f32(sink2 - gmax2)
-        if denom0 != Float32(0.0):
-            inv_g0 = (
-                rcp_approx_ftz(denom0)
-                if cutlass.const_expr(fast_rcp)
-                else Float32(1.0) / denom0
-            )
-        if denom1 != Float32(0.0):
-            inv_g1 = (
-                rcp_approx_ftz(denom1)
-                if cutlass.const_expr(fast_rcp)
-                else Float32(1.0) / denom1
-            )
-        if denom2 != Float32(0.0):
-            inv_g2 = (
-                rcp_approx_ftz(denom2)
-                if cutlass.const_expr(fast_rcp)
-                else Float32(1.0) / denom2
-            )
+        if row0_valid:
+            new_m0 = fmax_f32(gmax0, sink0)
+            prev_s0 = _exp2_approx_ftz_f32(gmax0 - new_m0)
+            sink_s0 = _exp2_approx_ftz_f32(sink0 - new_m0)
+            denom0 = gsum0 * prev_s0 + sink_s0
+            if denom0 != Float32(0.0):
+                inv_g0 = prev_s0 * (
+                    rcp_approx_ftz(denom0)
+                    if cutlass.const_expr(fast_rcp)
+                    else Float32(1.0) / denom0
+                )
+        if row1_valid:
+            new_m1 = fmax_f32(gmax1, sink1)
+            prev_s1 = _exp2_approx_ftz_f32(gmax1 - new_m1)
+            sink_s1 = _exp2_approx_ftz_f32(sink1 - new_m1)
+            denom1 = gsum1 * prev_s1 + sink_s1
+            if denom1 != Float32(0.0):
+                inv_g1 = prev_s1 * (
+                    rcp_approx_ftz(denom1)
+                    if cutlass.const_expr(fast_rcp)
+                    else Float32(1.0) / denom1
+                )
+        if row2_valid:
+            new_m2 = fmax_f32(gmax2, sink2)
+            prev_s2 = _exp2_approx_ftz_f32(gmax2 - new_m2)
+            sink_s2 = _exp2_approx_ftz_f32(sink2 - new_m2)
+            denom2 = gsum2 * prev_s2 + sink_s2
+            if denom2 != Float32(0.0):
+                inv_g2 = prev_s2 * (
+                    rcp_approx_ftz(denom2)
+                    if cutlass.const_expr(fast_rcp)
+                    else Float32(1.0) / denom2
+                )
     else:
-        if gsum0 != Float32(0.0):
+        if row0_valid:
             inv_g0 = (
                 rcp_approx_ftz(gsum0)
                 if cutlass.const_expr(fast_rcp)
                 else Float32(1.0) / gsum0
             )
-        if gsum1 != Float32(0.0):
+        if row1_valid:
             inv_g1 = (
                 rcp_approx_ftz(gsum1)
                 if cutlass.const_expr(fast_rcp)
                 else Float32(1.0) / gsum1
             )
-        if gsum2 != Float32(0.0):
+        if row2_valid:
             inv_g2 = (
                 rcp_approx_ftz(gsum2)
                 if cutlass.const_expr(fast_rcp)
@@ -2876,25 +2893,34 @@ def s7_epilogue_h24(
         lse0 = Float32(_NEG_INF)
         lse1 = Float32(_NEG_INF)
         lse2 = Float32(_NEG_INF)
-        if gsum0 != Float32(0.0):
+        if row0_valid:
             lse0 = _log2_approx_ftz_f32(gsum0) + gmax0
-        if gsum1 != Float32(0.0):
+        if row1_valid:
             lse1 = _log2_approx_ftz_f32(gsum1) + gmax1
-        if gsum2 != Float32(0.0):
+        if row2_valid:
             lse2 = _log2_approx_ftz_f32(gsum2) + gmax2
         if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
-            m0 = fmax_f32(lse0, sink0)
-            lse0 = m0 + _log2_approx_ftz_f32(
-                _exp2_approx_ftz_f32(lse0 - m0) + _exp2_approx_ftz_f32(sink0 - m0)
-            )
-            m1 = fmax_f32(lse1, sink1)
-            lse1 = m1 + _log2_approx_ftz_f32(
-                _exp2_approx_ftz_f32(lse1 - m1) + _exp2_approx_ftz_f32(sink1 - m1)
-            )
-            m2 = fmax_f32(lse2, sink2)
-            lse2 = m2 + _log2_approx_ftz_f32(
-                _exp2_approx_ftz_f32(lse2 - m2) + _exp2_approx_ftz_f32(sink2 - m2)
-            )
+            if lse0 != Float32(_NEG_INF):
+                m0 = fmax_f32(lse0, sink0)
+                lse0 = m0 + _log2_approx_ftz_f32(
+                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
+                )
+            else:
+                lse0 = sink0
+            if lse1 != Float32(_NEG_INF):
+                m1 = fmax_f32(lse1, sink1)
+                lse1 = m1 + _log2_approx_ftz_f32(
+                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                )
+            else:
+                lse1 = sink1
+            if lse2 != Float32(_NEG_INF):
+                m2 = fmax_f32(lse2, sink2)
+                lse2 = m2 + _log2_approx_ftz_f32(
+                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse2, sink2) - m2)
+                )
+            else:
+                lse2 = sink2
         out_lse[gid] = lse0
         out_lse[gid + Int32(8)] = lse1
         out_lse[gid + Int32(16)] = lse2

@@ -89,6 +89,8 @@ from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3, mxfp8_mma_m16n8k32_f
 from .decode_math import (
     EPILOGUE_FINAL_BF16,
     _NEG_INF,
+    _QK_MASK,
+    _QK_MASK_EMPTY_THRESH,
     _cvt_e4m3x2_to_f16x2,
     _cvt_f32x2_to_e4m3x2,
     _d2_load_b_fp8,
@@ -356,17 +358,17 @@ def s3_mask_and_scale_global(
     if abs_c1 < section_len:
         idx1 = _ld_global_index_i32(index_base_ptr, c1, coherent_loads=coherent_loads)
 
-    if abs_c0 >= split_cand_end or idx0 < Int32(0):
-        qk[0] = Float32(-1.0e30)
-        qk[2] = Float32(-1.0e30)
-    if abs_c1 >= split_cand_end or idx1 < Int32(0):
-        qk[1] = Float32(-1.0e30)
-        qk[3] = Float32(-1.0e30)
-
     qk[0] = qk[0] * sm_scale_log2
     qk[1] = qk[1] * sm_scale_log2
     qk[2] = qk[2] * sm_scale_log2
     qk[3] = qk[3] * sm_scale_log2
+
+    if abs_c0 >= split_cand_end or idx0 < Int32(0):
+        qk[0] = Float32(_QK_MASK)
+        qk[2] = Float32(_QK_MASK)
+    if abs_c1 >= split_cand_end or idx1 < Int32(0):
+        qk[1] = Float32(_QK_MASK)
+        qk[3] = Float32(_QK_MASK)
     return qk
 
 
@@ -407,35 +409,6 @@ def s3_mask_and_scale_global_mg2(
     if abs_c1 < section_len:
         idx1 = _ld_global_index_i32(index_base_ptr, c1, coherent_loads=coherent_loads)
 
-    words_per_row = kv_smem_stride // 4
-    # Ensure all lanes of this warp finished S1 LDSM reads of kv_fp8_b before
-    # any lane overwrites an invalid candidate row in-place.
-    cute.arch.sync_warp()
-    if abs_c0 >= split_cand_end or idx0 < Int32(0):
-        qk0[0] = Float32(-1.0e30)
-        if cutlass.const_expr(hi0):
-            qk0[2] = Float32(-1.0e30)
-        if cutlass.const_expr(two):
-            qk1[0] = Float32(-1.0e30)
-            qk1[2] = Float32(-1.0e30)
-        row0_dst = kv_fp8_b + c0 * Int32(kv_smem_stride)
-        w = gid
-        while w < Int32(words_per_row):
-            st_shared_u32(row0_dst + w * Int32(4), Uint32(0))
-            w += Int32(8)
-    if abs_c1 >= split_cand_end or idx1 < Int32(0):
-        qk0[1] = Float32(-1.0e30)
-        if cutlass.const_expr(hi0):
-            qk0[3] = Float32(-1.0e30)
-        if cutlass.const_expr(two):
-            qk1[1] = Float32(-1.0e30)
-            qk1[3] = Float32(-1.0e30)
-        row1_dst = kv_fp8_b + c1 * Int32(kv_smem_stride)
-        w = gid
-        while w < Int32(words_per_row):
-            st_shared_u32(row1_dst + w * Int32(4), Uint32(0))
-            w += Int32(8)
-
     if cutlass.const_expr(not skip_scale):
         qk0[0] = qk0[0] * sm_scale_log2
         qk0[1] = qk0[1] * sm_scale_log2
@@ -447,6 +420,35 @@ def s3_mask_and_scale_global_mg2(
             qk1[1] = qk1[1] * sm_scale_log2
             qk1[2] = qk1[2] * sm_scale_log2
             qk1[3] = qk1[3] * sm_scale_log2
+
+    words_per_row = kv_smem_stride // 4
+    # Ensure all lanes of this warp finished S1 LDSM reads of kv_fp8_b before
+    # any lane overwrites an invalid candidate row in-place.
+    cute.arch.sync_warp()
+    if abs_c0 >= split_cand_end or idx0 < Int32(0):
+        qk0[0] = Float32(_QK_MASK)
+        if cutlass.const_expr(hi0):
+            qk0[2] = Float32(_QK_MASK)
+        if cutlass.const_expr(two):
+            qk1[0] = Float32(_QK_MASK)
+            qk1[2] = Float32(_QK_MASK)
+        row0_dst = kv_fp8_b + c0 * Int32(kv_smem_stride)
+        w = gid
+        while w < Int32(words_per_row):
+            st_shared_u32(row0_dst + w * Int32(4), Uint32(0))
+            w += Int32(8)
+    if abs_c1 >= split_cand_end or idx1 < Int32(0):
+        qk0[1] = Float32(_QK_MASK)
+        if cutlass.const_expr(hi0):
+            qk0[3] = Float32(_QK_MASK)
+        if cutlass.const_expr(two):
+            qk1[1] = Float32(_QK_MASK)
+            qk1[3] = Float32(_QK_MASK)
+        row1_dst = kv_fp8_b + c1 * Int32(kv_smem_stride)
+        w = gid
+        while w < Int32(words_per_row):
+            st_shared_u32(row1_dst + w * Int32(4), Uint32(0))
+            w += Int32(8)
     return qk0, qk1
 
 
@@ -2704,38 +2706,45 @@ def s3_mask_and_scale_dsv41_mg2(
     q12 = qk1_frag[2]
     q13 = qk1_frag[3]
 
+    q00 = q00 * sm_scale_log2
+    q01 = q01 * sm_scale_log2
+    if cutlass.const_expr(hi0):
+        q02 = q02 * sm_scale_log2
+        q03 = q03 * sm_scale_log2
+    if cutlass.const_expr(two):
+        q10 = q10 * sm_scale_log2
+        q11 = q11 * sm_scale_log2
+        q12 = q12 * sm_scale_log2
+        q13 = q13 * sm_scale_log2
+
     if valid_ballot != Uint32(0xFFFFFFFF):
         tid = lane & Int32(3)
         c0_bit = (valid_ballot >> (tid * Int32(8)).to(Uint32)) & Uint32(1)
         c1_bit = (valid_ballot >> (tid * Int32(8) + Int32(4)).to(Uint32)) & Uint32(1)
         if c0_bit == Uint32(0):
-            q00 = Float32(-1.0e30)
+            q00 = Float32(_QK_MASK)
             if cutlass.const_expr(hi0):
-                q02 = Float32(-1.0e30)
+                q02 = Float32(_QK_MASK)
             if cutlass.const_expr(two):
-                q10 = Float32(-1.0e30)
-                q12 = Float32(-1.0e30)
+                q10 = Float32(_QK_MASK)
+                q12 = Float32(_QK_MASK)
         if c1_bit == Uint32(0):
-            q01 = Float32(-1.0e30)
+            q01 = Float32(_QK_MASK)
             if cutlass.const_expr(hi0):
-                q03 = Float32(-1.0e30)
+                q03 = Float32(_QK_MASK)
             if cutlass.const_expr(two):
-                q11 = Float32(-1.0e30)
-                q13 = Float32(-1.0e30)
+                q11 = Float32(_QK_MASK)
+                q13 = Float32(_QK_MASK)
 
-    qk0_frag[0] = q00 * sm_scale_log2
-    qk0_frag[1] = q01 * sm_scale_log2
-    if cutlass.const_expr(hi0):
-        qk0_frag[2] = q02 * sm_scale_log2
-        qk0_frag[3] = q03 * sm_scale_log2
-    else:
-        qk0_frag[2] = q02
-        qk0_frag[3] = q03
+    qk0_frag[0] = q00
+    qk0_frag[1] = q01
+    qk0_frag[2] = q02
+    qk0_frag[3] = q03
     if cutlass.const_expr(two):
-        qk1_frag[0] = q10 * sm_scale_log2
-        qk1_frag[1] = q11 * sm_scale_log2
-        qk1_frag[2] = q12 * sm_scale_log2
-        qk1_frag[3] = q13 * sm_scale_log2
+        qk1_frag[0] = q10
+        qk1_frag[1] = q11
+        qk1_frag[2] = q12
+        qk1_frag[3] = q13
 
 
 @cute.jit
@@ -5640,19 +5649,19 @@ def _run_dsv41_bf16_swa32_subtile(
     )
 
     # S3: register-only masking from warp_mask8 + log2 scale.
-    if warp_mask8 != Uint32(0xFF):
-        c0_bit = (warp_mask8 >> (tid * Int32(2)).to(Uint32)) & Uint32(1)
-        c1_bit = (warp_mask8 >> (tid * Int32(2) + Int32(1)).to(Uint32)) & Uint32(1)
-        if c0_bit == Uint32(0):
-            q00 = Float32(-1.0e30)
-            q02 = Float32(-1.0e30)
-        if c1_bit == Uint32(0):
-            q01 = Float32(-1.0e30)
-            q03 = Float32(-1.0e30)
     q00 = q00 * sm_scale_log2
     q01 = q01 * sm_scale_log2
     q02 = q02 * sm_scale_log2
     q03 = q03 * sm_scale_log2
+    if warp_mask8 != Uint32(0xFF):
+        c0_bit = (warp_mask8 >> (tid * Int32(2)).to(Uint32)) & Uint32(1)
+        c1_bit = (warp_mask8 >> (tid * Int32(2) + Int32(1)).to(Uint32)) & Uint32(1)
+        if c0_bit == Uint32(0):
+            q00 = Float32(_QK_MASK)
+            q02 = Float32(_QK_MASK)
+        if c1_bit == Uint32(0):
+            q01 = Float32(_QK_MASK)
+            q03 = Float32(_QK_MASK)
 
     # S4-max: 4 warps per head group reduce and publish max to reduce[g_qk, 0..3].
     lm0 = fmax_f32(q00, q01)
@@ -5825,23 +5834,19 @@ def s3_and_s4_max_dsv41_swa32_mg2(
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
 
-    q00 = qk0_frag[0]
-    q01 = qk0_frag[1]
-    q02 = qk0_frag[2]
-    q03 = qk0_frag[3]
+    q00 = qk0_frag[0] * sm_scale_log2
+    q01 = qk0_frag[1] * sm_scale_log2
+    q02 = qk0_frag[2] * sm_scale_log2
+    q03 = qk0_frag[3] * sm_scale_log2
     if warp_mask8 != Uint32(0xFF):
         c0_bit = (warp_mask8 >> (tid * Int32(2)).to(Uint32)) & Uint32(1)
         c1_bit = (warp_mask8 >> (tid * Int32(2) + Int32(1)).to(Uint32)) & Uint32(1)
         if c0_bit == Uint32(0):
-            q00 = Float32(-1.0e30)
-            q02 = Float32(-1.0e30)
+            q00 = Float32(_QK_MASK)
+            q02 = Float32(_QK_MASK)
         if c1_bit == Uint32(0):
-            q01 = Float32(-1.0e30)
-            q03 = Float32(-1.0e30)
-    q00 = q00 * sm_scale_log2
-    q01 = q01 * sm_scale_log2
-    q02 = q02 * sm_scale_log2
-    q03 = q03 * sm_scale_log2
+            q01 = Float32(_QK_MASK)
+            q03 = Float32(_QK_MASK)
     qk0_frag[0] = q00
     qk0_frag[1] = q01
     qk0_frag[2] = q02
@@ -5989,8 +5994,14 @@ def _compute_epilogue_inv_g_pair(
     )
     inv_g0 = Float32(0.0)
     inv_g1 = Float32(0.0)
+    row0_valid = (global_sum[0] != Float32(0.0)) and (
+        global_max[0] > Float32(_QK_MASK_EMPTY_THRESH)
+    )
+    row1_valid = (global_sum[1] != Float32(0.0)) and (
+        global_max[1] > Float32(_QK_MASK_EMPTY_THRESH)
+    )
     if cutlass.const_expr(has_attn_sink):
-        if lo_valid and global_sum[0] != Float32(0.0):
+        if lo_valid and row0_valid:
             s0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
             new_m0 = fmax_f32(global_max[0], s0)
             prev_s0 = _exp2_approx_ftz_f32(global_max[0] - new_m0)
@@ -5999,7 +6010,7 @@ def _compute_epilogue_inv_g_pair(
             if denom0 != Float32(0.0):
                 inv_g0 = prev_s0 * rcp_approx_ftz(denom0)
         if cutlass.const_expr(valid_hpb > 8):
-            if hi_valid and global_sum[1] != Float32(0.0):
+            if hi_valid and row1_valid:
                 s1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(LOG2_E)
                 new_m1 = fmax_f32(global_max[1], s1)
                 prev_s1 = _exp2_approx_ftz_f32(global_max[1] - new_m1)
@@ -6008,10 +6019,10 @@ def _compute_epilogue_inv_g_pair(
                 if denom1 != Float32(0.0):
                     inv_g1 = prev_s1 * rcp_approx_ftz(denom1)
     else:
-        if global_sum[0] != Float32(0.0):
+        if row0_valid:
             inv_g0 = rcp_approx_ftz(global_sum[0])
         if cutlass.const_expr(valid_hpb > 8):
-            if global_sum[1] != Float32(0.0):
+            if row1_valid:
                 inv_g1 = rcp_approx_ftz(global_sum[1])
     return inv_g0, inv_g1
 
@@ -6037,10 +6048,12 @@ def _write_epilogue_lse_pair(
     )
     lse0 = Float32(_NEG_INF)
     lse1 = Float32(_NEG_INF)
-    if global_sum[0] != Float32(0.0):
+    if global_sum[0] != Float32(0.0) and global_max[0] > Float32(_QK_MASK_EMPTY_THRESH):
         lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
     if cutlass.const_expr(valid_hpb > 8):
-        if global_sum[1] != Float32(0.0):
+        if global_sum[1] != Float32(0.0) and global_max[1] > Float32(
+            _QK_MASK_EMPTY_THRESH
+        ):
             lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
     if cutlass.const_expr(has_attn_sink):
         if lo_valid:
@@ -9566,38 +9579,6 @@ def _s3_mask_glm_next_mg2_prefetched(
     c1 = c0 + Int32(1)
     words_per_row = kv_smem_stride // 4
 
-    # All warp lanes must finish QK LDSM reads of kv_fp8_b before any lane
-    # overwrites an invalid candidate row in-place.
-    cute.arch.sync_warp()
-    m0 = Uint32(0xFFFFFFFF)
-    if idx0 < Int32(0):
-        qk00 = Float32(-1.0e30)
-        if cutlass.const_expr(hi0):
-            qk02 = Float32(-1.0e30)
-        if cutlass.const_expr(two):
-            qk10 = Float32(-1.0e30)
-            qk12 = Float32(-1.0e30)
-        m0 = Uint32(0)
-        row0_dst = kv_fp8_b + c0 * Int32(kv_smem_stride)
-        w = gid
-        while w < Int32(words_per_row):
-            st_shared_u32(row0_dst + w * Int32(4), Uint32(0))
-            w += Int32(8)
-    m1 = Uint32(0xFFFFFFFF)
-    if idx1 < Int32(0):
-        qk01 = Float32(-1.0e30)
-        if cutlass.const_expr(hi0):
-            qk03 = Float32(-1.0e30)
-        if cutlass.const_expr(two):
-            qk11 = Float32(-1.0e30)
-            qk13 = Float32(-1.0e30)
-        m1 = Uint32(0)
-        row1_dst = kv_fp8_b + c1 * Int32(kv_smem_stride)
-        w = gid
-        while w < Int32(words_per_row):
-            st_shared_u32(row1_dst + w * Int32(4), Uint32(0))
-            w += Int32(8)
-
     if cutlass.const_expr(not skip_scale):
         qk00 = qk00 * sm_scale_log2
         qk01 = qk01 * sm_scale_log2
@@ -9609,6 +9590,38 @@ def _s3_mask_glm_next_mg2_prefetched(
             qk11 = qk11 * sm_scale_log2
             qk12 = qk12 * sm_scale_log2
             qk13 = qk13 * sm_scale_log2
+
+    # All warp lanes must finish QK LDSM reads of kv_fp8_b before any lane
+    # overwrites an invalid candidate row in-place.
+    cute.arch.sync_warp()
+    m0 = Uint32(0xFFFFFFFF)
+    if idx0 < Int32(0):
+        qk00 = Float32(_QK_MASK)
+        if cutlass.const_expr(hi0):
+            qk02 = Float32(_QK_MASK)
+        if cutlass.const_expr(two):
+            qk10 = Float32(_QK_MASK)
+            qk12 = Float32(_QK_MASK)
+        m0 = Uint32(0)
+        row0_dst = kv_fp8_b + c0 * Int32(kv_smem_stride)
+        w = gid
+        while w < Int32(words_per_row):
+            st_shared_u32(row0_dst + w * Int32(4), Uint32(0))
+            w += Int32(8)
+    m1 = Uint32(0xFFFFFFFF)
+    if idx1 < Int32(0):
+        qk01 = Float32(_QK_MASK)
+        if cutlass.const_expr(hi0):
+            qk03 = Float32(_QK_MASK)
+        if cutlass.const_expr(two):
+            qk11 = Float32(_QK_MASK)
+            qk13 = Float32(_QK_MASK)
+        m1 = Uint32(0)
+        row1_dst = kv_fp8_b + c1 * Int32(kv_smem_stride)
+        w = gid
+        while w < Int32(words_per_row):
+            st_shared_u32(row1_dst + w * Int32(4), Uint32(0))
+            w += Int32(8)
 
     return (
         qk00,
@@ -10735,21 +10748,31 @@ def s3_mask_and_scale_global_glm_mg2(
     if abs_c1 < section_len:
         idx1 = _ld_global_index_i32(index_base_ptr, c1, coherent_loads=coherent_loads)
 
+    qk0[0] = qk0[0] * sm_scale_log2
+    qk0[1] = qk0[1] * sm_scale_log2
+    qk0[2] = qk0[2] * sm_scale_log2
+    qk0[3] = qk0[3] * sm_scale_log2
+    if cutlass.const_expr(two):
+        qk1[0] = qk1[0] * sm_scale_log2
+        qk1[1] = qk1[1] * sm_scale_log2
+        qk1[2] = qk1[2] * sm_scale_log2
+        qk1[3] = qk1[3] * sm_scale_log2
+
     m0 = Uint32(0xFFFFFFFF)
     if abs_c0 >= split_cand_end or idx0 < Int32(0):
-        qk0[0] = Float32(-1.0e30)
-        qk0[2] = Float32(-1.0e30)
+        qk0[0] = Float32(_QK_MASK)
+        qk0[2] = Float32(_QK_MASK)
         if cutlass.const_expr(two):
-            qk1[0] = Float32(-1.0e30)
-            qk1[2] = Float32(-1.0e30)
+            qk1[0] = Float32(_QK_MASK)
+            qk1[2] = Float32(_QK_MASK)
         m0 = Uint32(0)
     m1 = Uint32(0xFFFFFFFF)
     if abs_c1 >= split_cand_end or idx1 < Int32(0):
-        qk0[1] = Float32(-1.0e30)
-        qk0[3] = Float32(-1.0e30)
+        qk0[1] = Float32(_QK_MASK)
+        qk0[3] = Float32(_QK_MASK)
         if cutlass.const_expr(two):
-            qk1[1] = Float32(-1.0e30)
-            qk1[3] = Float32(-1.0e30)
+            qk1[1] = Float32(_QK_MASK)
+            qk1[3] = Float32(_QK_MASK)
         m1 = Uint32(0)
     ks0 = [
         _u32_to_f32(ks0[0] & m0),
@@ -10763,16 +10786,6 @@ def s3_mask_and_scale_global_glm_mg2(
         _u32_to_f32(ks1[2] & m1),
         _u32_to_f32(ks1[3] & m1),
     ]
-
-    qk0[0] = qk0[0] * sm_scale_log2
-    qk0[1] = qk0[1] * sm_scale_log2
-    qk0[2] = qk0[2] * sm_scale_log2
-    qk0[3] = qk0[3] * sm_scale_log2
-    if cutlass.const_expr(two):
-        qk1[0] = qk1[0] * sm_scale_log2
-        qk1[1] = qk1[1] * sm_scale_log2
-        qk1[2] = qk1[2] * sm_scale_log2
-        qk1[3] = qk1[3] * sm_scale_log2
     return qk0, qk1, ks0, ks1
 
 

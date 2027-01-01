@@ -127,6 +127,7 @@ def wo_a_inv_rope_quant_mxfp8_cta(
         mx = fmax_f32(m0, m1)
         mx = fmax_f32(mx, cute.arch.shuffle_sync_bfly(mx, offset=1))
         mx = fmax_f32(mx, cute.arch.shuffle_sync_bfly(mx, offset=2))
+        mx = fmax_f32(mx, Float32(1e-4))
         _, sc_b = pow2_ceil_ue8m0(mx * Float32(1.0 / FLOAT8_E4M3_MAX))
         if mx == Float32(0.0):
             sc_b = Uint32(127)

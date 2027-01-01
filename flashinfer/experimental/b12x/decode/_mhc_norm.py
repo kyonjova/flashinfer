@@ -1265,7 +1265,7 @@ def rmsnorm_mxfp8_tile_warp(
     emit_mxfp8: cutlass.Constexpr[bool],
     emit_scale_rows: cutlass.Constexpr[bool] = True,
     emit_scale_mma: cutlass.Constexpr[bool] = True,
-    min_amax: cutlass.Constexpr[float] = 0.0,
+    min_amax: cutlass.Constexpr[float] = 1e-4,
     use_reg_y: cutlass.Constexpr[bool] = False,
     reg_y0: Uint32 = Uint32(0),
     reg_y1: Uint32 = Uint32(0),
