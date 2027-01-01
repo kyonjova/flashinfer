@@ -330,6 +330,167 @@ def test_sm121_nvfp4_csf_decode_small_top_k_keeps_decode_tc() -> None:
     assert cfg.csf_inline_scales is True
 
 
+def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
+    from b12x._lib.utils.l2 import device_l2_cache_bytes_scope
+    from b12x.moe.fused_moe._tuning import (
+        _expected_active_experts,
+        _nvfp4_expected_active_scale_bytes,
+    )
+
+    # Edge cases for the coupon-collector active-expert estimator.
+    assert _expected_active_experts(0, 16, 512) == 0.0
+    assert _expected_active_experts(-1, 16, 512) == 0.0
+    assert _expected_active_experts(8, 0, 512) == 0.0
+    assert _expected_active_experts(8, 16, 0) == 0.0
+    assert _expected_active_experts(1, 16, 300) == 16.0
+    assert _expected_active_experts(1, 512, 512) == 512.0
+    assert _expected_active_experts(8, 600, 512) == 512.0
+
+    # High-expert narrow-expert NVFP4 tables (E=512, top_k=16, H=1536, I=768,
+    # 216 KiB/expert): keep expanded scales while expected active scale bytes
+    # fit in GB10's 24 MiB L2 (M=1..7, 3.38..21.52 MiB) and switch to inline
+    # once expected active scale bytes exceed L2 (M=8..32, 24.22..68.90 MiB).
+    for m, expected_inline in (
+        (1, False),
+        (3, False),
+        (4, False),
+        (6, False),
+        (7, False),
+        (8, True),
+        (16, True),
+        (32, True),
+    ):
+        q = _make_query(
+            quant_mode="nvfp4",
+            num_experts=512,
+            hidden_size=1536,
+            intermediate_size=768,
+            top_k=16,
+            num_tokens=m,
+        )
+        active_bytes = _nvfp4_expected_active_scale_bytes(q)
+        assert (active_bytes > (24 << 20)) is expected_inline
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.backend == "micro"
+        assert cfg.nvfp4_decode_tc is True
+        assert cfg.csf_inline_scales is expected_inline
+
+        # Explicit override in the opposite direction remains valid,
+        # authoritative under TUNING.configure, and unpruned in TUNING.choices.
+        alt_override = replace(cfg, csf_inline_scales=not expected_inline)
+        TUNING.validate_config(q, alt_override, SM121)
+        validate_moe_decode_config(q, alt_override, SM121)
+        assert (
+            TUNING.configure(q, device=SM121, override=alt_override).default
+            == alt_override
+        )
+        default_choices = [c for _, c in TUNING.choices(q, SM121)]
+        assert alt_override in default_choices
+
+        # Non-SM121 (including SM120 96 MiB L2) and deviceless defaults stay False.
+        for dev in (SM120, SM103, None):
+            other_cfg = _assert_contract_fast(q, dev)
+            assert other_cfg.csf_inline_scales is False
+
+    # Non-CSF weights and unversioned CSF storage stay expanded on SM121.
+    for kw in (
+        {"csf_inline_scales": False},
+        {"csf_inline_scales_versioned": False},
+    ):
+        q_disabled = _make_query(
+            quant_mode="nvfp4",
+            num_experts=512,
+            hidden_size=1536,
+            intermediate_size=768,
+            top_k=16,
+            num_tokens=16,
+            **kw,
+        )
+        cfg_disabled = _assert_contract_fast(q_disabled, SM121)
+        assert cfg_disabled.backend == "micro"
+        assert cfg_disabled.nvfp4_decode_tc is True
+        assert cfg_disabled.csf_inline_scales is False
+
+    # Exact threshold boundaries: E >= 256, top_k >= 16, and expected active
+    # scale bytes > device L2.
+    for e, h, inter, k, m, expected in (
+        (256, 1536, 768, 16, 9, False),  # 23.79 MiB <= 24 MiB
+        (256, 1536, 768, 16, 10, True),  # 25.68 MiB > 24 MiB
+        (256, 1536, 768, 16, 16, True),  # 34.77 MiB > 24 MiB
+        (255, 1536, 768, 16, 16, False),  # E < 256
+        (512, 1536, 768, 15, 16, False),  # top_k < 16
+        (256, 1024, 512, 16, 32, False),  # 20.96 MiB <= 24 MiB
+    ):
+        q_bound = _make_query(
+            quant_mode="nvfp4",
+            activation="silu",
+            num_experts=e,
+            hidden_size=h,
+            intermediate_size=inter,
+            top_k=k,
+            num_tokens=m,
+        )
+        cfg_bound = _assert_contract_fast(q_bound, SM121)
+        assert cfg_bound.backend == "micro"
+        assert cfg_bound.nvfp4_decode_tc is True
+        assert cfg_bound.csf_inline_scales is expected
+
+    # Exact strict-greater-than byte boundary on M=1 (16 * 221,184 = 3,538,944 B).
+    q_m1 = _make_query(
+        quant_mode="nvfp4",
+        num_experts=512,
+        hidden_size=1536,
+        intermediate_size=768,
+        top_k=16,
+        num_tokens=1,
+    )
+    assert _nvfp4_expected_active_scale_bytes(q_m1) == 3_538_944.0
+    with device_l2_cache_bytes_scope(SM121, 3_538_944):
+        assert _assert_contract_fast(q_m1, SM121).csf_inline_scales is False
+    with device_l2_cache_bytes_scope(SM121, 3_538_943):
+        assert _assert_contract_fast(q_m1, SM121).csf_inline_scales is True
+
+    # Ungated activation scale-byte accounting (half FC1 rows vs gated SiLU)
+    # and confirmation that ungated relu2 does not select nvfp4_decode_tc.
+    q_relu2_m1 = _make_query(
+        quant_mode="nvfp4",
+        activation="relu2",
+        num_experts=256,
+        hidden_size=1024,
+        intermediate_size=512,
+        top_k=16,
+        num_tokens=1,
+    )
+    assert _nvfp4_expected_active_scale_bytes(q_relu2_m1) == 1024 * 1024
+    q_relu2_m16 = replace(q_relu2_m1, num_experts=512, num_tokens=16, routed_rows=256)
+    assert _assert_contract_fast(q_relu2_m16, SM121).nvfp4_decode_tc is False
+
+    # Respects device-reported L2 capacity both upward and downward via
+    # resolve_l2_cache_bytes (including 16 MiB 40-SM SM121 variants and
+    # 96 MiB SM120 L2 staying False).
+    q_m32 = _make_query(
+        quant_mode="nvfp4",
+        num_experts=512,
+        hidden_size=1536,
+        intermediate_size=768,
+        top_k=16,
+        num_tokens=32,
+    )
+    with device_l2_cache_bytes_scope(SM121, 128 << 20):
+        assert _assert_contract_fast(q_m32, SM121).csf_inline_scales is False
+    with device_l2_cache_bytes_scope(SM120, 96 << 20):
+        assert _assert_contract_fast(q_m32, SM120).csf_inline_scales is False
+
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10-40SM")
+    q_m5 = replace(q_m32, num_tokens=5, routed_rows=80)  # 15.85 MiB
+    q_m6 = replace(q_m32, num_tokens=6, routed_rows=96)  # 18.73 MiB
+    assert _assert_contract_fast(q_m6, sm121_40).csf_inline_scales is False
+    with device_l2_cache_bytes_scope(sm121_40, 16 << 20):
+        assert _assert_contract_fast(q_m5, sm121_40).csf_inline_scales is False
+        assert _assert_contract_fast(q_m6, sm121_40).csf_inline_scales is True
+
+
+
 def test_sm121_nvfp4_dynamic_csf_and_m32_promotion_boundaries() -> None:
     # Non-decode-tc shape (I=320 % 128 != 0): dynamic M16 inlines from M >= 8.
     q_m7 = _make_query(
@@ -1010,6 +1171,7 @@ def _run_sm121_default_vs_expanded_graph_parity(
     [
         "nvfp4_decode_tc",
         "nvfp4_dynamic_m16_triton",
+        "nvfp4_decode_tc_high_expert_l2",
         "nvfp4_dynamic_m32_promoted",
         "w4a8_mx_noncompact",
         "w4a8_mx_compact_n64_m128_inline",
@@ -1037,6 +1199,16 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         e, h, inter, topk, m = 128, 2048, 768, 8, 24
         mode, fmt, act, inv = "a4", "modelopt_nvfp4", "silu", {}
         expected_tile_m, expected_decode_tc = 16, False
+    elif case == "nvfp4_decode_tc_high_expert_l2":
+        e, h, inter, topk, m = (
+            256,
+            1536,
+            768,
+            16,
+            16,
+        )  # 34.77 MiB expected active scales > 24 MiB L2 -> inline
+        mode, fmt, act, inv = "a4", "modelopt_nvfp4", "silu", {}
+        expected_tile_m, expected_decode_tc = None, True
     elif case == "nvfp4_dynamic_m32_promoted":
         e, h, inter, topk, m = 16, 1024, 256, 4, 33  # r/e = 8.25 -> M16->M32 + inline
         mode, fmt, act, inv = "a4", "modelopt_nvfp4", "silu", {}
