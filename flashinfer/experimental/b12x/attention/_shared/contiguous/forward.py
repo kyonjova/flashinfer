@@ -19,7 +19,9 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
+from cutlass._mlir.dialects import nvvm
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils import LayoutEnum
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import cutlass.utils as utils_basic
@@ -89,6 +91,63 @@ def _make_contiguous_shared_storage_cls(
     return SharedStorageQKV
 
 
+@dsl_user_op
+def _barrier_sync_unaligned(
+    *,
+    barrier_id: int,
+    number_of_threads: int,
+    loc=None,
+    ip=None,
+):
+    """Synchronize warp-specialized CTA participants at distinct PCs."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(number_of_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _mbarrier_wait_no_timeout(mbar_ptr: cutlass.Pointer, phase: Int32):
+    """Wait on an mbarrier without a 10 ms NANOSLEEP.SYNCS suspendTimeHint (warp-parking hint)."""
+    done = cute.arch.mbarrier_try_wait(mbar_ptr, phase)
+    while not done:
+        done = cute.arch.mbarrier_try_wait(mbar_ptr, phase)
+
+
+@cute.jit
+def _pipeline_consumer_wait(pipeline, state):
+    _mbarrier_wait_no_timeout(
+        pipeline.sync_object_full.get_barrier(state.index), state.phase
+    )
+
+
+@cute.jit
+def _pipeline_producer_acquire(pipeline, state):
+    _mbarrier_wait_no_timeout(
+        pipeline.sync_object_empty.get_barrier(state.index), state.phase
+    )
+    pipeline.sync_object_full.arrive(state.index, pipeline.producer_mask)
+
+
+@cute.jit
+def _pipeline_producer_tail(pipeline, state):
+    for _ in cutlass.range_constexpr(pipeline.num_stages):
+        _mbarrier_wait_no_timeout(
+            pipeline.sync_object_empty.get_barrier(state.index), state.phase
+        )
+        state.advance()
+
+
+def _unsqueeze_last(tensor: cute.Tensor) -> cute.Tensor:
+    return cute.make_tensor(
+        tensor.iterator,
+        cute.append(tensor.layout, cute.make_layout((1,), stride=(0,))),
+    )
+
+
 @cute.jit
 def warp_mma_gemm(
     tiled_mma: cute.TiledMma,
@@ -138,29 +197,48 @@ def warp_mma_gemm_rs(
     valid_k_lo: Optional[Int32] = None,
 ):
     tCrB_copy_view = smem_thr_copy_B.retile(tCrB)
-    cute.copy(smem_thr_copy_B, tCsB[None, None, 0], tCrB_copy_view[None, None, 0])
-    for k in cutlass.range_constexpr(cute.size(tCrA.shape[2])):
-        if const_expr(k < cute.size(tCrA.shape[2]) - 1):
-            cute.copy(
-                smem_thr_copy_B,
-                tCsB[None, None, k + 1],
-                tCrB_copy_view[None, None, k + 1],
-            )
-        if const_expr(tCcB is not None):
-            # TMA bounds describe the whole packed allocation, not this image,
-            # and sliding-window tiles load pre-/post-window rows via TMA.
-            # Zero masked V lanes in registers: softmax P=0 does not suppress
-            # NaN (or Inf) in another sequence, tail, or out-of-window slot.
-            fragment = tCrB[None, None, k]
-            coordinates = tCcB[None, None, k]
-            for element in cutlass.range_constexpr(cute.size(fragment)):
-                k_coord = coordinates[element][1]
-                masked = k_coord >= valid_k
-                if const_expr(valid_k_lo is not None):
-                    masked = masked | (k_coord < valid_k_lo)
-                if masked:
-                    fragment[element] = tCrB.element_type(0.0)
-        cute.gemm(tiled_mma, acc, tCrA[None, None, k], tCrB[None, None, k], acc)
+    num_k = cute.size(tCrA.shape[2])
+    num_n_cpy = cute.size(tCsB.shape[1])
+    num_n_mma = cute.size(tCrB.shape[1])
+    n_ratio = num_n_mma // num_n_cpy
+    # Stream B one copy-atom N-slice at a time (2-slot pipelined) instead of
+    # double-buffering the full head_dim_v slice across k and k+1, lowering
+    # peak register pressure while keeping LDSM.x4 overlapped with HMMA.
+    cute.copy(smem_thr_copy_B, tCsB[None, 0, 0], tCrB_copy_view[None, 0, 0])
+    for k in cutlass.range_constexpr(num_k):
+        for n_c in cutlass.range_constexpr(num_n_cpy):
+            if const_expr(n_c + 1 < num_n_cpy):
+                cute.copy(
+                    smem_thr_copy_B,
+                    tCsB[None, n_c + 1, k],
+                    tCrB_copy_view[None, n_c + 1, k],
+                )
+            elif const_expr(k + 1 < num_k):
+                cute.copy(
+                    smem_thr_copy_B,
+                    tCsB[None, 0, k + 1],
+                    tCrB_copy_view[None, 0, k + 1],
+                )
+            for n_sub in cutlass.range_constexpr(n_ratio):
+                n_idx = n_c * n_ratio + n_sub
+                if const_expr(tCcB is not None):
+                    # TMA bounds describe the whole packed allocation, not this
+                    # image, and sliding-window tiles load pre-/post-window rows
+                    # via TMA. Zero masked V lanes in registers: softmax P=0
+                    # does not suppress NaN (or Inf) in another sequence, tail,
+                    # or out-of-window slot.
+                    fragment = tCrB[None, n_idx, k]
+                    coordinates = tCcB[None, n_idx, k]
+                    for element in cutlass.range_constexpr(cute.size(fragment)):
+                        k_coord = coordinates[element][1]
+                        masked = k_coord >= valid_k
+                        if const_expr(valid_k_lo is not None):
+                            masked = masked | (k_coord < valid_k_lo)
+                        if masked:
+                            fragment[element] = tCrB.element_type(0.0)
+                acc_n = _unsqueeze_last(acc[None, None, n_idx])
+                b_n = _unsqueeze_last(tCrB[None, n_idx, k])
+                cute.gemm(tiled_mma, acc_n, tCrA[None, None, k], b_n, acc_n)
 
 
 class ContiguousAttentionForwardKernel:
@@ -932,6 +1010,13 @@ class ContiguousAttentionForwardKernel:
 
         if warp_idx == self.producer_warp_idx:
             cute.arch.setmaxregister_decrease(self.num_producer_regs)
+            # Signal register release to consumer warps without blocking the
+            # producer so consumer setmaxnreg.inc succeeds on the first try.
+            cute.arch.barrier_arrive(
+                barrier_id=int(NamedBarrierFwd.RegAlloc),
+                number_of_threads=self.num_threads,
+                aligned=False,
+            )
             self.load(
                 mQ,
                 mK,
@@ -949,7 +1034,11 @@ class ContiguousAttentionForwardKernel:
                 SeqlenInfoCls,
                 TileSchedulerCls,
             )
-        elif warp_idx < self.num_compute_warps:
+        else:
+            _barrier_sync_unaligned(
+                barrier_id=int(NamedBarrierFwd.RegAlloc),
+                number_of_threads=self.num_threads,
+            )
             cute.arch.setmaxregister_increase(self.num_mma_regs)
             tidx = cute.arch.thread_idx()[0]
             self.mma(
@@ -1072,32 +1161,86 @@ class ContiguousAttentionForwardKernel:
                     list_n_block = block_info.n_block_from_list(
                         list_offset, list_count, list_i
                     )
-                    pipeline_k.producer_acquire(kv_producer_state)
+                    _pipeline_producer_acquire(pipeline_k, kv_producer_state)
                     load_K(src_idx=list_n_block, producer_state=kv_producer_state)
                     if const_expr(self.math_phase != "statistics"):
-                        pipeline_v.producer_acquire(kv_producer_state)
+                        _pipeline_producer_acquire(pipeline_v, kv_producer_state)
                         load_V(src_idx=list_n_block, producer_state=kv_producer_state)
                     kv_producer_state.advance()
             else:
                 for n_tile in cutlass.range(n_block_max - n_block_min, unroll=1):
                     n_block = n_block_max - 1 - n_tile
-                    pipeline_k.producer_acquire(kv_producer_state)
+                    _pipeline_producer_acquire(pipeline_k, kv_producer_state)
                     load_K(src_idx=n_block, producer_state=kv_producer_state)
                     if const_expr(self.math_phase != "statistics"):
-                        pipeline_v.producer_acquire(kv_producer_state)
+                        _pipeline_producer_acquire(pipeline_v, kv_producer_state)
                         load_V(src_idx=n_block, producer_state=kv_producer_state)
                     kv_producer_state.advance()
 
-            cute.arch.barrier(
+            _barrier_sync_unaligned(
                 barrier_id=int(NamedBarrierFwd.PFull),
                 number_of_threads=self.num_threads,
             )
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
 
-        pipeline_k.producer_tail(kv_producer_state.clone())
+        _pipeline_producer_tail(pipeline_k, kv_producer_state.clone())
         if const_expr(self.math_phase != "statistics"):
-            pipeline_v.producer_tail(kv_producer_state.clone())
+            _pipeline_producer_tail(pipeline_v, kv_producer_state.clone())
+
+    @cute.jit
+    def _flash_softmax_rescale_and_pack_p(
+        self,
+        acc_S: cute.Tensor,
+        acc_O: cute.Tensor,
+        softmax: Softmax,
+        is_first_n_block: cutlass.Constexpr,
+    ) -> cute.Tensor:
+        """Fuse row-wise online softmax, acc_O rescaling, and FP32->dtype P packing."""
+        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
+        acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
+        rP = cute.make_fragment_like(acc_S, self.dtype)
+        rP_mn = layout_utils.reshape_acc_to_mn(rP)
+
+        for r in cutlass.range_constexpr(int(softmax.num_rows)):
+            acc_S_row = acc_S_mn[r, None].load()
+            row_max_cur = cute_ops.fmax_reduce(
+                acc_S_row,
+                init_val=softmax.row_max[r]
+                if const_expr(not is_first_n_block)
+                else None,
+                arch=softmax.arch,
+            )
+            row_max_cur = cute.arch.warp_reduction_max(row_max_cur, threads_in_group=4)
+            row_max_prev = softmax.row_max[r]
+            softmax.row_max[r] = row_max_cur
+            row_max_cur = Float32(
+                cutlass.select_(row_max_cur == -Float32.inf, 0.0, row_max_cur)
+            )
+            row_max_cur_scaled = row_max_cur * softmax.scale_log2
+            acc_S_row_exp = cute.math.exp2(
+                acc_S_row * softmax.scale_log2 - row_max_cur_scaled,
+                fastmath=True,
+            )
+            if const_expr(is_first_n_block):
+                acc_S_row_sum = cute_ops.fadd_reduce(
+                    acc_S_row_exp, init_val=None, arch=softmax.arch
+                )
+            else:
+                row_scale_r = cute.math.exp2(
+                    (row_max_prev - row_max_cur) * softmax.scale_log2,
+                    fastmath=True,
+                )
+                acc_S_row_sum = cute_ops.fadd_reduce(
+                    acc_S_row_exp,
+                    init_val=softmax.row_sum[r] * row_scale_r,
+                    arch=softmax.arch,
+                )
+                acc_O_mn[r, None].store(acc_O_mn[r, None].load() * row_scale_r)
+            softmax.row_sum[r] = acc_S_row_sum
+            rP_mn[r, None].store(acc_S_row_exp.to(self.dtype))
+
+        return rP
 
     @cute.jit
     def mma_one_n_block(
@@ -1116,6 +1259,8 @@ class ContiguousAttentionForwardKernel:
         tSsQ: cute.Tensor,
         tSsK: cute.Tensor,
         tOsVt: cute.Tensor,
+        sK: cute.Tensor,
+        sVt: cute.Tensor,
         pipeline_k: b12x_pipeline.PipelineAsync,
         pipeline_v: b12x_pipeline.PipelineAsync,
         softmax: Softmax,
@@ -1124,6 +1269,7 @@ class ContiguousAttentionForwardKernel:
         head_idx: Int32,
         m_block: Int32,
         mask_fn: Callable,
+        mask_sub_fn: Optional[Callable] = None,
         aux_tensors=None,
         fastdiv_mods=None,
         is_first_n_block: cutlass.Constexpr = False,
@@ -1131,17 +1277,105 @@ class ContiguousAttentionForwardKernel:
         valid_k_hi: Optional[Int32] = None,
         valid_k_lo: Optional[Int32] = None,
     ):
-        pipeline_k.consumer_wait(
-            kv_consumer_state, pipeline_k.consumer_try_wait(kv_consumer_state)
+        # When acc_O + acc_S exceeds the per-thread register ceiling (e.g.
+        # tile_m=128, tile_n=128, head_dim_v=128 requires 256 FP32 accumulator
+        # regs before any operands), iterate over the already-staged sK/sVt
+        # tile in 32-column runtime subtiles so acc_O + acc_S fits in registers
+        # with zero local-memory spills.
+        sub_n = 32
+        split_n = (
+            self.math_phase == "flash"
+            and self.tile_n > sub_n
+            and self.tile_n % sub_n == 0
+            and self.tile_m * (self.tile_n + self.tile_hdimv)
+            > 208 * self.num_mma_threads
         )
+        if const_expr(split_n):
+            if const_expr(mask_sub_fn is None):
+                raise ValueError("mask_sub_fn is required when split_n is True")
+            num_sub = self.tile_n // sub_n
+            stage = kv_consumer_state.index if const_expr(self.num_stages > 1) else 0
+            sK_stage = sK[None, None, stage]
+            sVt_stage = sVt[None, None, stage]
+            _pipeline_consumer_wait(pipeline_k, kv_consumer_state)
+            for sub_idx in cutlass.range(num_sub, unroll=1):
+                sK_sub = cute.local_tile(
+                    sK_stage, (sub_n, self.tile_hdim), (sub_idx, 0)
+                )
+                tSsK_sub = smem_thr_copy_K.partition_S(sK_sub)
+                acc_shape_S = thr_mma_qk.partition_shape_C((self.tile_m, sub_n))
+                acc_S = cute.make_rmem_tensor(acc_shape_S, Float32)
+                acc_S.fill(0.0)
+                rQ = thr_mma_qk.make_fragment_A(tSrQ)
+                rK = thr_mma_qk.make_fragment_B(thr_mma_qk.partition_B(sK_sub))
+                warp_mma_gemm(
+                    thr_mma_qk,
+                    acc_S,
+                    rQ,
+                    rK,
+                    tSsQ,
+                    tSsK_sub,
+                    smem_thr_copy_Q,
+                    smem_thr_copy_K,
+                )
+                if sub_idx == num_sub - 1:
+                    pipeline_k.consumer_release(kv_consumer_state)
+                mask_sub_fn(acc_S, n_block=n_block * num_sub + sub_idx)
+                rP = self._flash_softmax_rescale_and_pack_p(
+                    acc_S,
+                    acc_O,
+                    softmax,
+                    is_first_n_block=False,
+                )
+                tOrP = layout_utils.reshape_acc_to_frgA(rP)
+                if sub_idx == 0:
+                    _pipeline_consumer_wait(pipeline_v, kv_consumer_state)
+                sVt_sub = cute.local_tile(
+                    sVt_stage, (self.tile_hdimv, sub_n), (0, sub_idx)
+                )
+                tOsVt_sub = smem_thr_copy_V.partition_S(sVt_sub)
+                rVt = thr_mma_pv.make_fragment_B(thr_mma_pv.partition_B(sVt_sub))
+                n_sub_base = n_block * self.tile_n + sub_idx * sub_n
+                warp_mma_gemm_rs(
+                    thr_mma_pv,
+                    acc_O,
+                    tOrP,
+                    rVt,
+                    tOsVt_sub,
+                    smem_thr_copy_V,
+                    tCcB=thr_mma_pv.partition_B(
+                        cute.make_identity_tensor((self.tile_hdimv, sub_n))
+                    )
+                    if const_expr(
+                        is_first_n_block or self.is_block_sparse or mask_v_bounds
+                    )
+                    else None,
+                    valid_k=(
+                        valid_k_hi - n_sub_base
+                        if const_expr(valid_k_hi is not None)
+                        else seqlen.seqlen_k - n_sub_base
+                    ),
+                    valid_k_lo=(
+                        valid_k_lo - n_sub_base
+                        if const_expr(valid_k_lo is not None)
+                        else None
+                    ),
+                )
+            pipeline_v.consumer_release(kv_consumer_state)
+            kv_consumer_state.advance()
+            return kv_consumer_state
+
+        _pipeline_consumer_wait(pipeline_k, kv_consumer_state)
         acc_shape_S = thr_mma_qk.partition_shape_C((self.tile_m, self.tile_n))
         acc_S = cute.make_rmem_tensor(acc_shape_S, Float32)
         acc_S.fill(0.0)
+        rQ = thr_mma_qk.make_fragment_A(tSrQ)
+        rK = thr_mma_qk.make_fragment_B(tSrK)
         warp_mma_gemm(
             thr_mma_qk,
             acc_S,
-            tSrQ,
-            tSrK,
+            rQ,
+            rK,
             tSsQ,
             tSsK[
                 None,
@@ -1158,29 +1392,32 @@ class ContiguousAttentionForwardKernel:
             rounded = acc_S.load().to(self.dtype).to(Float32)
             acc_S.store((rounded * softmax.softmax_scale).to(self.dtype).to(Float32))
         mask_fn(acc_S, n_block=n_block)
-        if const_expr(self.math_phase == "normalized"):
-            softmax.normalized_probabilities(acc_S)
-        else:
-            row_scale = softmax.online_softmax(
-                acc_S, is_first=is_first_n_block, check_inf=True
+        if const_expr(self.math_phase == "flash"):
+            rP = self._flash_softmax_rescale_and_pack_p(
+                acc_S,
+                acc_O,
+                softmax,
+                is_first_n_block=is_first_n_block,
             )
-            if const_expr(self.math_phase == "flash"):
-                softmax.rescale_O(acc_O, row_scale)
-
-        if const_expr(self.math_phase != "statistics"):
+        elif const_expr(self.math_phase == "normalized"):
+            softmax.normalized_probabilities(acc_S)
             rP = cute.make_fragment_like(acc_S, self.dtype)
             rP.store(acc_S.load().to(self.dtype))
+        else:
+            softmax.online_softmax(acc_S, is_first=is_first_n_block, check_inf=True)
+            rP = None
+
+        if const_expr(self.math_phase != "statistics"):
             tOrP = layout_utils.reshape_acc_to_frgA(rP)
 
-            pipeline_v.consumer_wait(
-                kv_consumer_state, pipeline_v.consumer_try_wait(kv_consumer_state)
-            )
+            _pipeline_consumer_wait(pipeline_v, kv_consumer_state)
             n_block_base = n_block * self.tile_n
+            rVt = thr_mma_pv.make_fragment_B(tOrVt)
             warp_mma_gemm_rs(
                 thr_mma_pv,
                 acc_O,
                 tOrP,
-                tOrVt,
+                rVt,
                 tOsVt[
                     None,
                     None,
@@ -1239,9 +1476,9 @@ class ContiguousAttentionForwardKernel:
     ):
         thr_mma_qk = tiled_mma_qk.get_slice(tidx)
         thr_mma_pv = tiled_mma_pv.get_slice(tidx)
-        tSrQ = thr_mma_qk.make_fragment_A(thr_mma_qk.partition_A(sQ))
-        tSrK = thr_mma_qk.make_fragment_B(thr_mma_qk.partition_B(sK[None, None, 0]))
-        tOrVt = thr_mma_pv.make_fragment_B(thr_mma_pv.partition_B(sVt[None, None, 0]))
+        tSrQ = thr_mma_qk.partition_A(sQ)
+        tSrK = thr_mma_qk.partition_B(sK[None, None, 0])
+        tOrVt = thr_mma_pv.partition_B(sVt[None, None, 0])
         acc_shape_O = thr_mma_pv.partition_shape_C((self.tile_m, self.tile_hdimv))
         acc_O = cute.make_rmem_tensor(acc_shape_O, Float32)
         cO = cute.make_identity_tensor((self.tile_m, self.tile_hdimv))
@@ -1283,7 +1520,7 @@ class ContiguousAttentionForwardKernel:
             m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
             del split_idx
             seqlen = SeqlenInfoCls(batch_idx)
-            cute.arch.mbarrier_wait(mbar_ptr_Q, phase=q_consumer_phase)
+            _mbarrier_wait_no_timeout(mbar_ptr_Q, q_consumer_phase)
             q_consumer_phase ^= 1
 
             softmax.reset()
@@ -1322,6 +1559,26 @@ class ContiguousAttentionForwardKernel:
                 fastdiv_mods=None,
                 mask_mod=self.mask_mod,
             )
+            mask_sub = AttentionMask(
+                self.tile_m,
+                32,
+                seqlen,
+                block_info.window_size_left,
+                block_info.window_size_right,
+                self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+            )
+            mask_sub_fn = partial(
+                mask_sub.apply_mask,
+                batch_idx=batch_idx,
+                head_idx=head_idx,
+                m_block=m_block,
+                thr_mma=thr_mma_qk,
+                mask_causal=self.is_causal,
+                mask_local=self.is_local,
+                aux_tensors=aux_tensors,
+                fastdiv_mods=None,
+                mask_mod=self.mask_mod,
+            )
 
             if const_expr(block_info.is_block_sparse):
                 list_offset, list_count = block_info.n_block_list(seqlen, m_block)
@@ -1344,6 +1601,8 @@ class ContiguousAttentionForwardKernel:
                         tSsQ,
                         tSsK,
                         tOsVt,
+                        sK,
+                        sVt,
                         pipeline_k,
                         pipeline_v,
                         softmax,
@@ -1352,6 +1611,7 @@ class ContiguousAttentionForwardKernel:
                         head_idx,
                         m_block,
                         partial(mask_fn, mask_seqlen=True),
+                        mask_sub_fn=partial(mask_sub_fn, mask_seqlen=True),
                         aux_tensors=aux_tensors,
                     )
             else:
@@ -1405,6 +1665,8 @@ class ContiguousAttentionForwardKernel:
                         tSsQ,
                         tSsK,
                         tOsVt,
+                        sK,
+                        sVt,
                         pipeline_k,
                         pipeline_v,
                         softmax,
@@ -1413,6 +1675,7 @@ class ContiguousAttentionForwardKernel:
                         head_idx,
                         m_block,
                         partial(mask_fn, mask_seqlen=True),
+                        mask_sub_fn=partial(mask_sub_fn, mask_seqlen=True),
                         aux_tensors=aux_tensors,
                         is_first_n_block=True,
                         valid_k_hi=tile_k_valid_hi,
@@ -1444,6 +1707,8 @@ class ContiguousAttentionForwardKernel:
                                 tSsQ,
                                 tSsK,
                                 tOsVt,
+                                sK,
+                                sVt,
                                 pipeline_k,
                                 pipeline_v,
                                 softmax,
@@ -1452,6 +1717,7 @@ class ContiguousAttentionForwardKernel:
                                 head_idx,
                                 m_block,
                                 partial(mask_fn, mask_seqlen=False),
+                                mask_sub_fn=partial(mask_sub_fn, mask_seqlen=False),
                                 aux_tensors=aux_tensors,
                                 mask_v_bounds=self.is_local,
                                 valid_k_hi=tile_k_valid_hi,
@@ -1487,6 +1753,8 @@ class ContiguousAttentionForwardKernel:
                             tSsQ,
                             tSsK,
                             tOsVt,
+                            sK,
+                            sVt,
                             pipeline_k,
                             pipeline_v,
                             softmax,
@@ -1495,6 +1763,7 @@ class ContiguousAttentionForwardKernel:
                             head_idx,
                             m_block,
                             partial(mask_fn, mask_seqlen=False),
+                            mask_sub_fn=partial(mask_sub_fn, mask_seqlen=False),
                             aux_tensors=aux_tensors,
                         )
                     n_block_max = n_block_min_before_local_mask
@@ -1520,6 +1789,8 @@ class ContiguousAttentionForwardKernel:
                                 tSsQ,
                                 tSsK,
                                 tOsVt,
+                                sK,
+                                sVt,
                                 pipeline_k,
                                 pipeline_v,
                                 softmax,
@@ -1528,6 +1799,7 @@ class ContiguousAttentionForwardKernel:
                                 head_idx,
                                 m_block,
                                 partial(mask_fn, mask_seqlen=False),
+                                mask_sub_fn=partial(mask_sub_fn, mask_seqlen=False),
                                 aux_tensors=aux_tensors,
                                 mask_v_bounds=True,
                                 valid_k_hi=tile_k_valid_hi,
@@ -1577,7 +1849,7 @@ class ContiguousAttentionForwardKernel:
                 )
 
             cute.arch.fence_view_async_shared()
-            cute.arch.barrier(
+            _barrier_sync_unaligned(
                 barrier_id=int(NamedBarrierFwd.PFull),
                 number_of_threads=self.num_threads,
             )

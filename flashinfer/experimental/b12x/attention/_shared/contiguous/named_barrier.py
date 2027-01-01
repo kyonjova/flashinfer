@@ -6,3 +6,4 @@ class NamedBarrierFwd(enum.IntEnum):
     PFull = enum.auto()
     PEmpty = enum.auto()
     KVConvert = enum.auto()
+    RegAlloc = enum.auto()
