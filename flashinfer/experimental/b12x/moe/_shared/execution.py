@@ -1023,10 +1023,10 @@ def plan_moe_weight_preparation(
                         "uniform-rate profiles; mixed-rate profiles "
                         "require quant_mode='w4a16'"
                     )
-                if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
+                if hidden_size % 128 != 0 or intermediate_size % 64 != 0:
                     raise ValueError(
                         "W4A8-MX trellis execution requires hidden_size % "
-                        "128 == 0 and intermediate_size % 128 == 0"
+                        "128 == 0 and intermediate_size % 64 == 0"
                     )
                 transforms.add(WeightPreparationTransform.W4A8_TRELLIS)
                 weight_layouts.add(PreparedWeightLayout.TRELLIS_NATIVE)
