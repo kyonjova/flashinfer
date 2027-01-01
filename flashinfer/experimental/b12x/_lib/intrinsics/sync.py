@@ -103,7 +103,7 @@ def st_release_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def spin_wait_global_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None):
-    """Spin-wait until *addr != expected (acquire semantics on load)."""
+    """Spin-wait until *addr != expected (relaxed poll, single acquire fence on exit)."""
     llvm.inline_asm(
         None,
         [
@@ -114,11 +114,12 @@ def spin_wait_global_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None):
         ".reg .pred %p0;\n"
         ".reg .s32 %val;\n"
         "spin_loop:\n"
-        "  ld.global.acquire.gpu.s32 %val, [$0];\n"
+        "  ld.relaxed.gpu.global.s32 %val, [$0];\n"
         "  setp.eq.s32 %p0, %val, $1;\n"
         "  @%p0 bra spin_loop;\n"
+        "  fence.acquire.gpu;\n"
         "}",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -129,7 +130,7 @@ def spin_wait_global_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None):
 
 @dsl_user_op
 def spin_wait_global_ge_i32(addr: Int64, target: Int32, *, loc=None, ip=None):
-    """Spin-wait until *addr >= target using acquire loads."""
+    """Spin-wait until *addr >= target (relaxed poll, single acquire fence on exit)."""
     llvm.inline_asm(
         None,
         [
@@ -140,11 +141,12 @@ def spin_wait_global_ge_i32(addr: Int64, target: Int32, *, loc=None, ip=None):
         ".reg .pred %p0;\n"
         ".reg .s32 %val;\n"
         "spin_loop_ge:\n"
-        "  ld.global.acquire.gpu.s32 %val, [$0];\n"
+        "  ld.relaxed.gpu.global.s32 %val, [$0];\n"
         "  setp.lt.s32 %p0, %val, $1;\n"
         "  @%p0 bra spin_loop_ge;\n"
+        "  fence.acquire.gpu;\n"
         "}",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

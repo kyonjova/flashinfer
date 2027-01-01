@@ -113,11 +113,12 @@ def _spin_wait_global_eq_i32(addr, expected, *, loc=None, ip=None):
         ".reg .pred %p0;\n"
         ".reg .s32 %val;\n"
         "spin_loop:\n"
-        "  ld.global.acquire.gpu.s32 %val, [$0];\n"
+        "  ld.relaxed.gpu.global.s32 %val, [$0];\n"
         "  setp.eq.s32 %p0, %val, $1;\n"
         "  @%p0 bra spin_loop;\n"
+        "  fence.acquire.gpu;\n"
         "}",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

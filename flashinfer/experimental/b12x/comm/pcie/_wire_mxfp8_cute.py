@@ -31,8 +31,6 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
@@ -74,8 +72,8 @@ from ._twoshot_cute import (
     _MAX_RANKS,
     _SELF_COUNTER_BYTES,
     _fence_sc_sys,
-    _ld_acquire_sys_u32,
     _ld_global_u32,
+    _ld_relaxed_sys_u32,
     _st_global_u32,
     _st_relaxed_sys_u32,
     _st_release_sys_u32,
@@ -86,24 +84,6 @@ SUPPORTED_RS_WIRES = ("bf16", "mxfp8", "wht_mxfp8")
 MAX_SMEM_ROW_ELEMS = 8192
 _WARP_SIZE = 32
 _DEFAULT_THREADS = 256
-
-
-@dsl_user_op
-def _ld_relaxed_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
-    """System-coherent load for one IPC-staged packed scale word."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(address).ir_value(loc=loc, ip=ip)],
-            "ld.relaxed.sys.global.u32 $0, [$1];",
-            "=r,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @cute.jit
@@ -369,9 +349,10 @@ class _WireMxfp8RSAGLaunch:
                 * Int64(4)
             )
             _st_release_sys_u32(peer_flag_address, value)
-            observed = _ld_acquire_sys_u32(self_flag_address)
+            observed = _ld_relaxed_sys_u32(self_flag_address)
             while observed != value:
-                observed = _ld_acquire_sys_u32(self_flag_address)
+                observed = _ld_relaxed_sys_u32(self_flag_address)
+            _fence_acquire_sys()
         cute.arch.barrier()
         _fence_acquire_sys()
 

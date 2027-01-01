@@ -151,6 +151,28 @@ def _load_acquire_sys_u32(
     )
 
 
+@dsl_user_op
+def _load_relaxed_sys_u32(
+    ptr: cute.Pointer,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.sys.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def block_pair_barrier(
     signals: Sequence[cute.Pointer],
@@ -202,13 +224,14 @@ def block_pair_barrier(
             peer_index = common_index + Int64(rank * _FLAG_STRIDE)
             mine_index = common_index + Int64(tidx) * Int64(_FLAG_STRIDE)
             _store_release_sys_u32(peer_signal + peer_index, value)
-            observed = _load_acquire_sys_u32(self_signal + mine_index)
+            observed = _load_relaxed_sys_u32(self_signal + mine_index)
             while observed != value:
-                observed = _load_acquire_sys_u32(self_signal + mine_index)
+                observed = _load_relaxed_sys_u32(self_signal + mine_index)
+            _fence_acquire_sys()
 
     cute.arch.sync_threads()
     # Establish formal PTX system-scope acquire semantics for every warp (including
-    # Warps 1..N that did not participate in Warp 0's ld.acquire.sys poll loop).
+    # Warps 1..N that did not participate in Warp 0's relaxed poll + acquire fence).
     _fence_acquire_sys()
 
 

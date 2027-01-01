@@ -3973,7 +3973,8 @@ def test_dcp_kv_gather_dedup_kernel_compiles_offline_sm120a_and_emits_expected_p
     assert "st.global.v4.u32" in ptx
     assert "fence.acq_rel.sys" in ptx
     assert "st.release.sys.global.u32" in ptx
-    assert "ld.acquire.sys.global.u32" in ptx
+    assert "ld.relaxed.sys.global.u32" in ptx
+    assert "ld.acquire.sys.global.u32" not in ptx
     assert "fence.acquire.sys" in ptx
     expected_u64_loads = 1 + int(eff_dst_i64)
     expected_u32_loads = (

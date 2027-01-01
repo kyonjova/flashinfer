@@ -257,7 +257,8 @@ def test_compile_and_ptx(mode, dtype, world, arch, tmp_path):
     for instruction in (
         "ld.relaxed.gpu.global.u64",
         "ld.acquire.sys.global.u32",
-        "ld.acquire.sys.global.u64",
+        "ld.relaxed.sys.global.u64",
+        "fence.acquire.sys;",
         "st.relaxed.sys.global.u64",
         "st.release.gpu.global.u64",
         "setp.ne.u64",
@@ -272,8 +273,10 @@ def test_compile_and_ptx(mode, dtype, world, arch, tmp_path):
         arch,
         ptx.count("ld.acquire.sys.global.u32"),
     )
+    assert "ld.acquire.sys.global.u64" not in ptx, mode
     if mode in ("ring2", "oneshot"):
-        assert "ld.acquire.gpu.global.u64" in ptx
+        assert "fence.acquire.gpu;" in ptx
+        assert "ld.acquire.gpu.global.u64" not in ptx, mode
     else:
         assert "ld.relaxed.sys.global.u64" in ptx
     _inspect_control_ptx(ptx, launch)

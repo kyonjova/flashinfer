@@ -254,7 +254,7 @@ def _publish_flag_sys(
 
 @dsl_user_op
 def _wait_flag_sys(flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None) -> None:
-    """Increment the expected value and wait with acquire-system loads."""
+    """Increment the expected value and poll with ld.relaxed.sys + exit fence.acquire.sys."""
 
     llvm.inline_asm(
         None,
@@ -271,10 +271,11 @@ def _wait_flag_sys(flag_addr: Int64, counter_addr: Int64, *, loc=None, ip=None) 
             add.u32 expected, expected, 1;
             st.global.u32 [$1], expected;
         dma_wait_again:
-            ld.acquire.sys.global.u32 observed, [$0];
+            ld.relaxed.sys.global.u32 observed, [$0];
             sub.s32 delta, observed, expected;
             setp.lt.s32 pending, delta, 0;
             @pending bra dma_wait_again;
+            fence.acquire.sys;
         }
         """,
         "l,l,~{memory}",
@@ -304,10 +305,11 @@ def _wait_flag_read_sys(
             ld.global.u32 $0, [$2];
             add.u32 $0, $0, 1;
         wait_reduce_again:
-            ld.acquire.sys.global.u32 observed, [$1];
+            ld.relaxed.sys.global.u32 observed, [$1];
             sub.s32 delta, observed, $0;
             setp.lt.s32 pending, delta, 0;
             @pending bra wait_reduce_again;
+            fence.acquire.sys;
         }""",
             "=r,l,l,~{memory}",
             has_side_effects=True,
@@ -711,7 +713,7 @@ class _AddLaunch:
                 )
             cute.arch.sync_threads()
             # Establish CTA-wide system-scope acquire ordering for Warps 1..7
-            # that did not participate in thread 0's ld.acquire.sys poll loop.
+            # that did not participate in thread 0's ld.relaxed.sys + exit fence.acquire.sys wait.
             _fence_acquire_sys()
         idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
         step = Int64(gdim) * Int64(_THREADS)

@@ -250,8 +250,8 @@ def test_wire_mxfp8_cute_ptx_and_protocol_contracts() -> None:
     barrier_src = inspect.getsource(_wire_mxfp8_cute._WireMxfp8RSAGLaunch._barrier)
     assert "_fence_sc_sys()" in barrier_src
     assert "_st_release_sys_u32(" in barrier_src
-    assert "_ld_acquire_sys_u32(" in barrier_src
-    assert "_fence_acquire_sys()" in barrier_src
+    assert "_ld_relaxed_sys_u32(" in barrier_src
+    assert barrier_src.count("_fence_acquire_sys()") == 2
 
     assert "pad_row < padded_rows" in kernel_src
 

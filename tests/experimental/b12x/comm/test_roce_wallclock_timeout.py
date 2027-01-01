@@ -76,16 +76,18 @@ def test_spin_until_eq_acquire_sys_ptx_wallclock_contract(
     ptx = compiled.__ptx__
     assert ptx and f".target {arch}" in ptx
     for token in (
-        "ld.acquire.sys.global.u64",
+        "ld.relaxed.sys.global.u64",
+        "fence.acquire.sys;",
         "%globaltimer",
         "mul.wide.u32",
         "sub.u64",
         "setp.ge.u64",
     ):
         assert token in ptx, (arch, sleep_ns, token)
+    assert "ld.acquire.sys.global.u64" not in ptx, (arch, sleep_ns)
 
-    # First acquire load must precede %globaltimer so ready flags incur zero timer reads.
-    assert ptx.index("ld.acquire.sys.global.u64") < ptx.index("%globaltimer")
+    # First relaxed poll load must precede %globaltimer so ready flags incur zero timer reads.
+    assert ptx.index("ld.relaxed.sys.global.u64") < ptx.index("%globaltimer")
     if sleep_ns > 0:
         assert f"nanosleep.u32 {sleep_ns};" in ptx
     else:

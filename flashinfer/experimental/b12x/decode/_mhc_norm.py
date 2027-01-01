@@ -266,11 +266,11 @@ def _mhc_spin_wait_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None) ->
             .reg .pred wait_p;
             .reg .s32 seen;
         mhc_fn_spin_eq:
-            ld.global.cg.s32 seen, [$0];
+            ld.relaxed.gpu.global.s32 seen, [$0];
             setp.ne.s32 wait_p, seen, $1;
             @wait_p nanosleep.u32 16;
             @wait_p bra mhc_fn_spin_eq;
-            ld.global.acquire.gpu.s32 seen, [$0];
+            fence.acquire.gpu;
         }
         """,
         "l,r,~{memory}",

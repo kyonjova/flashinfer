@@ -94,15 +94,15 @@ def _st_global_u32(address: Int64, value: Uint32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _ld_acquire_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
-    """Acquire-ordered flag load used by the block-pair barrier."""
+def _ld_relaxed_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
+    """System-coherent relaxed flag poll load paired with an exit acquire fence."""
 
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
-            "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l,~{memory}",
+            "ld.relaxed.sys.global.u32 $0, [$1];",
+            "=r,l",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -355,12 +355,13 @@ class _TwoShotLaunch:
                 * Int64(4)
             )
             _st_release_sys_u32(peer_counter_address, value)
-            # System-scope acquire orders this block's subsequent peer staging
-            # reads after peer release; CTA barrier + acquire fence extend it to
-            # every warp on SM120.
-            observed = _ld_acquire_sys_u32(self_counter_address)
+            # Poll with ld.relaxed.sys (zero CCTL.IVALL L1D wipes per iteration),
+            # then establish the system-scope acquire edge once on exit before
+            # the CTA barrier and all-warp fence extend it to every warp.
+            observed = _ld_relaxed_sys_u32(self_counter_address)
             while observed != value:
-                observed = _ld_acquire_sys_u32(self_counter_address)
+                observed = _ld_relaxed_sys_u32(self_counter_address)
+            _fence_acquire_sys()
         cute.arch.barrier()
         _fence_acquire_sys()
 

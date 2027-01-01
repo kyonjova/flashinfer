@@ -47,8 +47,8 @@ def test_twoshot_layout_rejects_invalid_contracts(
 
 
 def test_twoshot_barrier_intrinsics_pin_native_ptx_modifiers() -> None:
-    assert "ld.acquire.sys.global.u32" in inspect.getsource(
-        _twoshot_cute._ld_acquire_sys_u32
+    assert "ld.relaxed.sys.global.u32" in inspect.getsource(
+        _twoshot_cute._ld_relaxed_sys_u32
     )
     assert "st.release.sys.global.u32" in inspect.getsource(
         _twoshot_cute._st_release_sys_u32
@@ -59,6 +59,9 @@ def test_twoshot_barrier_intrinsics_pin_native_ptx_modifiers() -> None:
     assert "fence.acq_rel.sys" in inspect.getsource(_twoshot_cute._fence_acq_rel_sys)
     assert "fence.acquire.sys" in inspect.getsource(_twoshot_cute._fence_acquire_sys)
     assert "fence.sc.sys" in inspect.getsource(_twoshot_cute._fence_sc_sys)
+    barrier_source = inspect.getsource(_twoshot_cute._TwoShotLaunch._barrier)
+    assert "_ld_relaxed_sys_u32" in barrier_source
+    assert "_fence_acquire_sys" in barrier_source
 
 
 def test_twoshot_payload_paths_pin_native_ptx_address_spaces() -> None:

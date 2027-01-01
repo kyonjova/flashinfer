@@ -2,10 +2,10 @@
 
 Payload slots and flags live in pinned host memory that the NIC writes by
 RDMA and the GPU reads in place, so every access to them is spelled out with
-system scope: ``ld.relaxed.sys`` for payload packs, ``ld.acquire.sys`` for the
-arrival flag, ``st.relaxed.sys`` plus ``fence.sc.sys`` for the doorbell the
-proxy thread polls.  Keeping them as small user ops makes the protocol
-explicit and independent of compiler defaults.
+system scope: ``ld.relaxed.sys`` for payload packs, ``ld.relaxed.sys`` plus a
+single exit ``fence.acquire.sys`` for the arrival flag, ``st.relaxed.sys`` plus
+``fence.sc.sys`` for the doorbell the proxy thread polls.  Keeping them as small
+user ops makes the protocol explicit and independent of compiler defaults.
 """
 
 from __future__ import annotations
@@ -188,23 +188,26 @@ def spin_until_eq_acquire_sys_u64(
                 .reg .pred pending, expired;
                 .reg .b64 seen, t0, now, elapsed, budget;
                 mov.u32 $0, 0;
-                ld.acquire.sys.global.u64 seen, [$1];
+                ld.relaxed.sys.global.u64 seen, [$1];
                 setp.ne.u64 pending, seen, $2;
-                @!pending bra roce_done;
+                @!pending bra roce_acquire;
                 setp.eq.u32 expired, $3, 0;
                 @expired bra roce_timeout;
                 mov.u64 t0, %globaltimer;
                 mul.wide.u32 budget, $3, 1000;
             roce_wait:
-                {sleep_stmt}ld.acquire.sys.global.u64 seen, [$1];
+                {sleep_stmt}ld.relaxed.sys.global.u64 seen, [$1];
                 setp.ne.u64 pending, seen, $2;
-                @!pending bra roce_done;
+                @!pending bra roce_acquire;
                 mov.u64 now, %globaltimer;
                 sub.u64 elapsed, now, t0;
                 setp.ge.u64 expired, elapsed, budget;
                 @!expired bra roce_wait;
             roce_timeout:
                 mov.u32 $0, 1;
+                bra roce_done;
+            roce_acquire:
+                fence.acquire.sys;
             roce_done:
             }}
             """
@@ -217,7 +220,7 @@ def spin_until_eq_acquire_sys_u64(
                 Uint32(limit).ir_value(loc=loc, ip=ip),
             ],
             ptx,
-            "=&r,l,l,r",
+            "=&r,l,l,r,~{memory}",
             loc=loc,
             ip=ip,
         )
@@ -241,9 +244,10 @@ def spin_until_eq_acquire_gpu_u64(
             .reg .pred pending;
             .reg .b64 seen;
         roce_gpu_wait:
-            ld.acquire.gpu.global.u64 seen, [$0];
+            ld.relaxed.gpu.global.u64 seen, [$0];
             setp.ne.u64 pending, seen, $1;
             @pending bra roce_gpu_wait;
+            fence.acquire.gpu;
         }
         """
     else:
@@ -252,12 +256,13 @@ def spin_until_eq_acquire_gpu_u64(
             .reg .pred pending;
             .reg .b64 seen;
         roce_gpu_wait:
-            ld.acquire.gpu.global.u64 seen, [$0];
+            ld.relaxed.gpu.global.u64 seen, [$0];
             setp.ne.u64 pending, seen, $1;
             @!pending bra roce_gpu_done;
             nanosleep.u32 {sleep_ns_int};
             bra roce_gpu_wait;
         roce_gpu_done:
+            fence.acquire.gpu;
         }}
         """
     _asm(
@@ -267,7 +272,7 @@ def spin_until_eq_acquire_gpu_u64(
             Uint64(expected).ir_value(loc=loc, ip=ip),
         ],
         ptx,
-        "l,l",
+        "l,l,~{memory}",
         loc=loc,
         ip=ip,
     )

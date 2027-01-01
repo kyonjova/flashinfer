@@ -31,7 +31,7 @@ from ._dcp_cute_common import (
     _FLAG_STRIDE,
     _fence_acq_rel_sys,
     _fence_acquire_sys,
-    _load_acquire_sys_u32,
+    _load_relaxed_sys_u32,
     _store_release_sys_u32,
     block_pair_barrier,
 )
@@ -154,9 +154,10 @@ def _subset_pair_barrier(
                 * Int64(_MAX_RANKS * _FLAG_STRIDE)
             )
             mine_index = common_index + Int64(peer * _FLAG_STRIDE)
-            observed = _load_acquire_sys_u32(self_signal + mine_index)
+            observed = _load_relaxed_sys_u32(self_signal + mine_index)
             while observed != value:
-                observed = _load_acquire_sys_u32(self_signal + mine_index)
+                observed = _load_relaxed_sys_u32(self_signal + mine_index)
+        _fence_acquire_sys()
     cute.arch.sync_threads()
     _fence_acquire_sys()
 
@@ -202,9 +203,10 @@ def _subset_pair_barrier_ro(
         flag_addr = Int64((peer_sig + peer_index).toint())
         flush_addr = Int64((peer_sig + peer_index + Int64(1)).toint())
         flush_and_store_release_sys_u32(flush_addr, flag_addr, value)
-        observed = _load_acquire_sys_u32(self_signal + mine_index)
+        observed = _load_relaxed_sys_u32(self_signal + mine_index)
         while observed != value:
-            observed = _load_acquire_sys_u32(self_signal + mine_index)
+            observed = _load_relaxed_sys_u32(self_signal + mine_index)
+        _fence_acquire_sys()
     cute.arch.sync_threads()
     _fence_acquire_sys()
 
@@ -246,9 +248,10 @@ def _pair_signal_wait(
             (slot * Int64(max_blocks) + Int64(bidx)) * Int64(_MAX_RANKS * _FLAG_STRIDE)
         )
         mine_index = common_index + Int64(partner * _FLAG_STRIDE)
-        observed = _load_acquire_sys_u32(self_signal + mine_index)
+        observed = _load_relaxed_sys_u32(self_signal + mine_index)
         while observed != value:
-            observed = _load_acquire_sys_u32(self_signal + mine_index)
+            observed = _load_relaxed_sys_u32(self_signal + mine_index)
+        _fence_acquire_sys()
     cute.arch.sync_threads()
     _fence_acquire_sys()
 

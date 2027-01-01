@@ -70,10 +70,11 @@ def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
           mad.wide.u32 from,o,128,$5;
           add.u64 from,from,region;
           st.release.sys.global.u32 [to],$7;
-          AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
+          AGAIN: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending nanosleep.u32 24;
           @pending bra AGAIN;
+          fence.acquire.sys;
           DONE:
           bar.sync 0;
           fence.acquire.sys;
@@ -108,10 +109,11 @@ def _signal_one_peer(peer_ptr, own, row, gen, self_id, peer_id, region: tl.const
           mad.wide.u32 from,o,128,$2;
           add.u64 from,from,region;
           st.release.sys.global.u32 [to],$4;
-          AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$4;
+          AGAIN: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending nanosleep.u32 24;
           @pending bra AGAIN;
+          fence.acquire.sys;
           DONE:
           bar.sync 0;
           fence.acquire.sys;
@@ -173,16 +175,18 @@ def _grid_pair_sync(
           add.u64 to,$1,$5;
           add.u64 from,$2,$6;
           st.release.sys.global.u32 [to],$4;
-          AGAIN_PEER: ld.acquire.sys.global.u32 seen,[from];
+          AGAIN_PEER: ld.relaxed.sys.global.u32 seen,[from];
           sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending bra AGAIN_PEER;
+          fence.acquire.sys;
           st.release.gpu.global.u32 [rel],$4;
           bra DONE;
-          WAIT_REL: ld.acquire.gpu.global.u32 seen,[rel];
+          WAIT_REL: ld.relaxed.gpu.global.u32 seen,[rel];
           sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
+          fence.acquire.gpu;
           DONE:
           bar.sync 0;
           fence.acquire.sys;
@@ -254,25 +258,27 @@ def _grid_peers_sync(
           W0: setp.eq.u32 skip,$8,0;
           @skip bra W1;
           add.u64 from,$5,$11;
-          A0: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A0;
+          A0: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A0;
           W1: setp.eq.u32 skip,$8,1;
           @skip bra W2;
           add.u64 from,$5,$12;
-          A1: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A1;
+          A1: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A1;
           W2: setp.eq.u32 skip,$8,2;
           @skip bra W3;
           add.u64 from,$5,$13;
-          A2: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A2;
+          A2: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A2;
           W3: setp.eq.u32 skip,$8,3;
           @skip bra RELEASE;
           add.u64 from,$5,$14;
-          A3: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A3;
-          RELEASE: st.release.gpu.global.u32 [rel],$7;
+          A3: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A3;
+          RELEASE: fence.acquire.sys;
+          st.release.gpu.global.u32 [rel],$7;
           bra DONE;
-          WAIT_REL: ld.acquire.gpu.global.u32 seen,[rel];
+          WAIT_REL: ld.relaxed.gpu.global.u32 seen,[rel];
           sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
+          fence.acquire.gpu;
           DONE:
           bar.sync 0;
           fence.acquire.sys;
@@ -302,7 +308,7 @@ def _grid_peers_sync(
 
 @triton.jit
 def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
-    """Per-CTA 3-peer barrier with all-warp BAR1 drain and tight acquire spin."""
+    """Per-CTA 3-peer barrier with all-warp BAR1 drain and tight relaxed spin + exit fence.acquire."""
     tl.inline_asm_elementwise(
         asm="""{
           .reg .pred sel,pending;
@@ -328,9 +334,10 @@ def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.con
           mad.wide.u32 from,o,128,$5;
           add.u64 from,from,region;
           st.release.sys.global.u32 [to],$7;
-          AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
+          AGAIN: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending bra AGAIN;
+          fence.acquire.sys;
           DONE:
           bar.sync 0;
           fence.acquire.sys;
@@ -376,16 +383,18 @@ def _grid_pair_sync_fast(
           add.u64 to,$1,$5;
           add.u64 from,$2,$6;
           st.release.sys.global.u32 [to],$4;
-          AGAIN_PEER: ld.acquire.sys.global.u32 seen,[from];
+          AGAIN_PEER: ld.relaxed.sys.global.u32 seen,[from];
           sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending bra AGAIN_PEER;
+          fence.acquire.sys;
           st.release.gpu.global.u32 [rel],$4;
           bra DONE;
-          WAIT_REL: ld.acquire.gpu.global.u32 seen,[rel];
+          WAIT_REL: ld.relaxed.gpu.global.u32 seen,[rel];
           sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
+          fence.acquire.gpu;
           DONE:
           bar.sync 0;
           fence.acquire.sys;
@@ -457,25 +466,27 @@ def _grid_peers_sync_fast(
           W0: setp.eq.u32 skip,$8,0;
           @skip bra W1;
           add.u64 from,$5,$11;
-          A0: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A0;
+          A0: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A0;
           W1: setp.eq.u32 skip,$8,1;
           @skip bra W2;
           add.u64 from,$5,$12;
-          A1: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A1;
+          A1: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A1;
           W2: setp.eq.u32 skip,$8,2;
           @skip bra W3;
           add.u64 from,$5,$13;
-          A2: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A2;
+          A2: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A2;
           W3: setp.eq.u32 skip,$8,3;
           @skip bra RELEASE;
           add.u64 from,$5,$14;
-          A3: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A3;
-          RELEASE: st.release.gpu.global.u32 [rel],$7;
+          A3: ld.relaxed.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7; setp.lt.s32 pending,diff,0; @pending bra A3;
+          RELEASE: fence.acquire.sys;
+          st.release.gpu.global.u32 [rel],$7;
           bra DONE;
-          WAIT_REL: ld.acquire.gpu.global.u32 seen,[rel];
+          WAIT_REL: ld.relaxed.gpu.global.u32 seen,[rel];
           sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
+          fence.acquire.gpu;
           DONE:
           bar.sync 0;
           fence.acquire.sys;

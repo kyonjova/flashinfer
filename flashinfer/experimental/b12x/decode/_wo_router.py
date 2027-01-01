@@ -159,8 +159,8 @@ def _halfwarp_reduce_sum_f32(val: Float32, *, loc=None, ip=None) -> Float32:
 def _wo_spin_wait_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None) -> None:
     """Acquire spin-wait for per-group WO-A -> WO-B readiness (self-resetting monotonic tag).
 
-    Polls L2 via ``ld.global.cg.s32`` (zero SM L1 invalidations while waiting) and performs
-    a single ``ld.global.acquire.gpu.s32`` upon exit to establish the acquire edge.
+    Polls via ``ld.relaxed.gpu.global.s32`` (zero SM L1 invalidations while waiting) and
+    performs a single ``fence.acquire.gpu`` upon exit to establish the acquire edge.
     """
     llvm.inline_asm(
         None,
@@ -173,11 +173,11 @@ def _wo_spin_wait_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None) -> 
             .reg .pred wait_p;
             .reg .s32 seen;
         wo_grp_spin_eq:
-            ld.global.cg.s32 seen, [$0];
+            ld.relaxed.gpu.global.s32 seen, [$0];
             setp.ne.s32 wait_p, seen, $1;
             @wait_p nanosleep.u32 16;
             @wait_p bra wo_grp_spin_eq;
-            ld.global.acquire.gpu.s32 seen, [$0];
+            fence.acquire.gpu;
         }
         """,
         "l,r,~{memory}",

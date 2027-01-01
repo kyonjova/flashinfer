@@ -540,9 +540,10 @@ def pcie_arrive_and_wait(
             add.u64 wait_addr, $2, slot_off;
             st.release.sys.global.u32 [peer_addr], val;
         wait_again:
-            ld.acquire.sys.global.u32 seen, [wait_addr];
+            ld.relaxed.sys.global.u32 seen, [wait_addr];
             setp.eq.u32 done, seen, val;
 {sleep_line}            @!done bra wait_again;
+            fence.acquire.sys;
         }}
         """,
         "l,l,l,l,~{memory}",
@@ -765,12 +766,13 @@ def spin_until_changed_acquire_gpu(
             .reg .pred same;
             .reg .b32 seen;
         generation_wait:
-            ld.acquire.gpu.global.u32 seen, [$0];
+            ld.relaxed.gpu.global.u32 seen, [$0];
             setp.eq.u32 same, seen, $1;
             @same bra generation_wait;
+            fence.acquire.gpu;
         }
         """,
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

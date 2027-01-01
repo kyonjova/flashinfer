@@ -348,8 +348,8 @@ def test_block_pair_barrier_selects_once_and_keeps_scaled_offsets_int64() -> Non
     assert "peer_signal_address = Int64(signals[peer].toint())" in body
     assert prefix.count("_fence_acq_rel_sys()") == 1
     assert body.count("_store_release_sys_u32(") == 1
-    assert body.count("_load_acquire_sys_u32(") == 2
-    assert body.count("_fence_acquire_sys()") == 1
+    assert body.count("_load_relaxed_sys_u32(") == 2
+    assert body.count("_fence_acquire_sys()") == 2
     assert "Int64(bidx) * Int64(_MAX_RANKS)" in body
     assert "Int64(tidx) * Int64(_FLAG_STRIDE)" in body
     assert (

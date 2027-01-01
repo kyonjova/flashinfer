@@ -1184,11 +1184,11 @@ def _spin_wait_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None) -> Non
             .reg .pred wait_p;
             .reg .s32 seen;
         decode_spin_eq:
-            ld.global.cg.s32 seen, [$0];
+            ld.relaxed.gpu.global.s32 seen, [$0];
             setp.ne.s32 wait_p, seen, $1;
             @wait_p nanosleep.u32 16;
             @wait_p bra decode_spin_eq;
-            ld.global.acquire.gpu.s32 seen, [$0];
+            fence.acquire.gpu;
         }
         """,
         "l,r,~{memory}",
@@ -1213,11 +1213,11 @@ def _spin_wait_eq_i32_long(addr: Int64, expected: Int32, *, loc=None, ip=None) -
             .reg .pred wait_p;
             .reg .s32 seen;
         decode_spin_eq_long:
-            ld.global.cg.s32 seen, [$0];
+            ld.relaxed.gpu.global.s32 seen, [$0];
             setp.ne.s32 wait_p, seen, $1;
             @wait_p nanosleep.u32 32;
             @wait_p bra decode_spin_eq_long;
-            ld.global.acquire.gpu.s32 seen, [$0];
+            fence.acquire.gpu;
         }
         """,
         "l,r,~{memory}",
@@ -1247,12 +1247,12 @@ def _spin_wait_ready_tile_u32(
                 .reg .u32 seen;
                 .reg .u32 ep;
             decode_spin_rtile:
-                ld.global.cg.u32 seen, [$1];
+                ld.relaxed.gpu.global.u32 seen, [$1];
                 shr.u32 ep, seen, 8;
                 setp.ne.u32 wait_p, ep, $2;
                 @wait_p nanosleep.u32 16;
                 @wait_p bra decode_spin_rtile;
-                ld.global.acquire.gpu.u32 seen, [$1];
+                fence.acquire.gpu;
                 and.b32 $0, seen, 255;
             }
             """,
