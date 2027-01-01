@@ -534,6 +534,13 @@ def _collect_expr_names(expr: ast.AST) -> set[str]:
         for elt in expr.elts:
             names |= _collect_expr_names(elt)
         return names
+    if isinstance(expr, ast.Call):
+        names = set()
+        for arg in expr.args:
+            names |= _collect_expr_names(arg)
+        for kw in expr.keywords:
+            names |= _collect_expr_names(kw.value)
+        return names
     return set()
 
 
@@ -742,8 +749,22 @@ def scan_sources_for_pdl_wait_violations(
     }
     class_methods, class_attr_classes = _build_class_index(list(parsed.values()))
     repo_launched_triton_pdl: set[str] = set()
+    module_assigns: dict[str, set[str]] = {}
     for tree in parsed.values():
         repo_launched_triton_pdl.update(_extract_triton_pdl_targets(tree))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                rhs_names = _collect_expr_names(node.value)
+                for lhs in node.targets:
+                    if isinstance(lhs, ast.Name):
+                        module_assigns.setdefault(lhs.id, set()).update(rhs_names)
+    queue = list(repo_launched_triton_pdl)
+    while queue:
+        sym = queue.pop()
+        for target in module_assigns.get(sym, ()):
+            if target not in repo_launched_triton_pdl:
+                repo_launched_triton_pdl.add(target)
+                queue.append(target)
     extra_triton = frozenset(repo_launched_triton_pdl)
 
     total_checked = 0
