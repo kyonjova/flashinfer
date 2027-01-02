@@ -6,10 +6,16 @@ from functools import partial
 
 import torch
 
-from b12x._lib.compile_plan import attach_programs, load_programs
+from b12x._lib.compile_plan import (
+    attach_programs,
+    load_programs,
+    offline_compile_worker_active,
+    planning,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compiler import run_compiled
+from b12x._lib.utils.cuda_context import cuda_device_context
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation._efficiency import capture_autotune_effort
@@ -522,6 +528,9 @@ def prepare_fused_post_engram_mix_blocks4(
         threads=threads,
         cs_store=cs_store,
     )
+    if not offline_compile_worker_active() and not planning():
+        with cuda_device_context(ordinal):
+            load_programs(compiled)
     eps_f = float(eps)
     expect_mask = bool(has_mask)
 

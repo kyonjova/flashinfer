@@ -154,6 +154,8 @@ def _planning_artifacts(
         if value._resolved is None:
             yield value.__b12x_programs__[0]
         return
+    if isinstance(value, CompiledCuTeProgram):
+        return
     dependencies = getattr(value, "__b12x_dependencies__", None)
     if dependencies is not None:
         children = dependencies

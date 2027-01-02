@@ -389,19 +389,21 @@ def test_hyperconnection_engram_mix_blocks4_and_fused_post_engram_and_combine_no
             ),
             invocation={"operation": "combine_norm", "zero_centered": True},
         )
+        from b12x.norm.hyperconnection import _impl as _hc_impl
+
         with PreparationSession(device=device, autotune=False) as session:
             session.prepare(
                 (
                     plan_cn.request(
                         name=f"cn-{h_size}",
                         prepare_call=lambda st: PreparedCall(
-                            run=lambda: hyperconnection.run_combine_norm(
+                            run=lambda: _hc_impl.run_combine_norm_impl(
                                 st_cn,
                                 blk_out,
                                 inj,
                                 nw,
                                 eps=1e-6,
-                                plan=plan_cn,
+                                plan=st,
                                 zero_centered=True,
                             )
                         ),
