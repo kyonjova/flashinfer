@@ -2129,20 +2129,24 @@ def _sm121_csf_default_config(
         if not _csf_inline_eligible(query, config):
             return config
         # Wide-expert scale planes and high-expert-count tables (E >= 256,
-        # top_k >= 16) whose expected active expanded NVFP4 scale bytes exceed
-        # SM121 L2 spill out of L2 during decode; smaller active working sets
-        # keep expanded scales resident in L2.
+        # top_k >= 16) whose active expanded NVFP4 scale bytes exceed SM121 L2
+        # spill out of L2 during decode; smaller active working sets keep
+        # expanded scales resident in L2.
+        from ._impl import _nvfp4_routed_scale_bytes
+
+        l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+        routed_bytes, _ = _nvfp4_routed_scale_bytes(query)
         if (
             query.intermediate_size >= 1024
             and (
                 query.hidden_size >= 7168
                 or (query.hidden_size >= 6144 and query.num_tokens >= 8)
             )
+            and routed_bytes > l2_bytes
         ) or (
             query.num_experts >= 256
             and query.top_k >= 16
-            and _nvfp4_expected_active_scale_bytes(query)
-            > resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+            and _nvfp4_expected_active_scale_bytes(query) > l2_bytes
         ):
             return replace(config, csf_inline_scales=True)
         return config

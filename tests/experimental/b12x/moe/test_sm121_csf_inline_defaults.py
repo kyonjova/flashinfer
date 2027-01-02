@@ -123,9 +123,10 @@ def _assert_reachable_and_off_singleton(
 
 
 def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
-    # Wide experts with H >= 7168, I >= 1024 (DeepSeek-V4.1, Kimi) inline from M=1.
+    # Wide experts with H >= 7168, I >= 1024 (DeepSeek-V4.1, Kimi) keep expanded
+    # scales while the routed scale planes fit in L2 and inline once they spill.
     for h, inter, e in ((7168, 2048, 256), (7168, 1024, 384)):
-        for m in (1, 4, 16, 32):
+        for m, inline in ((1, False), (4, True)):
             q = _make_query(
                 quant_mode="nvfp4",
                 num_experts=e,
@@ -137,20 +138,13 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
             cfg = _assert_reachable_and_off_singleton(q, SM121)
             assert cfg.backend == "micro"
             assert cfg.nvfp4_decode_tc is True
-            assert cfg.csf_inline_scales is True
-            # Expanded alternative remains reachable (zero pruning).
+            assert cfg.csf_inline_scales is inline
+            # The other scale mode remains reachable (zero pruning).
             default_choices = [c for _, c in TUNING.choices(q, SM121)]
-            assert replace(cfg, csf_inline_scales=False) in default_choices
+            assert replace(cfg, csf_inline_scales=not inline) in default_choices
 
-    # GLM-5.3 (H=6144, I=1024) stays expanded below M=8 and inlines at M >= 8.
-    for m, expected in (
-        (1, False),
-        (4, False),
-        (7, False),
-        (8, True),
-        (16, True),
-        (32, True),
-    ):
+    # GLM-5.3 (H=6144, I=1024) stays expanded below M=8.
+    for m in (1, 4, 7):
         q = _make_query(
             quant_mode="nvfp4",
             num_experts=256,
@@ -161,14 +155,14 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
         )
         cfg = _assert_contract_fast(q, SM121)
         assert cfg.nvfp4_decode_tc is True
-        assert cfg.csf_inline_scales is expected
+        assert cfg.csf_inline_scales is False
 
     # Smaller experts stay on expanded scales where active scales fit in L2.
     for e, h, inter, k, m in (
         (256, 2048, 512, 8, 16),
         (512, 2560, 512, 10, 16),
-        (128, 4096, 1024, 8, 16),
-        (256, 7168, 512, 8, 16),
+        (128, 2048, 1024, 8, 15),
+        (40, 1536, 1024, 8, 32),
     ):
         q = _make_query(
             quant_mode="nvfp4",
@@ -193,6 +187,147 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
         csf_inline_scales_versioned=False,
     )
     assert _assert_contract_fast(q_unver, SM121).csf_inline_scales is False
+
+
+def test_nvfp4_routed_scale_bytes_accounts_for_activation() -> None:
+    from b12x.moe.fused_moe._impl import _nvfp4_routed_scale_bytes
+
+    q = _make_query(num_tokens=8, top_k=6, hidden_size=6144, intermediate_size=1024)
+    for activation, planes in (("silu", 3), ("clamped_relu2", 2)):
+        per_expert = planes * 6144 * 1024 // 16
+        assert _nvfp4_routed_scale_bytes(replace(q, activation=activation)) == (
+            48 * per_expert,
+            256 * per_expert,
+        )
+
+
+def test_sm121_nvfp4_csf_decode_micro_boundary() -> None:
+    # All four cases exceed twice L2, including 54 MiB for k=6.
+    for k, inter in ((5, 2048), (6, 1024), (7, 1024), (8, 1024)):
+        q = _make_query(
+            num_tokens=8, top_k=k, hidden_size=6144, intermediate_size=inter
+        )
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.backend == ("micro" if k < 8 else "dynamic")
+        assert cfg.nvfp4_decode_tc == (k < 8)
+        assert cfg.csf_inline_scales is True
+
+
+def test_sm121_nvfp4_csf_decode_defaults_to_inline_dynamic_past_l2() -> None:
+    # Routed scale planes at or above twice the 24 MiB L2 select inline dynamic.
+    for e, h, inter, k, m in (
+        (256, 7168, 2048, 8, 8),
+        (256, 7168, 1024, 4, 16),
+        (288, 4096, 1024, 8, 8),
+        (256, 6144, 1024, 8, 8),
+        (256, 6144, 1024, 8, 32),
+        (128, 4096, 768, 8, 12),
+        (128, 2048, 1024, 8, 16),
+        (256, 2560, 512, 8, 32),
+    ):
+        q = _make_query(
+            quant_mode="nvfp4",
+            num_experts=e,
+            hidden_size=h,
+            intermediate_size=inter,
+            top_k=k,
+            num_tokens=m,
+        )
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == 16
+        assert cfg.nvfp4_decode_tc is False
+        assert cfg.csf_inline_scales is True
+        # Tuning on correlated routes can recover the previous default,
+        # including its scale layout, without changing the untuned path.
+        previous = MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+            nvfp4_decode_tc=True,
+            csf_inline_scales=h >= 6144,
+        )
+        assert previous in [c for _, c in TUNING.choices(q, SM121)]
+        # Checkpoints without CSF scales keep nvfp4_decode_tc.
+        native = replace(q, csf_inline_scales=False, csf_inline_scales_versioned=False)
+        assert _assert_contract_fast(native, SM121).nvfp4_decode_tc is True
+
+
+def test_sm121_nvfp4_csf_decode_route_planner() -> None:
+    q = _make_query(
+        num_experts=128, hidden_size=2048, intermediate_size=768, num_tokens=24
+    )
+    cfg = _assert_reachable_and_off_singleton(q, SM121)
+    assert cfg.route_planner == "triton"
+    assert replace(cfg, route_planner="internal") in [
+        c for _, c in TUNING.choices(q, SM121)
+    ]
+
+    for other in (
+        replace(q, controls=FrozenMapping({"dynamic_work_source": "ready_queue"})),
+        replace(q, controls=FrozenMapping({"dynamic_tile_mn": (16, 128)})),
+        replace(q, deterministic_output=True),
+        replace(q, num_tokens=33, routed_rows=264),
+        replace(q, csf_inline_scales_versioned=False),
+    ):
+        assert _assert_contract_fast(other, SM121).route_planner == "internal"
+
+
+def test_sm121_nvfp4_csf_decode_wide_planner_boundary() -> None:
+    for h, inter, k, m, planner in (
+        (7168, 2048, 8, 8, "internal"),
+        (7168, 2048, 8, 16, "internal"),
+        (7168, 2048, 8, 32, "internal"),
+        (7168, 2048, 2, 32, "triton"),
+        (7168, 1024, 4, 16, "internal"),
+        (7168, 1024, 4, 24, "triton"),
+        (7168, 1024, 4, 25, "internal"),
+        (7168, 1024, 8, 32, "triton"),
+    ):
+        q = _make_query(hidden_size=h, intermediate_size=inter, top_k=k, num_tokens=m)
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.backend == "dynamic"
+        assert cfg.csf_inline_scales is True
+        assert cfg.route_planner == planner
+
+
+def test_sm121_nvfp4_csf_decode_small_top_k_keeps_decode_tc() -> None:
+    # Up to 32 routed rows dynamic would route directly, without grouping rows by
+    # expert, so nvfp4_decode_tc stays the default even past twice the L2.
+    for h, inter, k, m, inline in (
+        (7168, 2048, 1, 32, True),
+        (7168, 2048, 2, 10, True),
+        (7168, 2048, 2, 16, True),
+        (7168, 2048, 4, 8, True),
+        # Routed scale planes that fit in L2 stay expanded.
+        (7168, 2048, 1, 8, False),
+        (6144, 1024, 2, 8, False),
+    ):
+        q = _make_query(
+            quant_mode="nvfp4",
+            num_experts=256,
+            hidden_size=h,
+            intermediate_size=inter,
+            top_k=k,
+            num_tokens=m,
+        )
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.nvfp4_decode_tc is True
+        assert cfg.csf_inline_scales is inline
+
+    # One more routed token group switches to grouped inline dynamic.
+    q = _make_query(
+        quant_mode="nvfp4",
+        num_experts=256,
+        hidden_size=7168,
+        intermediate_size=2048,
+        top_k=4,
+        num_tokens=9,
+    )
+    cfg = _assert_reachable_and_off_singleton(q, SM121)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_route_mode == "grouped"
+    assert cfg.csf_inline_scales is True
 
 
 def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
@@ -236,8 +371,11 @@ def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
         active_bytes = _nvfp4_expected_active_scale_bytes(q)
         assert (active_bytes > (24 << 20)) is expected_inline
         cfg = _assert_reachable_and_off_singleton(q, SM121)
-        assert cfg.backend == "micro"
-        assert cfg.nvfp4_decode_tc is True
+        # PR #917 promotes routed_scale_bytes >= 2 * L2 (M >= 16 here) to inline dynamic;
+        # PR #1017 activates micro inline scales in the L2 < active_bytes < 2*L2 window (M=8).
+        expect_dynamic = m >= 16
+        assert cfg.backend == ("dynamic" if expect_dynamic else "micro")
+        assert cfg.nvfp4_decode_tc is (not expect_dynamic)
         assert cfg.csf_inline_scales is expected_inline
 
         # Explicit override in the opposite direction remains valid,
@@ -277,13 +415,12 @@ def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
         assert cfg_disabled.csf_inline_scales is False
 
     # Exact threshold boundaries: E >= 256, top_k >= 16, and expected active
-    # scale bytes > device L2.
+    # scale bytes > device L2 (tested in the micro window below #917's 2*L2 dynamic promotion).
     for e, h, inter, k, m, expected in (
         (256, 1536, 768, 16, 9, False),  # 23.79 MiB <= 24 MiB
         (256, 1536, 768, 16, 10, True),  # 25.68 MiB > 24 MiB
-        (256, 1536, 768, 16, 16, True),  # 34.77 MiB > 24 MiB
-        (255, 1536, 768, 16, 16, False),  # E < 256
-        (512, 1536, 768, 15, 16, False),  # top_k < 16
+        (255, 1536, 768, 16, 10, False),  # E < 256
+        (512, 1536, 768, 15, 10, False),  # top_k < 16
         (256, 1024, 512, 16, 32, False),  # 20.96 MiB <= 24 MiB
     ):
         q_bound = _make_query(
@@ -353,6 +490,7 @@ def test_sm121_nvfp4_decode_tc_high_expert_l2_csf_boundaries() -> None:
     with device_l2_cache_bytes_scope(sm121_40, 16 << 20):
         assert _assert_contract_fast(q_m5, sm121_40).csf_inline_scales is False
         assert _assert_contract_fast(q_m6, sm121_40).csf_inline_scales is True
+
 
 
 def test_sm121_nvfp4_dynamic_csf_and_m32_promotion_boundaries() -> None:
@@ -855,6 +993,7 @@ def _run_sm121_default_vs_expanded_graph_parity(
     invocation: dict[str, object] | None = None,
     expected_tile_m: int | None = None,
     expected_decode_tc: bool = False,
+    expect_triton: bool = False,
     expected_inline: bool = True,
     expected_phase2: bool = False,
     expect_a4_prefill: bool = False,
@@ -876,6 +1015,8 @@ def _run_sm121_default_vs_expanded_graph_parity(
     assert def_cfg.csf_inline_phase2 is expected_phase2
     if expected_tile_m is not None:
         assert def_cfg.dynamic_tile_m == expected_tile_m
+    if expect_triton:
+        assert def_cfg.route_planner == "triton"
     if expected_decode_tc:
         assert def_cfg.nvfp4_decode_tc is True
 
@@ -884,7 +1025,12 @@ def _run_sm121_default_vs_expanded_graph_parity(
         experts=experts,
         capacity=cap,
         invocation=inv,
-        override=replace(def_cfg, csf_inline_scales=False, csf_inline_phase2=False),
+        override=replace(
+            def_cfg,
+            csf_inline_scales=False,
+            csf_inline_phase2=False,
+            route_planner="internal" if expect_triton else def_cfg.route_planner,
+        ),
         scale_expansion=exp,
     )
 
@@ -1026,6 +1172,7 @@ def _run_sm121_default_vs_expanded_graph_parity(
     "case",
     [
         "nvfp4_decode_tc",
+        "nvfp4_dynamic_m16_triton",
         "nvfp4_decode_tc_high_expert_l2",
         "nvfp4_dynamic_m32_promoted",
         "w4a8_mx_noncompact",
@@ -1050,6 +1197,10 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         e, h, inter, topk, m = 16, 6144, 1024, 4, 8
         mode, fmt, act, inv = "a4", "modelopt_nvfp4", "silu", {}
         expected_tile_m, expected_decode_tc = None, True
+    elif case == "nvfp4_dynamic_m16_triton":
+        e, h, inter, topk, m = 128, 2048, 768, 8, 24
+        mode, fmt, act, inv = "a4", "modelopt_nvfp4", "silu", {}
+        expected_tile_m, expected_decode_tc = 16, False
     elif case == "nvfp4_decode_tc_high_expert_l2":
         e, h, inter, topk, m = (
             256,
@@ -1217,6 +1368,7 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         invocation=inv,
         expected_tile_m=expected_tile_m,
         expected_decode_tc=expected_decode_tc,
+        expect_triton=case == "nvfp4_dynamic_m16_triton",
         expected_inline=expected_inline,
         expected_phase2=expected_phase2,
         expect_a4_prefill=case.startswith("w4a16_a4_prefill"),
