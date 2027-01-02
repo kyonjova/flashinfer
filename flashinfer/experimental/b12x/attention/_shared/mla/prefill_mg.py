@@ -16511,13 +16511,10 @@ def _sparse_mla_prefill_mg_flat_launch(
             f"heads_per_cta={heads_per_cta} (or active_heads==hpb//2 with "
             f"mg_n_hg==1 for the 8-head shard); got active_heads={active_heads}"
         )
-    pack_hilo_rows = (
-        is_glm_model_type(model_type)
-        and int(model_type) not in (int(ModelType.GLM_NEXT), int(ModelType.GLM_NSA))
-        and int(scale_format) == int(ScaleFormat.ARBITRARY_FP32)
-        and int(mg_n_hg) == 1
-        and valid_hpb == 8
-    )
+    # 8-head GLM_NSA / GLM_NEXT shards intentionally route through the
+    # is_glm_next_fp8 pipelined loop (matching smem_mg.py's unconditional
+    # is_glm_next_fp8 SMEM layout), so pack_hilo_rows stays disabled.
+    pack_hilo_rows = False
     is_dsv41_bf16 = int(model_type) == int(ModelType.DSV41) and not bool(
         traits.fp8_internal
     )

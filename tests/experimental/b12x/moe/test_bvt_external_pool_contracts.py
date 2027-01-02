@@ -694,3 +694,50 @@ def test_trellismx_pre_post_ffn_world_size_1_bf16_norm_contracts():
                 ),
                 None,
             )
+
+
+def test_bvt_multi_atom_rejects_mismatched_w2_lut_and_propagates_distinct_flag():
+    """BvtMultiAtomTPMoE rejects mismatched W2 LUT contents across atoms and disables dual-atom kernel when distinct."""
+    lut_shared = (torch.arange(4096, dtype=torch.int32) & 0x7E7E).to(torch.uint16)
+    lut_alt = ((torch.arange(4096, dtype=torch.int32) + 17) & 0x7E7E).to(torch.uint16)
+
+    def _atom_with_w2_lut(tp_rank: int, w2_lut: torch.Tensor | None) -> BvtNativeTPMoE:
+        rt0, meta = _make_cpu_bvt_atom(tp_rank=tp_rank, scale_seed=100 + tp_rank)
+        tensors = {
+            "w1_expert_rates": rt0.w1_expert_rates.clone(),
+            "w2_expert_rates": rt0.w2_expert_rates.clone(),
+            "w1_row_scales": rt0.w1_row_scales.clone(),
+            "w2_row_scales": rt0.w2_row_scales.clone(),
+            "pair8k_lut_u16": lut_shared.clone(),
+        }
+        return BvtNativeTPMoE(
+            tensors,
+            meta,
+            layer=0,
+            tp_rank=tp_rank,
+            world_size=2,
+            device=torch.device("cpu"),
+            topk=4,
+            hidden=512,
+            intermediate=256,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+            external_stream_pool=True,
+            w2_codebook_lut_u16=w2_lut,
+        )
+
+    a0_shared = _atom_with_w2_lut(0, None)
+    a1_distinct = _atom_with_w2_lut(1, lut_alt)
+    with pytest.raises(ValueError, match="w2_codebook_lut_sha256|_has_distinct_w2_lut"):
+        BvtMultiAtomTPMoE([a0_shared, a1_distinct])
+
+    a0_distinct = _atom_with_w2_lut(0, lut_alt)
+    a1_distinct_other = _atom_with_w2_lut(
+        1, ((torch.arange(4096, dtype=torch.int32) + 33) & 0x7E7E).to(torch.uint16)
+    )
+    with pytest.raises(ValueError, match="w2_codebook_lut_sha256"):
+        BvtMultiAtomTPMoE([a0_distinct, a1_distinct_other])
+
+    multi_distinct = BvtMultiAtomTPMoE([a0_distinct, a1_distinct])
+    assert multi_distinct._can_use_dual_atom_kernel(4) is False
+    assert multi_distinct.program_spec.has_distinct_w2_lut is True

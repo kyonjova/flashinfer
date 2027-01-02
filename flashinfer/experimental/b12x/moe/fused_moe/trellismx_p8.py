@@ -3447,6 +3447,7 @@ def plan_p8_execution(
                 w2_sign_xor_mode=getattr(spec, "w2_sign_xor_mode", None),
                 w2_lut_entries=getattr(spec, "w2_lut_entries", None),
                 w2_per_rate_lut=getattr(spec, "w2_per_rate_lut", None),
+                has_distinct_w2_lut=bool(getattr(spec, "has_distinct_w2_lut", False)),
                 allow_dual2_w1=getattr(spec, "allow_dual2_w1", None),
                 allow_dual2_w2=getattr(spec, "allow_dual2_w2", None),
                 allow_dual2_hi_w1=getattr(spec, "allow_dual2_hi_w1", None),

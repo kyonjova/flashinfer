@@ -144,8 +144,8 @@ def test_bvt_l2_persist_skips_compact_gb10_and_pins_resets_gb202(monkeypatch) ->
     )
     monkeypatch.setattr(bvt_runtime, "cuda", fake_gb10)
     dev0 = torch.device("cuda", 0)
-    assert not bvt_runtime._pin_ws_f32_accum_l2(0x10000, 18 * mib, dev0, object())
-    assert not bvt_runtime._pin_ws_f32_accum_l2(0x10000, 1 * mib, dev0, object())
+    assert not bvt_runtime._pin_ws_atomic_accum_l2(0x10000, 18 * mib, dev0, object())
+    assert not bvt_runtime._pin_ws_atomic_accum_l2(0x10000, 1 * mib, dev0, object())
     assert calls_gb10["set_limit"] == []
     assert calls_gb10["set_attr"] == []
     assert bvt_runtime._L2_PERSIST_LIMIT_SET == {}
@@ -161,27 +161,27 @@ def test_bvt_l2_persist_skips_compact_gb10_and_pins_resets_gb202(monkeypatch) ->
     monkeypatch.setattr(bvt_runtime, "cuda", fake_gb202)
     stream = object()
     # 40 MiB accum -> 56 MiB headroom >= 32 MiB -> pins full 40 MiB.
-    assert bvt_runtime._pin_ws_f32_accum_l2(0x20000, 40 * mib, dev0, stream)
+    assert bvt_runtime._pin_ws_atomic_accum_l2(0x20000, 40 * mib, dev0, stream)
     assert calls_gb202["set_limit"] == [(7, 40 * mib)]
     assert calls_gb202["set_attr"][-1][1:3] == (0x20000, 40 * mib)
     assert bvt_runtime._L2_PERSIST_LIMIT_SET[0] == 40 * mib
 
     # Async stream-ordered reset clears accessPolicyWindow WITHOUT calling cuCtxSetLimit(0)
     # (which would race async ws_fc2, wipe configure_l2_persistence(), and deadlock gated tuning).
-    bvt_runtime._reset_ws_f32_accum_l2(stream, dev0)
+    bvt_runtime._reset_ws_atomic_accum_l2(stream, dev0)
     assert calls_gb202["set_attr"][-1][1:3] == (0, 0)
     assert calls_gb202["set_limit"] == [(7, 40 * mib)]
     assert bvt_runtime._L2_PERSIST_LIMIT_SET[0] == 40 * mib
 
     # Exact 32 MiB headroom boundary (64 MiB on 96 MiB L2) raises limit once when idle.
-    assert bvt_runtime._pin_ws_f32_accum_l2(0x30000, 64 * mib, dev0, stream)
+    assert bvt_runtime._pin_ws_atomic_accum_l2(0x30000, 64 * mib, dev0, stream)
     assert calls_gb202["set_limit"] == [(7, 40 * mib), (7, 64 * mib)]
-    bvt_runtime._reset_ws_f32_accum_l2(stream, dev0)
+    bvt_runtime._reset_ws_atomic_accum_l2(stream, dev0)
     assert bvt_runtime._L2_PERSIST_LIMIT_SET[0] == 64 * mib
 
     # Exceeding headroom or max_persist is skipped without touching cuCtxSetLimit.
     set_limit_before = len(calls_gb202["set_limit"])
-    assert not bvt_runtime._pin_ws_f32_accum_l2(0x40000, 65 * mib, dev0, stream)
+    assert not bvt_runtime._pin_ws_atomic_accum_l2(0x40000, 65 * mib, dev0, stream)
     assert len(calls_gb202["set_limit"]) == set_limit_before
 
 
@@ -204,7 +204,7 @@ def test_bvt_l2_persist_avoids_ctx_limit_deadlock_on_busy_or_capturing_streams(
         stream_busy=True,
     )
     monkeypatch.setattr(bvt_runtime, "cuda", fake_busy)
-    assert not bvt_runtime._pin_ws_f32_accum_l2(0x50000, 28 * mib, dev0, stream)
+    assert not bvt_runtime._pin_ws_atomic_accum_l2(0x50000, 28 * mib, dev0, stream)
     assert calls_busy["set_limit"] == []
 
     # When context limit was ALREADY configured (e.g. at install_compiled_programs or via
@@ -221,10 +221,10 @@ def test_bvt_l2_persist_avoids_ctx_limit_deadlock_on_busy_or_capturing_streams(
         initial_limit=40 * mib,
     )
     monkeypatch.setattr(bvt_runtime, "cuda", fake_pre)
-    assert bvt_runtime._pin_ws_f32_accum_l2(0x50000, 28 * mib, dev0, stream)
+    assert bvt_runtime._pin_ws_atomic_accum_l2(0x50000, 28 * mib, dev0, stream)
     assert calls_pre["set_limit"] == []
     assert calls_pre["set_attr"][-1][1:3] == (0x50000, 28 * mib)
-    bvt_runtime._reset_ws_f32_accum_l2(stream, dev0)
+    bvt_runtime._reset_ws_atomic_accum_l2(stream, dev0)
     assert calls_pre["set_limit"] == []
     assert calls_pre["set_attr"][-1][1:3] == (0, 0)
 
@@ -238,7 +238,7 @@ def test_bvt_l2_persist_avoids_ctx_limit_deadlock_on_busy_or_capturing_streams(
         capturing=True,
     )
     monkeypatch.setattr(bvt_runtime, "cuda", fake_cap)
-    assert not bvt_runtime._pin_ws_f32_accum_l2(0x50000, 40 * mib, dev0, stream)
+    assert not bvt_runtime._pin_ws_atomic_accum_l2(0x50000, 40 * mib, dev0, stream)
     assert calls_cap["set_limit"] == []
 
     # Failed cuStreamSetAttribute returns False cleanly without breaking context limit.
@@ -252,7 +252,7 @@ def test_bvt_l2_persist_avoids_ctx_limit_deadlock_on_busy_or_capturing_streams(
         set_attr_fail=True,
     )
     monkeypatch.setattr(bvt_runtime, "cuda", fake_err)
-    assert not bvt_runtime._pin_ws_f32_accum_l2(0x60000, 40 * mib, dev0, stream)
+    assert not bvt_runtime._pin_ws_atomic_accum_l2(0x60000, 40 * mib, dev0, stream)
     assert calls_err["set_limit"] == [(7, 40 * mib)]
 
 
@@ -688,14 +688,14 @@ def test_bvt_ws_f32_omits_unused_route_output_scratch() -> None:
     from b12x.preparation import DeviceIdentity
 
     # Large-(H*topk) geometry: E=896, H=6144, I=256, top_k=12.
-    # Explicit arm="ws_f32" never writes route_output, so scratch stays <= 75 MiB
-    # at M=1024/2048 instead of reserving an unused 144 MiB FP16 route buffer.
+    # Explicit arm="ws_f32" reduces directly into out_bf16 and never writes
+    # route_output or an FP32 accum buffer, so scratch stays <= 25 MiB at M=2048.
     offs_ws, req_ws = _bvt_scratch_layout(
         896, 6144, 256, 12, 2048, regime1_max_m=1024, arm="ws_f32"
     )
     assert offs_ws["route_output"][1] == 0
-    assert offs_ws["d_accum_f32"][1] == 2048 * 6144 * 4
-    assert req_ws < 80 * 1024 * 1024
+    assert "d_accum_f32" not in offs_ws
+    assert req_ws < 25 * 1024 * 1024
 
     spec_base = BvtProgramSpec(
         experts=896,
@@ -707,8 +707,8 @@ def test_bvt_ws_f32_omits_unused_route_output_scratch() -> None:
         activation="silu",
     )
     spec_ws = bvt_launch_spec(spec_base, BvtLaunchConfig(arm="ws_f32"))
-    assert bvt_capacity_scratch_nbytes(spec_ws, 1024) < 40 * 1024 * 1024
-    assert bvt_capacity_scratch_nbytes(spec_ws, 2048) < 80 * 1024 * 1024
+    assert bvt_capacity_scratch_nbytes(spec_ws, 1024) < 15 * 1024 * 1024
+    assert bvt_capacity_scratch_nbytes(spec_ws, 2048) < 25 * 1024 * 1024
 
     # Default arm="auto" preserves legacy route_output sizing for remainder chunks.
     offs_auto, _ = _bvt_scratch_layout(
@@ -1263,3 +1263,60 @@ def test_decode_layer_query_validates_bvt_fields_and_p8_input_mode() -> None:
                         fp16_route_output=True,
                     )
                 )
+
+    # use_mhc=False must reject write_stream_mean=True at plan time, and
+    # _build_layout must match BvtDecodeFfnKernel.scratch_layout() even when
+    # DecodeLayerQuery.has_attn_fn defaults to True.
+    from b12x.decode._bvt_layer import BvtDecodeFfnKernel
+    from b12x.decode._preparation import _build_layout
+
+    with pytest.raises(ValueError, match="write_stream_mean"):
+        TUNING.validate_query(
+            DecodeLayerQuery(
+                backend="bvt_ffn",
+                hidden_size=5120,
+                inter_local=1152,
+                experts=384,
+                top_k=6,
+                world_size=2,
+                rank=0,
+                max_tokens=16,
+                use_mhc=False,
+                write_stream_mean=True,
+            )
+        )
+
+    for max_tokens, local_groups, rank_dim in (
+        (16, 2, 1024),
+        (16, 4, 2048),
+        (32, 2, 2816),
+    ):
+        q_nomhc = DecodeLayerQuery(
+            backend="bvt_ffn",
+            hidden_size=5120,
+            inter_local=1152,
+            experts=384,
+            top_k=6,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            world_size=2,
+            rank=0,
+            max_tokens=max_tokens,
+            use_mhc=False,
+        )
+        TUNING.validate_query(q_nomhc)
+        plan_layout = _build_layout(q_nomhc)
+        kern = BvtDecodeFfnKernel(
+            hidden_size=q_nomhc.hidden_size,
+            inter_local=q_nomhc.inter_local,
+            experts=q_nomhc.experts,
+            top_k=q_nomhc.top_k,
+            local_groups=q_nomhc.local_groups,
+            rank_dim=q_nomhc.rank_dim,
+            world_size=q_nomhc.world_size,
+            rank=q_nomhc.rank,
+            max_tokens=q_nomhc.max_tokens,
+            use_mhc=False,
+            transport="oneshot",
+        )
+        assert plan_layout == kern.scratch_layout()

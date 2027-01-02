@@ -798,8 +798,9 @@ def test_glm54_prefill_mg_dual_bank_fp8_matches_reference(
 ) -> None:
     """Verify prefill_mg.py dual-bank prefill for GLM_NSA FP8 (656B records).
 
-    Covers pack_hilo_rows (heads=8, mg_n_hg=1), fast_glm_arb single-group
-    (heads=16, mg_n_hg=1), and fast_glm_arb two-group (heads=32, mg_n_hg=2),
+    Covers 8-head is_glm_next_fp8 single-group (heads=8, mg_n_hg=1),
+    fast_glm_arb single-group (heads=16, mg_n_hg=1), and fast_glm_arb
+    two-group (heads=32, mg_n_hg=2),
     including extra_len in {0, 17, 64, 65, 128}, active_main_tiles=0 prologue,
     empty rows, and overlapping physical indices across distinct KV banks.
     """

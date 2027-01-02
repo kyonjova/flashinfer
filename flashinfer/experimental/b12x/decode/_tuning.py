@@ -130,6 +130,10 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         raise ValueError(
             f"DecodeLayerQuery use_mhc=False requires backend='bvt_ffn', got {query.backend!r}"
         )
+    if not query.use_mhc and query.write_stream_mean:
+        raise ValueError(
+            "DecodeLayerQuery use_mhc=False does not support write_stream_mean=True"
+        )
     validate_decode_geometry(
         backend=query.backend,
         hidden_size=query.hidden_size,
@@ -147,7 +151,7 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         head_dim=512,
         nope_dim=448,
         rope_dim=64,
-        has_attn_fn=query.has_attn_fn,
+        has_attn_fn=(query.has_attn_fn and query.use_mhc),
         p8_input_mode=query.p8_input_mode,
         rp2_stride=query.rp2_stride,
     )

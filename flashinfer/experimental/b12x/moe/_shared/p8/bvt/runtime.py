@@ -30,6 +30,7 @@ from b12x._lib.scratch import scratch_buffer_spec
 import cuda.bindings.driver as cuda
 
 from b12x._lib.utils.device import (
+    cuda_device_context,
     current_cuda_stream,
     effective_cooperative_sms,
     get_visible_sm_count,
@@ -81,11 +82,9 @@ from b12x.moe._shared.p8.bvt.kernels_prefill import (
     WS_FC1_BASE_SMEM_U32,
     WS_FC2_1PASS_BASE_SMEM_U32,
     WS_FC2_BASE_SMEM_U32,
-    BvtCastF32ToBf16Kernel,
     BvtWsFc1M128SiluKernel,
     BvtWsFc2M128Kernel,
     BvtZeroBf16Kernel,
-    BvtZeroF32Kernel,
 )
 from b12x.moe._shared.p8.bvt.ops import (
     DUAL2_HI_RATE_IDS,
@@ -257,13 +256,13 @@ def _ensure_ws_f32_l2_limit(
         return False
 
 
-def _pin_ws_f32_accum_l2(
+def _pin_ws_atomic_accum_l2(
     base_ptr: int,
     nbytes: int,
     device: torch.device,
     stream: cuda.CUstream,
 ) -> bool:
-    """Pin L2-resident FP32 accumulation buffer via async stream accessPolicyWindow."""
+    """Pin L2-resident BF16 atomic reduction target via async stream accessPolicyWindow."""
     if not _ensure_ws_f32_l2_limit(nbytes, device, stream):
         return False
     try:
@@ -282,7 +281,7 @@ def _pin_ws_f32_accum_l2(
         return False
 
 
-def _reset_ws_f32_accum_l2(
+def _reset_ws_atomic_accum_l2(
     stream: cuda.CUstream,
     device: torch.device | None = None,
 ) -> None:
@@ -327,6 +326,7 @@ class BvtProgramSpec:
     w2_sign_xor_mode: str | None = None
     w2_lut_entries: int | None = None
     w2_per_rate_lut: bool | None = None
+    has_distinct_w2_lut: bool = False
     allow_dual2_w1: bool | None = None
     allow_dual2_w2: bool | None = None
     allow_dual2_hi_w1: bool | None = None
@@ -372,9 +372,6 @@ class BvtCompiledPrograms:
     m16_w2: object
     ws_fc1: object
     ws_fc2: object
-    zero_f32: object
-    cast_f32: object
-    cast_f32_accum: object
     reduce_topk: object
     reduce_topk_accum: object
     dec_w1_n16_splitk: Any = None
@@ -394,7 +391,7 @@ class BvtCompiledPrograms:
             return stock
         resident = self._w1_residency.get(device)
         if resident is None:
-            with torch.cuda.device(device):
+            with cuda_device_context(device):
                 if (
                     _occupancy_query_prohibited()
                     or compile_only_launches_enabled()
@@ -467,7 +464,7 @@ def _compile_bvt_bundle(
     allow_dual2_hi_w2: bool | None = None,
 ) -> BvtCompiledPrograms:
     dev_idx = int(ordinal)
-    with torch.cuda.device(dev_idx):
+    with cuda_device_context(dev_idx):
         stream = current_cuda_stream()
         w1_xor = str(sign_xor_mode if w1_sign_xor_mode is None else w1_sign_xor_mode)
         w2_xor = str(sign_xor_mode if w2_sign_xor_mode is None else w2_sign_xor_mode)
@@ -956,10 +953,7 @@ def _compile_bvt_bundle(
         route_grp_128 = None
         ws_fc1 = None
         ws_fc2 = None
-        zero_f32 = None
         zero_bf16 = None
-        cast_f32 = None
-        cast_f32_accum = None
         if need_prefill:
             route_grp_128 = _c(
                 "route_grp_128",
@@ -1049,53 +1043,16 @@ def _compile_bvt_bundle(
                     bool(use_direct_bf16_atomic),
                 ),
             )
-            zero_f32 = _c(
-                "zero_f32",
-                BvtZeroF32Kernel(hidden=hidden, use_pdl=use_pdl),
-                1,
-                2,
-                (hidden, use_pdl),
-            )
-            zero_bf16 = _c(
-                "zero_bf16",
-                BvtZeroBf16Kernel(hidden=hidden, use_pdl=use_pdl),
-                1,
-                2,
-                (hidden, use_pdl),
-            )
-            cast_f32 = _c(
-                "cast_f32",
-                BvtCastF32ToBf16Kernel(
-                    hidden=hidden,
-                    accumulate_output=False,
-                    use_pdl=use_pdl,
-                ),
-                2,
-                2,
-                (hidden, use_pdl),
-            )
-            cast_f32_accum = _c(
-                "cast_f32_accum",
-                BvtCastF32ToBf16Kernel(
-                    hidden=hidden,
-                    accumulate_output=True,
-                    use_pdl=use_pdl,
-                ),
-                2,
-                2,
-                (hidden, use_pdl),
-            )
-            progs.extend(
-                [
-                    route_grp_128,
-                    ws_fc1,
-                    ws_fc2,
-                    zero_f32,
-                    zero_bf16,
-                    cast_f32,
-                    cast_f32_accum,
-                ]
-            )
+            progs.extend([route_grp_128, ws_fc1, ws_fc2])
+            if use_direct_bf16_atomic:
+                zero_bf16 = _c(
+                    "zero_bf16",
+                    BvtZeroBf16Kernel(hidden=hidden, use_pdl=use_pdl),
+                    1,
+                    2,
+                    (hidden, use_pdl),
+                )
+                progs.append(zero_bf16)
 
     mask_inactive = None
     if external_stream_pool:
@@ -1121,10 +1078,7 @@ def _compile_bvt_bundle(
         m16_w2=m16_w2,
         ws_fc1=ws_fc1,
         ws_fc2=ws_fc2,
-        zero_f32=zero_f32,
         zero_bf16=zero_bf16,
-        cast_f32=cast_f32,
-        cast_f32_accum=cast_f32_accum,
         reduce_topk=reduce_topk,
         reduce_topk_accum=reduce_topk_accum,
         mask_inactive=mask_inactive,
@@ -1283,6 +1237,7 @@ def compile_bvt_multi_atom_programs(
             spec.w2_per_rate_lut is None
             or bool(spec.w2_per_rate_lut) == bool(spec.per_rate_lut)
         )
+        and not bool(spec.has_distinct_w2_lut)
         and not bool(spec.allow_dual2_w1)
         and not bool(spec.allow_dual2_w2)
         and not bool(spec.allow_dual2_hi_w1)
@@ -1352,9 +1307,9 @@ def _bvt_scratch_layout(
     offsets["d_inter_sf"] = (mid_base + _align_up(R * I), R * (I // 32))
     cur = mid_base + max(mid_mxfp8, mid_dec_f16)
 
-    # Output union: Regime 0/1 (M <= regime1_max_m) uses FP16 per-route buffer,
-    # while Regime 2 ws_f32 uses L2-resident FP32 fused scatter buffer (M*H*4, chunked
-    # at 2048 tokens -> 40-48 MiB <= 96-128 MiB L2) instead of 144-480 MiB route_output.
+    # Output buffer: Regime 0/1 (M <= regime1_max_m) and route_out_fp16 Regime 2
+    # use the FP16 per-route buffer, while non-FP16 Regime 2 ws_f32 reduces directly
+    # into out_bf16 via v4.bf16x2 atomics (zero output scratch).
     # Explicit arm="ws_f32" never executes Regime 0/1 or writes route_output on any
     # chunk, so sizing ro_nb=0 avoids reserving an unused 144+ MiB FP16 route buffer
     # on large-(H*topk) models (e.g., H=6144, topk=12 at M=1024/2048).
@@ -1366,11 +1321,9 @@ def _bvt_scratch_layout(
     else:
         ro_tokens = min(M, max(1, int(regime1_max_m)))
     ro_nb = ro_tokens * topk * H * 2
-    acc_nb = M * H * 4
     out_base = cur
     offsets["route_output"] = (out_base, ro_nb)
-    offsets["d_accum_f32"] = (out_base, acc_nb)
-    cur = _align_up(out_base + max(ro_nb, acc_nb))
+    cur = _align_up(out_base + ro_nb)
 
     alloc("d_sorted_tok", R * 4)
     alloc("d_sorted_route", R * 4)
@@ -1453,7 +1406,7 @@ class BvtNativeTPMoE:
     is_bvt_pair8k: bool = True
     full_coupled: bool = True
     # Regimes 0 and 1 (M <= regime1_max_m, including all persistent_decode calls) are bitwise
-    # deterministic; Regime 2 (M > regime1_max_m) uses FP32 atomic scatter unless
+    # deterministic; Regime 2 (M > regime1_max_m) uses direct BF16 atomic scatter unless
     # deterministic_prefill=True is requested.
     deterministic_output: bool = True
     activation = "silu"
@@ -2022,6 +1975,7 @@ class BvtNativeTPMoE:
             w2_sign_xor_mode=getattr(self, "w2_sign_xor_mode", self.sign_xor_mode),
             w2_lut_entries=getattr(self, "w2_lut_entries", self.lut_entries),
             w2_per_rate_lut=getattr(self, "w2_per_rate_lut", self.per_rate_lut),
+            has_distinct_w2_lut=bool(getattr(self, "_has_distinct_w2_lut", False)),
             allow_dual2_w1=getattr(self, "allow_dual2_w1", None),
             allow_dual2_w2=getattr(self, "allow_dual2_w2", None),
             allow_dual2_hi_w1=getattr(self, "allow_dual2_hi_w1", None),
@@ -2201,10 +2155,9 @@ class BvtNativeTPMoE:
                 gated=eff_spec.gated,
             )
             eff_tokens = min(int(tokens), chunk_cap)
-            pin_elem_bytes = 2 if programs.zero_bf16 is not None else 4
-            with torch.cuda.device(self.device):
+            with cuda_device_context(self.device):
                 _ensure_ws_f32_l2_limit(
-                    eff_tokens * self.hidden * pin_elem_bytes,
+                    eff_tokens * self.hidden * 2,
                     self.device,
                     current_cuda_stream(),
                 )
@@ -2369,7 +2322,7 @@ class BvtNativeTPMoE:
         R = M * self.topk
         if self.deterministic_prefill and arm == "ws_f32" and force_regime < 0:
             raise ValueError(
-                "Bvt arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
+                "Bvt arm ws_f32 uses non-deterministic direct BF16 atomic scatter and is "
                 "disallowed when deterministic_prefill=True"
             )
         if arm == "dec_n8" and self.tile_layout != "n16k128":
@@ -2378,7 +2331,7 @@ class BvtNativeTPMoE:
                 f"got {self.tile_layout!r} (use 'dec_n16')"
             )
         if self.device.type == "cuda":
-            with torch.cuda.device(self.device):
+            with cuda_device_context(self.device):
                 eff_sms = effective_cooperative_sms(
                     self.device, reserve_sms, stream=current_cuda_stream()
                 )
@@ -2452,15 +2405,12 @@ class BvtNativeTPMoE:
                 f"allocated {offs['route_output'][1]} bytes"
             )
 
-        with torch.cuda.device(self.device):
+        with cuda_device_context(self.device):
             stream = current_cuda_stream()
             if regime == 2 and not route_out_fp16:
-                pin_nbytes = (
-                    int(M) * int(self.hidden) * 2
-                    if (progs.ws_fc1 is not None and progs.zero_bf16 is not None)
-                    else offs["d_accum_f32"][1]
+                _ensure_ws_f32_l2_limit(
+                    int(M) * int(self.hidden) * 2, self.device, stream
                 )
-                _ensure_ws_f32_l2_limit(pin_nbytes, self.device, stream)
             p_pa = sptrs["packed_a"]
             p_sf = sptrs["scale_flat"]
             (
@@ -2491,11 +2441,7 @@ class BvtNativeTPMoE:
                 p_rt = _ptr(output)
             else:
                 route_buf = None
-                p_rt = (
-                    sptrs["route_output"]
-                    if (regime < 2 or route_out_fp16)
-                    else sptrs["d_accum_f32"]
-                )
+                p_rt = sptrs["route_output"] if (regime < 2 or route_out_fp16) else None
 
             p_ids = _ptr(ids_c)
             if eff_skip_neg:
@@ -2835,8 +2781,7 @@ class BvtNativeTPMoE:
                     reducer(p_rt, p_ids, _ptr(wts_c), _ptr(out_bf16), Int32(M), stream)
                     return out_bf16
 
-                acc_off, acc_nb = offs["d_accum_f32"]
-                p_acc = sptrs["d_accum_f32"]
+                p_out_bf16 = _ptr(out_bf16)
                 progs.route_grp_128(
                     p_ids,
                     p_w1r,
@@ -2846,12 +2791,12 @@ class BvtNativeTPMoE:
                     p_toff,
                     p_tcnt,
                     p_meta,
-                    p_acc,
+                    p_out_bf16,
                     Int32(M),
                     stream,
                 )
                 # Run ws_fc1 before L2 pinning so W1 has full L2 capacity, then pin
-                # the scatter target across zero-fill and ws_fc2 atomic reduction.
+                # the BF16 output target across zero-fill and ws_fc2 atomic reduction.
                 progs.ws_fc1(
                     p_w1c,
                     p_w1o,
@@ -2870,31 +2815,15 @@ class BvtNativeTPMoE:
                     Int32(eff_sms),
                     stream,
                 )
-                use_direct_bf16 = (
-                    progs.ws_fc1 is not None and progs.zero_bf16 is not None
-                )
-                pin_base = (
-                    int(out_bf16.data_ptr())
-                    if use_direct_bf16
-                    else int(scratch_base + acc_off)
-                )
-                pin_bytes = (
-                    int(M) * int(self.hidden) * 2 if use_direct_bf16 else int(acc_nb)
-                )
-                pinned_l2 = _pin_ws_f32_accum_l2(
-                    pin_base,
-                    pin_bytes,
+                pinned_l2 = _pin_ws_atomic_accum_l2(
+                    int(out_bf16.data_ptr()),
+                    int(M) * int(self.hidden) * 2,
                     self.device,
                     stream,
                 )
                 try:
-                    if use_direct_bf16:
-                        if not accumulate_output:
-                            progs.zero_bf16(
-                                _ptr(out_bf16), Int32(M), Int32(eff_sms), stream
-                            )
-                    else:
-                        progs.zero_f32(p_acc, Int32(M), Int32(eff_sms), stream)
+                    if not accumulate_output:
+                        progs.zero_bf16(p_out_bf16, Int32(M), Int32(eff_sms), stream)
                     progs.ws_fc2(
                         p_w2c,
                         p_w2o,
@@ -2909,20 +2838,13 @@ class BvtNativeTPMoE:
                         p_toff,
                         p_tcnt,
                         p_meta,
-                        _ptr(out_bf16) if use_direct_bf16 else p_acc,
+                        p_out_bf16,
                         Int32(eff_sms * 2),
                         stream,
                     )
-                    if not use_direct_bf16:
-                        caster = (
-                            progs.cast_f32_accum
-                            if accumulate_output
-                            else progs.cast_f32
-                        )
-                        caster(p_acc, _ptr(out_bf16), Int32(M), Int32(eff_sms), stream)
                 finally:
                     if pinned_l2:
-                        _reset_ws_f32_accum_l2(stream, self.device)
+                        _reset_ws_atomic_accum_l2(stream, self.device)
                 return out_bf16
 
             if per_route_out:
@@ -3120,7 +3042,7 @@ class BvtNativeTPMoE:
         eff_spec = self.launch_spec(config)
         if self.deterministic_prefill and eff_spec.arm == "ws_f32" and force_regime < 0:
             raise ValueError(
-                "Bvt arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
+                "Bvt arm ws_f32 uses non-deterministic direct BF16 atomic scatter and is "
                 "disallowed when deterministic_prefill=True"
             )
         chunk_tokens = bvt_chunk_tokens(
@@ -3253,6 +3175,8 @@ class BvtMultiAtomTPMoE:
             "apply_h128_mid",
             "w2_output_h512_fused",
             "codebook_lut_sha256",
+            "w2_codebook_lut_sha256",
+            "_has_distinct_w2_lut",
             "external_stream_pool",
         )
         for idx, atom in enumerate(atom_tuple[1:], start=1):
@@ -3439,6 +3363,7 @@ class BvtMultiAtomTPMoE:
             w2_sign_xor_mode=ref.w2_sign_xor_mode,
             w2_lut_entries=ref.w2_lut_entries,
             w2_per_rate_lut=ref.w2_per_rate_lut,
+            has_distinct_w2_lut=bool(getattr(ref, "_has_distinct_w2_lut", False)),
             allow_dual2_w1=ref.allow_dual2_w1,
             allow_dual2_w2=ref.allow_dual2_w2,
             allow_dual2_hi_w1=ref.allow_dual2_hi_w1,
@@ -3728,7 +3653,7 @@ class BvtMultiAtomTPMoE:
             sptrs["d_meta"],
             _ptr(self._dual_sync_buf),
         )
-        with torch.cuda.device(self.device):
+        with cuda_device_context(self.device):
             stream = current_cuda_stream()
             bpsm = launch_bvt_dual_atom_decode(
                 prog,

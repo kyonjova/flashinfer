@@ -70,15 +70,15 @@ def bvt_chunk_tokens(
 ) -> int:
     """Resolve runtime chunk size for BVT prefill/dispatch.
 
-    For ``ws_f32`` (non-FP16 route output):
+    For ``ws_f32`` (direct BF16 atomic reduction, non-FP16 route output):
     - When layer weights fit inside GB202 L2 (<=128 MiB) or an explicit
-      ``ws_f32_chunk_tokens`` cap is requested, chunk at 2048 tokens (40 MiB
-      FP32 accum for H=5120) so both weights and d_accum_f32 stay 100% L2-resident
-      and retained scratch shrinks by 120 MiB/GPU.
+      ``ws_f32_chunk_tokens`` cap is requested, chunk at 2048 tokens (20 MiB
+      BF16 output for H=5120) so both weights and the output target stay
+      100% L2-resident and retained scratch shrinks by 120+ MiB/GPU.
     - When layer weights exceed L2 (e.g., DS-4.1 E=384 = 2.24 GiB >> 128 MiB L2),
       chunking at 2048 would re-stream 2.24 GiB of weights 2x..4x per prefill;
-      stream weights once up to 8192 tokens while pinning d_accum_f32 in L2 via
-      accessPolicyWindow across ZeroF32 -> WsFc2 -> CastF32ToBf16.
+      stream weights once up to 8192 tokens while pinning the BF16 output
+      buffer in L2 via accessPolicyWindow across ZeroBf16 -> WsFc2.
     """
     if deterministic_prefill and not route_out_fp16 and arm != "ws_f32":
         return min(max(1, int(regime1_max_m)), _BVT_PREFILL_CHUNK_TOKENS)
@@ -132,6 +132,7 @@ class BvtQuery:
     w2_sign_xor_mode: str | None = None
     w2_lut_entries: int | None = None
     w2_per_rate_lut: bool | None = None
+    has_distinct_w2_lut: bool = False
     allow_dual2_w1: bool | None = None
     allow_dual2_w2: bool | None = None
     allow_dual2_hi_w1: bool | None = None
@@ -172,8 +173,8 @@ class BvtLaunchConfig:
     - ``"m16_8w"`` / ``"m16_4w"``: Regime-1 grouped M16 with 8-warp or 4-warp W1.
     - ``"ws_fp16"``: Regime-2 warp-specialized prefill with FP16 per-route
       output and deterministic ``reduce_topk``.
-    - ``"ws_f32"``: Regime-2 warp-specialized prefill with fused FP32 atomic
-      scatter and ``cast_f32``.
+    - ``"ws_f32"``: Regime-2 warp-specialized prefill with direct BF16
+      ``v4.bf16x2`` atomic scatter into ``out_bf16``.
 
     ``use_noalloc`` controls L1 ``no_allocate`` weight streaming hints.
     ``m16_w2_schedule`` selects a paired ``(ctas_per_sm, max_rregcount)``
@@ -288,11 +289,39 @@ def _effective_regime0_max_r(
 def _is_dual_atom_decode_eligible(query: BvtQuery, tokens: int) -> bool:
     """Return True when dual-atom persistent decode is eligible for ``(query, tokens)``."""
     m = int(tokens)
+    eff_w1_xor = (
+        query.sign_xor_mode
+        if query.w1_sign_xor_mode is None
+        else query.w1_sign_xor_mode
+    )
+    eff_w2_xor = (
+        query.sign_xor_mode
+        if query.w2_sign_xor_mode is None
+        else query.w2_sign_xor_mode
+    )
+    has_distinct_w2_lut = (
+        bool(query.has_distinct_w2_lut)
+        or (
+            query.w2_lut_entries is not None
+            and int(query.w2_lut_entries) != int(query.lut_entries)
+        )
+        or (
+            query.w2_per_rate_lut is not None
+            and bool(query.w2_per_rate_lut) != bool(query.per_rate_lut)
+        )
+    )
     return (
         int(query.num_atoms) == 2
         and query.tile_layout == "hyb_n32k64"
         and 1 <= m <= int(query.dual_atom_max_m)
         and m * int(query.top_k) <= _BVT_DEC_MAX_ROUTES
+        and eff_w1_xor == query.sign_xor_mode
+        and eff_w2_xor == query.sign_xor_mode
+        and not has_distinct_w2_lut
+        and not bool(query.allow_dual2_w1)
+        and not bool(query.allow_dual2_w2)
+        and not bool(query.allow_dual2_hi_w1)
+        and not bool(query.allow_dual2_hi_w2)
     )
 
 
@@ -480,7 +509,7 @@ def _validate_bvt_config(query, config, device) -> None:
         )
     if query.deterministic_prefill and config.arm == "ws_f32":
         raise ValueError(
-            "BVT arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
+            "BVT arm ws_f32 uses non-deterministic direct BF16 atomic scatter and is "
             "disallowed when deterministic_prefill=True"
         )
     if not query.gated and config.arm == "m16_8w":
@@ -608,7 +637,7 @@ def _bvt_equivalence_key(
 
 BVT_TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=2,
+    query_schema_version=3,
     config_schema_version=1,
     candidate_contract_version=2,
     query_fields=frozenset(f.name for f in fields(BvtQuery)),

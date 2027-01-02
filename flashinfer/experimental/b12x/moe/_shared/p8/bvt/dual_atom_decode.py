@@ -36,6 +36,7 @@ from b12x._lib.intrinsics.sync import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
+    cuda_device_context,
     current_cuda_stream,
     get_active_sm_count,
     require_min_compute_sms,
@@ -1260,7 +1261,7 @@ def compile_bvt_mask_inactive_program(
     ordinal: int = 0,
 ):
     """Compile and cache ``BvtMaskInactiveRoutesKernel``."""
-    with torch.cuda.device(int(ordinal)):
+    with cuda_device_context(int(ordinal)):
         stream = current_cuda_stream()
         kern = BvtMaskInactiveRoutesKernel(experts=int(experts), use_pdl=bool(use_pdl))
         args = _fake_ptrs(4) + (Int32(0), stream)
@@ -1296,7 +1297,7 @@ def compile_bvt_dual_atom_program(
     ordinal: int = 0,
 ):
     """Compile and cache ``BvtDualAtomDecodeKernel``."""
-    with torch.cuda.device(int(ordinal)):
+    with cuda_device_context(int(ordinal)):
         stream = current_cuda_stream()
         kern = BvtDualAtomDecodeKernel(
             experts=int(experts),
@@ -1376,7 +1377,7 @@ def launch_bvt_dual_atom_decode(
             "BvtDualAtomDecodeKernel reported 0 active blocks/SM; refusing persistent launch"
         )
     if bpsm is None and device.type == "cuda" and torch.cuda.is_initialized():
-        with torch.cuda.device(device):
+        with cuda_device_context(device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
                     "BvtDualAtomDecodeKernel occupancy is unmeasured during CUDA graph capture; "

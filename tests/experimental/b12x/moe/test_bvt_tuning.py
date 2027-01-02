@@ -878,6 +878,66 @@ def test_bvt_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> None:
         BvtLaunchConfig(arm="ws_fp16"),
     )
 
+    assert BVT_TUNING.query_schema_version == 3
+
+    # Dual-atom eligibility excludes dual-plane and asymmetric W1/W2 profiles so
+    # default_config and _bvt_equivalence_key match BvtMultiAtomTPMoE._can_use_dual_atom_kernel.
+    q_dual_ok = _query(
+        4,
+        top_k=8,
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="pair_msb_swap",
+        num_atoms=2,
+        dual_atom_max_m=4,
+    )
+    assert BVT_TUNING.default_config(q_dual_ok, _SM121_48).arm == "dec_n16"
+    assert _bvt_equivalence_key(
+        q_dual_ok, _SM121_48, BvtLaunchConfig(arm="auto")
+    ) == _bvt_equivalence_key(q_dual_ok, _SM121_48, BvtLaunchConfig(arm="dec_n16"))
+
+    for overrides in (
+        {"allow_dual2_w1": True},
+        {"allow_dual2_w2": True},
+        {"allow_dual2_hi_w1": True},
+        {"allow_dual2_hi_w2": True},
+        {"w1_sign_xor_mode": "hash_msb_d2"},
+        {"w2_sign_xor_mode": "hash_msb_d2"},
+        {"w2_lut_entries": 8192},
+        {"w2_per_rate_lut": True},
+        {"has_distinct_w2_lut": True},
+    ):
+        q_excluded = _query(
+            4,
+            top_k=8,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="pair_msb_swap",
+            num_atoms=2,
+            dual_atom_max_m=4,
+            **overrides,
+        )
+        # R=32 > SM121 hyb_n32k64 eff_regime0_max_r=24 -> falls back to Regime-1 m16_4w.
+        assert BVT_TUNING.default_config(q_excluded, _SM121_48).arm == "m16_4w"
+        assert _bvt_equivalence_key(
+            q_excluded, _SM121_48, BvtLaunchConfig(arm="auto")
+        ) == _bvt_equivalence_key(q_excluded, _SM121_48, BvtLaunchConfig(arm="m16_4w"))
+        assert _bvt_equivalence_key(
+            q_excluded, _SM121_48, BvtLaunchConfig(arm="auto")
+        ) != _bvt_equivalence_key(q_excluded, _SM121_48, BvtLaunchConfig(arm="dec_n16"))
+        # SM120 with R=64 > 48 (M=4, top_k=16) also falls back to Regime-1 m16_4w.
+        q_sm120 = _query(
+            4,
+            top_k=16,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="pair_msb_swap",
+            num_atoms=2,
+            dual_atom_max_m=4,
+            **overrides,
+        )
+        assert BVT_TUNING.default_config(q_sm120, _SM120_188).arm == "m16_4w"
+        assert _bvt_equivalence_key(
+            q_sm120, _SM120_188, BvtLaunchConfig(arm="auto")
+        ) == _bvt_equivalence_key(q_sm120, _SM120_188, BvtLaunchConfig(arm="m16_4w"))
+
     # Mixed-chunk executions stay distinct from uniform single-arm configs.
     q_mix_ws_dec = _query(8196, top_k=6, route_out_fp16=True)
     ek_ws_dec = _bvt_equivalence_key(
@@ -1080,17 +1140,9 @@ def test_bvt_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> None:
         elif expected_arm == "m16_4w":
             assert calls["m16_w1_4w"] > 0 and calls["m16_w1_8w"] == 0
         elif expected_arm == "ws_fp16":
-            assert (
-                calls["ws_fc2"] > 0
-                and calls["zero_f32"] == 0
-                and calls["zero_bf16"] == 0
-            )
+            assert calls["ws_fc2"] > 0 and calls["zero_bf16"] == 0
         elif expected_arm == "ws_f32":
-            assert (
-                calls["ws_fc2"] > 0
-                and calls["zero_bf16"] > 0
-                and calls["zero_f32"] == 0
-            )
+            assert calls["ws_fc2"] > 0 and calls["zero_bf16"] > 0
         elif expected_arm == "auto":
             # Mixed-chunk deterministic execution (1024 m16_4w + 4 dec_n8).
             assert calls["m16_w1_4w"] == 1 and calls["dec_w1_n8"] == 1
@@ -1148,9 +1200,9 @@ def test_bvt_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> None:
     )
     with pytest.raises(ValueError, match="deterministic_prefill"):
         rt(x, wts, ids, out, scratch=scratch_f32, config=cfg_f32)
-    assert calls["zero_f32"] == 0 and calls["ws_fc1"] == 0 and calls["ws_fc2"] == 0
+    assert calls["zero_bf16"] == 0 and calls["ws_fc1"] == 0 and calls["ws_fc2"] == 0
 
-    # arm="auto" remains deterministic via 2x1024 Regime-1 chunks without zero_f32.
+    # arm="auto" remains deterministic via 2x1024 Regime-1 chunks without zero_bf16.
     cfg_auto = BvtLaunchConfig(arm="auto")
     rt.install_compiled_programs(progs, tokens=M, config=cfg_auto)
     scratch_auto = torch.empty(
@@ -1158,7 +1210,9 @@ def test_bvt_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> None:
     )
     rt(x, wts, ids, out, scratch=scratch_auto, config=cfg_auto)
     assert (
-        calls["zero_f32"] == 0 and calls["m16_w1_4w"] == 2 and calls["reduce_topk"] == 2
+        calls["zero_bf16"] == 0
+        and calls["m16_w1_4w"] == 2
+        and calls["reduce_topk"] == 2
     )
 
 
@@ -1319,7 +1373,7 @@ def test_bvt_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
     out_auto = torch.empty((M, 1024), dtype=torch.bfloat16, device=dev)
     out_m16 = torch.empty((M, 1024), dtype=torch.bfloat16, device=dev)
     progs_det = rt_det._require_programs(1024, spec=rt_det.launch_spec(cfg_auto))
-    assert progs_det.zero_f32 is None
+    assert progs_det.zero_bf16 is None
     m16_calls = [0]
     orig_m16 = progs_det.m16_w1_4w
 

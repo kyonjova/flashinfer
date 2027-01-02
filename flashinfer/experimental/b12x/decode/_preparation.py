@@ -76,7 +76,7 @@ def _build_layout(query: DecodeLayerQuery):
             group_width=query.group_width,
             experts=query.experts,
             shared_inter=query.shared_inter,
-            has_attn_fn=query.has_attn_fn,
+            has_attn_fn=(query.has_attn_fn and query.use_mhc),
         )
         return compute_bvt_decode_scratch_layout(
             max_tokens=query.max_tokens,
