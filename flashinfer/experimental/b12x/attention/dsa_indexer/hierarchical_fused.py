@@ -52,7 +52,9 @@ from .mxfp4 import (
     _ordered_cut_to_f32_bits,
     _pack_bf16_pair,
     _packed_word,
+    _qstart_max_groups,
     _radix_select_u16_to_slots,
+    _resolve_qstart_group_warp,
     _resolve_request_row,
     _smem_ld_i32,
     _smem_ld_u32,
@@ -1738,33 +1740,7 @@ class MultiQueryHierarchicalMXFP4:
         num_requests: Int32,
         stream: cuda.CUstream,
     ):
-        grid_x = (
-            (Int64(rows) + Int64(self.q_tile - 1))
-            // Int64(self.q_tile)
-            * Int64(self.ctas)
-        )
-        if cutlass.const_expr(self.q_tile <= 6):
-            use_req_aligned = (
-                (request_mode == Int32(2))
-                & (num_requests > Int32(0))
-                & (rows > num_requests)
-                & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
-            )
-            num_groups = (
-                Int64(num_requests)
-                if use_req_aligned
-                else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
-            )
-            grid_x = num_groups * Int64(self.ctas)
-            if cutlass.const_expr(self.weighted_split):
-                use_weighted = (
-                    use_req_aligned
-                    & (num_requests >= Int32(2))
-                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
-                    & (Int32(self.launch_ctas) >= num_requests)
-                )
-                if use_weighted:
-                    grid_x = Int64(self.launch_ctas)
+        grid_x = self._local_grid_x(rows, request_mode, num_requests)
         self.local_kernel(
             _flat(q),
             _flat(qs),
@@ -1799,6 +1775,51 @@ class MultiQueryHierarchicalMXFP4:
         )
 
     @cute.jit
+    def _local_grid_x(
+        self,
+        rows: Int32,
+        request_mode: Int32,
+        num_requests: Int32,
+    ):
+        use_qstart_warp_host = (
+            (request_mode == Int32(2))
+            & (num_requests > Int32(1))
+            & (rows > num_requests)
+        )
+        grid_x = (
+            _qstart_max_groups(rows, num_requests, self.q_tile)
+            if use_qstart_warp_host
+            else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
+        ) * Int64(self.ctas)
+        if cutlass.const_expr(self.q_tile <= 6):
+            use_req_aligned = (
+                (request_mode == Int32(2))
+                & (num_requests > Int32(0))
+                & (rows > num_requests)
+                & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
+            )
+            num_groups = (
+                Int64(num_requests)
+                if use_req_aligned
+                else (
+                    _qstart_max_groups(rows, num_requests, self.q_tile)
+                    if use_qstart_warp_host
+                    else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
+                )
+            )
+            grid_x = num_groups * Int64(self.ctas)
+            if cutlass.const_expr(self.weighted_split):
+                use_weighted = (
+                    use_req_aligned
+                    & (num_requests >= Int32(2))
+                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
+                    & (Int32(self.launch_ctas) >= num_requests)
+                )
+                if use_weighted:
+                    grid_x = Int64(self.launch_ctas)
+        return grid_x
+
+    @cute.jit
     def local_with_newest_mask(
         self,
         q: cute.Pointer,
@@ -1828,33 +1849,7 @@ class MultiQueryHierarchicalMXFP4:
         num_requests: Int32,
         stream: cuda.CUstream,
     ):
-        grid_x = (
-            (Int64(rows) + Int64(self.q_tile - 1))
-            // Int64(self.q_tile)
-            * Int64(self.ctas)
-        )
-        if cutlass.const_expr(self.q_tile <= 6):
-            use_req_aligned = (
-                (request_mode == Int32(2))
-                & (num_requests > Int32(0))
-                & (rows > num_requests)
-                & (Int64(rows) <= Int64(num_requests) * Int64(self.q_tile))
-            )
-            num_groups = (
-                Int64(num_requests)
-                if use_req_aligned
-                else (Int64(rows) + Int64(self.q_tile - 1)) // Int64(self.q_tile)
-            )
-            grid_x = num_groups * Int64(self.ctas)
-            if cutlass.const_expr(self.weighted_split):
-                use_weighted = (
-                    use_req_aligned
-                    & (num_requests >= Int32(2))
-                    & (num_requests <= Int32(_MAX_WEIGHTED_REQS))
-                    & (Int32(self.launch_ctas) >= num_requests)
-                )
-                if use_weighted:
-                    grid_x = Int64(self.launch_ctas)
+        grid_x = self._local_grid_x(rows, request_mode, num_requests)
         self.local_kernel(
             _flat(q),
             _flat(qs),
@@ -2138,9 +2133,16 @@ class MultiQueryHierarchicalMXFP4:
 
         use_weighted = cutlass.Boolean(False)
         use_weighted_fallback = cutlass.Boolean(False)
+        use_qstart_warp = cutlass.Boolean(False)
         assigned_ctas = Int32(0)
         group_start = Int32(0)
         group_end = Int32(0)
+        group_prow = Int32(-2)
+        qstart_warp_eligible = (
+            (request_mode == Int32(2))
+            & (num_requests > Int32(1))
+            & (rows > num_requests)
+        )
         if cutlass.const_expr(self.q_tile <= 6):
             host_use_req_aligned = (
                 (request_mode == Int32(2))
@@ -2153,7 +2155,23 @@ class MultiQueryHierarchicalMXFP4:
                 use_req_aligned = (Int32(request_meta[0]) == Int32(0)) & (
                     Int32(request_meta[num_requests]) >= rows
                 )
-            if cutlass.const_expr(self.weighted_split):
+            if qstart_warp_eligible & (not host_use_req_aligned):
+                use_qstart_warp = cutlass.Boolean(True)
+                if warp == Int32(0):
+                    _resolve_qstart_group_warp(
+                        group,
+                        rows,
+                        request_meta,
+                        num_requests,
+                        self.q_tile,
+                        lane,
+                        scalars,
+                    )
+                cute.arch.sync_threads()
+                group_start = Int32(scalars[0])
+                group_end = Int32(scalars[1])
+                group_prow = Int32(scalars[2])
+            elif cutlass.const_expr(self.weighted_split):
                 host_use_weighted = (
                     host_use_req_aligned
                     & (num_requests >= Int32(2))
@@ -2254,8 +2272,25 @@ class MultiQueryHierarchicalMXFP4:
                     group_end = Int32(0)
         else:
             use_req_aligned = False
-            group_start = group * Int32(self.q_tile)
-            group_end = cutlass.min(group_start + Int32(self.q_tile), rows)
+            if qstart_warp_eligible:
+                use_qstart_warp = cutlass.Boolean(True)
+                if warp == Int32(0):
+                    _resolve_qstart_group_warp(
+                        group,
+                        rows,
+                        request_meta,
+                        num_requests,
+                        self.q_tile,
+                        lane,
+                        scalars,
+                    )
+                cute.arch.sync_threads()
+                group_start = Int32(scalars[0])
+                group_end = Int32(scalars[1])
+                group_prow = Int32(scalars[2])
+            else:
+                group_start = group * Int32(self.q_tile)
+                group_end = cutlass.min(group_start + Int32(self.q_tile), rows)
 
         byte_off = Int64(lane & Int32(3)) * Int64(4)
         lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
@@ -2272,6 +2307,11 @@ class MultiQueryHierarchicalMXFP4:
         tv_shift = 2 if self.tile_blocks == 32 else 3
         tv_mask = vecs_per_row - 1
 
+        eff_num_groups = (
+            (rows + Int32(self.q_tile - 1)) // Int32(self.q_tile)
+            if use_qstart_warp
+            else num_groups
+        )
         row_base = group_start
         while row_base < group_end:
             row_end = cutlass.min(row_base + Int32(self.q_tile), group_end)
@@ -2290,7 +2330,10 @@ class MultiQueryHierarchicalMXFP4:
                     if ((vis > Int32(0)) & force_row)
                     else Int32(-1)
                 )
-                if cutlass.const_expr(self.q_tile <= 6):
+                prow = Int32(-1)
+                if use_qstart_warp:
+                    prow = group_prow
+                elif cutlass.const_expr(self.q_tile <= 6):
                     prow = (
                         group
                         if use_req_aligned
@@ -2340,7 +2383,7 @@ class MultiQueryHierarchicalMXFP4:
                             assigned_ctas if use_weighted_fallback else Int32(self.ctas)
                         )
                         if cutlass.const_expr(self.min_keys_per_cta < 2048):
-                            if num_groups <= Int32(2):
+                            if eff_num_groups <= Int32(2):
                                 small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
                                 if cutlass.const_expr(self.long_ctx_uncap):
                                     if max_extent >= Int32(
@@ -2361,7 +2404,7 @@ class MultiQueryHierarchicalMXFP4:
                 else:
                     eff_cap = Int32(self.ctas)
                     if cutlass.const_expr(self.min_keys_per_cta < 2048):
-                        if num_groups <= Int32(2):
+                        if eff_num_groups <= Int32(2):
                             small_cap = Int32(_DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP)
                             if cutlass.const_expr(self.long_ctx_uncap):
                                 if max_extent >= Int32(
@@ -2476,8 +2519,18 @@ class MultiQueryHierarchicalMXFP4:
                 shared_page_table = (page_row_stride == Int64(0)) & (
                     request_mode == Int32(0)
                 )
-                k_pool_groups = Int64(1) if shared_page_table else Int64(num_groups)
-                evict_k = ((num_groups <= Int32(2)) & (max_extent > Int32(16384))) | (
+                k_pool_groups = (
+                    Int64(1)
+                    if shared_page_table
+                    else Int64(
+                        cutlass.max(num_requests, Int32(1))
+                        if use_qstart_warp
+                        else eff_num_groups
+                    )
+                )
+                evict_k = (
+                    (eff_num_groups <= Int32(2)) & (max_extent > Int32(16384))
+                ) | (
                     k_pool_groups * Int64(max_extent) * Int64(68)
                     > Int64(96 * 1024 * 1024)
                 )
