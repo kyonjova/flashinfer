@@ -39,6 +39,7 @@ from b12x._lib.utils.pointers import make_ptr
 
 _CUTE_ROUTE_EXPERTS = 384
 _CUTE_ROUTE_TOP_K = 6
+_CUTE_ROUTE_TOP_KS = (6, 8)
 _CUTE_ROUTE_K16_EXPERTS = (256, 384, 512, 896)
 _CUTE_ROUTE_K16_TOP_K = 16
 _CUTE_ROUTE_MIN_TOKENS = (
@@ -441,22 +442,25 @@ def _selp_i32_lt0_i32(
 
 
 @dsl_user_op
-def _is_filled_slot_u32(lane: Int32, chosen_id: Int32, *, loc=None, ip=None) -> Uint32:
+def _is_filled_slot_u32(
+    lane: Int32, chosen_id: Int32, top_k: Int32, *, loc=None, ip=None
+) -> Uint32:
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [
                 Int32(lane).ir_value(loc=loc, ip=ip),
                 Int32(chosen_id).ir_value(loc=loc, ip=ip),
+                Int32(top_k).ir_value(loc=loc, ip=ip),
             ],
             "{\n"
             "  .reg .pred p0, p1, p;\n"
-            "  setp.lt.s32 p0, $1, 6;\n"
+            "  setp.lt.s32 p0, $1, $3;\n"
             "  setp.ge.s32 p1, $2, 0;\n"
             "  and.pred p, p0, p1;\n"
             "  selp.u32 $0, 1, 0, p;\n"
             "}",
-            "=r,r,r",
+            "=r,r,r,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1001,6 +1005,7 @@ class _WarpRouteTopK384K6Kernel:
         has_correction_bias: bool,
         has_image_bias: bool,
         has_valid_tokens: bool,
+        top_k: int = _CUTE_ROUTE_TOP_K,
         warps_per_cta: int = _CUTE_ROUTE_WARPS_PER_CTA,
     ):
         self.is_bf16 = bool(is_bf16)
@@ -1009,6 +1014,11 @@ class _WarpRouteTopK384K6Kernel:
         self.has_correction_bias = bool(has_correction_bias)
         self.has_image_bias = bool(has_image_bias)
         self.has_valid_tokens = bool(has_valid_tokens)
+        self.top_k = int(top_k)
+        if self.top_k not in _CUTE_ROUTE_TOP_KS:
+            raise ValueError(
+                f"unsupported top_k={self.top_k}; expected one of {_CUTE_ROUTE_TOP_KS}"
+            )
         self.warps_per_cta = int(warps_per_cta)
 
     @cute.jit
@@ -1187,8 +1197,8 @@ class _WarpRouteTopK384K6Kernel:
         chosen_score = Float32(0.0)
         lane_base_id = lane << Int32(2)
 
-        # Warp-only SHFL.BFLY top-6 selection (0 SMEM, 0 BAR.SYNC).
-        for slot in cutlass.range_constexpr(_CUTE_ROUTE_TOP_K):
+        # Warp-only SHFL.BFLY top-k selection (0 SMEM, 0 BAR.SYNC).
+        for slot in cutlass.range_constexpr(self.top_k):
             best_key = keys[0]
             best_id = lane_base_id
             for g in cutlass.range_constexpr(1, 12):
@@ -1242,7 +1252,7 @@ class _WarpRouteTopK384K6Kernel:
             else:
                 chosen_weight = chosen_score
         elif cutlass.const_expr(self.renormalize):
-            filled_u32 = _is_filled_slot_u32(lane, chosen_id)
+            filled_u32 = _is_filled_slot_u32(lane, chosen_id, Int32(self.top_k))
             neg_inf = u32_as_f32(Uint32(0xFF800000))
             masked_logit = _selp_f32_ne0_u32(filled_u32, chosen_logit, neg_inf)
             max_val = masked_logit
@@ -1276,7 +1286,7 @@ class _WarpRouteTopK384K6Kernel:
         chosen_weight = _selp_f32_lt0_i32(chosen_id, Float32(0.0), chosen_weight)
         chosen_weight = chosen_weight * routed_scaling_factor
 
-        if lane < Int32(_CUTE_ROUTE_TOP_K):
+        if lane < Int32(self.top_k):
             _st_global_f32(
                 topk_logits_base + (tok * topk_row_stride + Int64(lane)) * Int64(4),
                 chosen_logit,
@@ -1324,7 +1334,7 @@ class _WarpRouteTopK384K6Kernel:
             if cutlass.const_expr(self.has_valid_tokens):
                 valid_count = Int32(ld_global_u32(Int64(num_valid_tokens.toint())))
                 if tok >= Int64(valid_count):
-                    if lane < Int32(_CUTE_ROUTE_TOP_K):
+                    if lane < Int32(self.top_k):
                         _st_global_f32(
                             topk_logits_base
                             + (tok * topk_row_stride + Int64(lane)) * Int64(4),
@@ -1722,6 +1732,7 @@ def _compile_cute_route_topk_k16(
 
 def _cute_route_compile_key(
     *,
+    top_k: int = _CUTE_ROUTE_TOP_K,
     is_bf16: bool,
     score_func: str,
     renormalize: bool,
@@ -1731,7 +1742,7 @@ def _cute_route_compile_key(
 ) -> tuple:
     return (
         _CUTE_ROUTE_EXPERTS,
-        _CUTE_ROUTE_TOP_K,
+        int(top_k),
         _CUTE_ROUTE_WARPS_PER_CTA,
         bool(is_bf16),
         str(score_func),
@@ -1832,6 +1843,7 @@ def _compile_cute_route_topk_hist(
 def _compile_cute_route_topk(
     ordinal: int,
     *,
+    top_k: int = _CUTE_ROUTE_TOP_K,
     is_bf16: bool,
     score_func: str,
     renormalize: bool,
@@ -1840,6 +1852,7 @@ def _compile_cute_route_topk(
     has_valid_tokens: bool,
 ):
     key = _cute_route_compile_key(
+        top_k=top_k,
         is_bf16=is_bf16,
         score_func=score_func,
         renormalize=renormalize,
@@ -1859,9 +1872,10 @@ def _compile_cute_route_topk(
             has_correction_bias=has_correction_bias,
             has_image_bias=has_image_bias,
             has_valid_tokens=has_valid_tokens,
+            top_k=int(top_k),
         ),
         num_experts=_CUTE_ROUTE_EXPERTS,
-        top_k=_CUTE_ROUTE_TOP_K,
+        top_k=int(top_k),
         min_tokens=_CUTE_ROUTE_MIN_TOKENS,
         is_bf16=is_bf16,
         spec_version=2,
@@ -1961,7 +1975,7 @@ def _can_use_cute_route_topk_impl(
     num_experts: int,
     top_k: int,
     allowed_experts: tuple[int, ...],
-    expected_top_k: int,
+    allowed_top_ks: tuple[int, ...],
     min_tokens: int,
     correction_bias: torch.Tensor | None,
     image_correction_bias: torch.Tensor | None,
@@ -1972,7 +1986,7 @@ def _can_use_cute_route_topk_impl(
         return False
     if (
         num_experts not in allowed_experts
-        or top_k != expected_top_k
+        or top_k not in allowed_top_ks
         or (check_min_tokens and num_tokens < min_tokens)
     ):
         return False
@@ -2016,7 +2030,7 @@ def _can_use_cute_route_topk(
         num_experts=num_experts,
         top_k=top_k,
         allowed_experts=(_CUTE_ROUTE_EXPERTS,),
-        expected_top_k=_CUTE_ROUTE_TOP_K,
+        allowed_top_ks=_CUTE_ROUTE_TOP_KS,
         min_tokens=_CUTE_ROUTE_MIN_TOKENS,
         correction_bias=correction_bias,
         image_correction_bias=image_correction_bias,
@@ -2042,7 +2056,7 @@ def _can_use_cute_route_topk_k16(
         num_experts=num_experts,
         top_k=top_k,
         allowed_experts=_CUTE_ROUTE_K16_EXPERTS,
-        expected_top_k=_CUTE_ROUTE_K16_TOP_K,
+        allowed_top_ks=(_CUTE_ROUTE_K16_TOP_K,),
         min_tokens=_CUTE_ROUTE_K16_MIN_TOKENS,
         correction_bias=correction_bias,
         image_correction_bias=image_correction_bias,
@@ -2112,7 +2126,7 @@ class _RouteTopKKernelDispatch:
                 if (
                     num_tokens >= _CUTE_ROUTE_MIN_TOKENS
                     and experts == _CUTE_ROUTE_EXPERTS
-                    and top_k == _CUTE_ROUTE_TOP_K
+                    and top_k in _CUTE_ROUTE_TOP_KS
                 ):
                     ordinal = torch.cuda.current_device()
                     score_func = str(kwargs["SCORE_FUNC"])
@@ -2122,6 +2136,7 @@ class _RouteTopKKernelDispatch:
                     has_valid = bool(kwargs["HAS_VALID_TOKENS"])
                     compiled = _compile_cute_route_topk(
                         ordinal,
+                        top_k=top_k,
                         is_bf16=is_bf16,
                         score_func=score_func,
                         renormalize=renormalize,
@@ -2129,14 +2144,18 @@ class _RouteTopKKernelDispatch:
                         has_image_bias=has_img,
                         has_valid_tokens=has_valid,
                     )
-                    compiled_hist = _compile_cute_route_topk_hist(
-                        ordinal,
-                        is_bf16=is_bf16,
-                        score_func=score_func,
-                        renormalize=renormalize,
-                        has_correction_bias=has_corr,
-                        has_image_bias=has_img,
-                        has_valid_tokens=has_valid,
+                    compiled_hist = (
+                        _compile_cute_route_topk_hist(
+                            ordinal,
+                            is_bf16=is_bf16,
+                            score_func=score_func,
+                            renormalize=renormalize,
+                            has_correction_bias=has_corr,
+                            has_image_bias=has_img,
+                            has_valid_tokens=has_valid,
+                        )
+                        if top_k == _CUTE_ROUTE_TOP_K
+                        else None
                     )
                     launcher = _CuteRouteTopKLauncher(
                         compiled,
@@ -2535,7 +2554,7 @@ def route_topk(
                 "out_cta_counts must be 16B-aligned contiguous int32 "
                 "[hist_grid_x, num_experts] on the logits device"
             )
-        if not _can_use_cute_route_topk(
+        if top_k != _CUTE_ROUTE_TOP_K or not _can_use_cute_route_topk(
             router_logits,
             num_tokens=num_tokens,
             num_experts=num_experts,
@@ -2688,6 +2707,7 @@ def route_topk(
         has_img = image_correction_bias is not None and image_mask is not None
         has_valid = num_valid_tokens is not None
         key = _cute_route_compile_key(
+            top_k=top_k,
             is_bf16=is_bf16,
             score_func=score_func,
             renormalize=bool(renormalize),
@@ -2699,6 +2719,7 @@ def route_topk(
         if cache_key in _CUTE_ROUTE_TOPK_CACHE or not kernel_resolution_frozen():
             compiled = _compile_cute_route_topk(
                 ordinal,
+                top_k=top_k,
                 is_bf16=is_bf16,
                 score_func=score_func,
                 renormalize=bool(renormalize),
