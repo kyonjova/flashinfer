@@ -61,6 +61,7 @@ def _compile_route_topk_sm120(
             "HAS_IMAGE_BIAS": has_image_bias,
             "HAS_VALID_TOKENS": has_valid_tokens,
             "USE_PDL": use_pdl,
+            "CONSUME_PDL": False,
         },
     )
     return triton.compile(
