@@ -820,3 +820,83 @@ def test_real_cute_kernel_preloaded_before_stream_gate_does_not_deadlock(tmp_pat
             "preloaded CuTe kernel deadlocked inside _StreamGate under CUDA_MODULE_LOADING=LAZY"
         )
     assert result.returncode == 0 and "released" in result.stdout, result.stderr[-2000:]
+
+
+def test_evict_planning_artifacts_does_not_record_cached_compiled_cute_programs(
+    monkeypatch,
+):
+    """evict_planning_artifacts must not trigger CompiledCuTeProgram.__getattr__ into active scopes."""
+    from b12x._lib import program_cache
+
+    key = ProgramKey("cute", "test.cached_cute_no_record", "k1")
+    fake = _FakeCuTeExecutable()
+    prog = CompiledCuTeProgram(fake, key)
+    mapping_cache: dict[object, object] = {("entry",): prog}
+    monkeypatch.setattr(
+        program_cache,
+        "_MAPPING_CACHES",
+        [(mapping_cache, (), None)],
+    )
+    monkeypatch.setattr(program_cache, "_CACHES", weakref.WeakSet())
+
+    with (
+        compile_plan.retain_compiled_programs() as retained,
+        compile_plan.observe_programs() as used,
+    ):
+        removed = compile_plan.evict_planning_artifacts()
+
+    assert removed == 0
+    assert key not in used
+    assert id(prog) not in retained.owners
+    assert compile_plan.unloaded_retained_programs(retained, programs=used) == ()
+
+
+def test_run_compiled_populates_underlying_executable_default_executor_without_cycle():
+    """run_compiled must set _default_executor on _executable so _cute_needs_device_load clears and GC frees it."""
+    key = ProgramKey("cute", "test.run_compiled_exec_default", "k2")
+    fake = _FakeCuTeExecutable(retain_owner_on_executor=True)
+    prog = CompiledCuTeProgram(fake, key)
+    ref = weakref.ref(fake)
+
+    assert compile_plan._cute_needs_device_load(prog) is True
+    out = compiler.run_compiled(prog, (1, 2))
+    assert out == (1, 1, 2)
+    assert "_default_executor" not in prog.__dict__
+    assert fake._default_executor is not None
+    assert compile_plan._cute_needs_device_load(prog) is False
+    assert fake.to_calls == [(None, True)]
+
+    gc.disable()
+    try:
+        del prog, fake
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+def test_prepare_fused_post_engram_mix_blocks4_preloads_compiled_program(monkeypatch):
+    """prepare_fused_post_engram_mix_blocks4 must eagerly preload its CuTe program before returning."""
+    from contextlib import nullcontext
+    from b12x.norm.hyperconnection import _preparation as hc_prep
+
+    key = ProgramKey("cute", "norm.hyperconnection.cute", "fused_post_engram_preload")
+    fake = _FakeCuTeExecutable()
+    prog = CompiledCuTeProgram(fake, key)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(
+        hc_prep,
+        "compile_fused_post_engram_mix_blocks4",
+        lambda *_a, **_k: prog,
+    )
+
+    invoke = hc_prep.prepare_fused_post_engram_mix_blocks4(
+        hidden_size=2048,
+        has_mask=True,
+        device=torch.device("cuda", 0),
+        eps=1e-6,
+        streams=4,
+    )
+    assert callable(invoke)
+    assert fake._default_executor is not None
+    assert compile_plan._cute_needs_device_load(prog) is False
+    assert len(fake.to_calls) == 1

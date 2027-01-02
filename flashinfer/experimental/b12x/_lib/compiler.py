@@ -20,8 +20,9 @@ from functools import lru_cache
 from pathlib import Path
 from contextvars import ContextVar
 from threading import RLock
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
+import weakref
 from .cache_integrity import _mkdir_durable, atomic_write_bytes
 from .source_dependencies import callable_sources, source_dependencies
 from .compile_options import clear_options_cache, resolve_compile_options
@@ -2702,25 +2703,44 @@ def compile(
 
 
 def _cached_default_executor(compiled: Any) -> Any | None:
-    if not hasattr(compiled, "_default_executor"):
+    from .compile_plan import CompiledCuTeProgram
+
+    is_wrapper = isinstance(compiled, CompiledCuTeProgram)
+    target = compiled.__dict__.get("_executable", compiled) if is_wrapper else compiled
+    if not hasattr(target, "_default_executor"):
         return None
 
-    executor = getattr(compiled, _EXECUTOR_CACHE_ATTR, None)
+    executor = (
+        compiled.__dict__.get(_EXECUTOR_CACHE_ATTR)
+        if is_wrapper
+        else getattr(compiled, _EXECUTOR_CACHE_ATTR, None)
+    )
     if executor is not None:
         return executor
 
     with _EXECUTOR_CACHE_LOCK:
-        executor = getattr(compiled, _EXECUTOR_CACHE_ATTR, None)
+        executor = (
+            compiled.__dict__.get(_EXECUTOR_CACHE_ATTR)
+            if is_wrapper
+            else getattr(compiled, _EXECUTOR_CACHE_ATTR, None)
+        )
         if executor is not None:
             return executor
-        executor = getattr(compiled, "_default_executor", None)
+        executor = getattr(target, "_default_executor", None)
         if executor is None:
-            to_executor = getattr(compiled, "to", None)
+            to_executor = getattr(target, "to", None)
             if to_executor is None:
                 return None
-            executor = to_executor(None)
+            if isinstance(to_executor, MethodType) and to_executor.__self__ is target:
+                try:
+                    to_call = MethodType(to_executor.__func__, weakref.proxy(target))
+                except TypeError:
+                    to_call = to_executor
+            else:
+                to_call = to_executor
+            executor = to_call(None)
             with suppress(Exception):
-                compiled._default_executor = executor
+                target._default_executor = executor
         with suppress(Exception):
             setattr(compiled, _EXECUTOR_CACHE_ATTR, executor)
         return executor
